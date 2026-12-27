@@ -7,7 +7,6 @@ const DEFAULT_SENDER_CREDIT: u32 = 100
 const DEFAULT_SENDER_CREDIT_LOW_WATER: u32 = 25
 const DEFAULT_MAX_LINKS: u64 = 128
 const DEFAULT_MAX_UNSETTLED: u64 = 1024
-const NS_PER_MS: u64 = 1_000_000
 const DOTNET_UNIX_EPOCH_TICKS: i64 = 621_355_968_000_000_000
 const TICKS_PER_MS: i64 = 10_000
 
@@ -18,14 +17,6 @@ const SYM_SESSION_CANNOT_BE_LOCKED: str = "com.microsoft:session-cannot-be-locke
 const SYM_MESSAGE_LOCK_LOST: str = "com.microsoft:message-lock-lost"
 const SYM_DEAD_LETTER: str = "com.microsoft:dead-letter"
 const SYM_DEAD_LETTER_REASON: str = "DeadLetterReason"
-const SYM_DEAD_LETTER_SOURCE: str = "DeadLetterSource"
-
-const ANN_LOCKED_UNTIL: str = "x-opt-locked-until"
-const ANN_SEQUENCE_NUMBER: str = "x-opt-sequence-number"
-const ANN_ENQUEUED_TIME: str = "x-opt-enqueued-time"
-const ANN_SCHEDULED_ENQUEUE_TIME: str = "x-opt-scheduled-enqueue-time"
-const ANN_PARTITION_KEY: str = "x-opt-partition-key"
-const ANN_DEAD_LETTER_SOURCE: str = "x-opt-deadletter-source"
 
 // =============================================================================
 // String & Address Helpers
@@ -157,364 +148,6 @@ fn flush_send_buf(
         }
     }
     send_buf.clear()
-}
-
-// =============================================================================
-// Batched Clock Snapshot
-// =============================================================================
-
-@derive(Copy, Eq)
-struct ClockSnapshot {
-    mono_ns: u64,
-    wall_ms: i64,
-}
-
-fn ClockSnapshot.capture() -> ClockSnapshot needs { std.sys.Clock } {
-    ClockSnapshot {
-        mono_ns: std.sys.Clock.now(),
-        wall_ms: std.sys.Clock.wall().ns / 1_000_000,
-    }
-}
-
-fn ClockSnapshot.mono_ns_to_wall_ms(snap: ClockSnapshot, mono_ns: u64) -> i64 {
-    if mono_ns >= snap.mono_ns {
-        snap.wall_ms + ((mono_ns - snap.mono_ns) / NS_PER_MS).to_i64()
-    } else {
-        snap.wall_ms - ((snap.mono_ns - mono_ns) / NS_PER_MS).to_i64()
-    }
-}
-
-fn ClockSnapshot.wall_ms_to_mono_ns(snap: ClockSnapshot, wall_ms: i64) -> u64 {
-    if wall_ms <= snap.wall_ms {
-        return snap.mono_ns
-    }
-    let delta_ms = (wall_ms - snap.wall_ms).to_u64()
-    let max_u64: u64 = 18_446_744_073_709_551_615
-    if delta_ms > max_u64 / NS_PER_MS {
-        return max_u64
-    }
-    let delta_ns = delta_ms * NS_PER_MS
-    if delta_ns > max_u64 - snap.mono_ns {
-        return max_u64
-    }
-    snap.mono_ns + delta_ns
-}
-
-// =============================================================================
-// Full AMQP Message Conversion (FullAmqpMessage <-> Queue MessageMetadata)
-// =============================================================================
-
-struct ParsedIncomingMessage {
-    body: Vec<u8>,
-    message_id: Option<str>,
-    metadata: serviceblood.MessageMetadata,
-    scheduled_enqueue_time_ms: Option<i64>,
-}
-
-fn amqp_to_queue_prop(val: serviceblood.amqp_codec.AmqpValue) -> Option<serviceblood.QueuePropValue> {
-    match val {
-        .Null => .Some(.Null),
-        .Bool(b) => .Some(.Bool(b)),
-        .UByte(n) => .Some(.Int(n.to_i64())),
-        .UShort(n) => .Some(.Int(n.to_i64())),
-        .UInt(n) => .Some(.Int(n.to_i64())),
-        .ULong(n) => if n <= 9_223_372_036_854_775_807 { .Some(.Int(n.to_i64())) } else { .None },
-        .Int(n) => .Some(.Int(n.to_i64())),
-        .Long(n) => .Some(.Int(n)),
-        .Timestamp(n) => .Some(.Int(n)),
-        .String(s) => .Some(.String(s.clone())),
-        .Symbol(s) => .Some(.String(s.clone())),
-        _ => .None,
-    }
-}
-
-fn queue_prop_to_amqp(val: serviceblood.QueuePropValue) -> serviceblood.amqp_codec.AmqpValue {
-    match val {
-        .Null => .Null,
-        .Bool(b) => .Bool(b),
-        .Int(n) => .Long(n),
-        .String(s) => .String(s.clone()),
-    }
-}
-
-fn value_to_i64(val: serviceblood.amqp_codec.AmqpValue) -> Option<i64> {
-    match val {
-        .Timestamp(ts) => .Some(ts),
-        .Long(n) => .Some(n),
-        .Int(n) => .Some(n.to_i64()),
-        .ULong(n) => if n <= 9_223_372_036_854_775_807 { .Some(n.to_i64()) } else { .None },
-        _ => .None,
-    }
-}
-
-fn extract_str_value(val: serviceblood.amqp_codec.AmqpValue) -> Option<str> {
-    match val {
-        .String(s) => .Some(s.clone()),
-        .Symbol(s) => .Some(s.clone()),
-        _ => .None,
-    }
-}
-
-fn find_app_prop_str(props: [(str, serviceblood.QueuePropValue)], key: str) -> Option<str> {
-    for pair in props {
-        if pair.0 == key {
-            match pair.1 {
-                .String(s) => return .Some(s.clone()),
-                _ => return .None,
-            }
-        }
-    }
-    .None
-}
-
-fn full_message_to_parsed(
-    move msg: serviceblood.amqp_batch.FullAmqpMessage,
-) -> ParsedIncomingMessage needs { std.sys.Clock } {
-    let meta = serviceblood.MessageMetadata.empty()
-    let message_id: Option<str> = .None
-    let scheduled_ms: Option<i64> = .None
-    let snap_opt: Option<ClockSnapshot> = .None
-
-    if msg.header is .Some(h) {
-        if h.ttl_ms is .Some(ttl) {
-            if ttl > 0 {
-                meta.time_to_live_ns = .Some(ttl.to_u64() * NS_PER_MS)
-            }
-        }
-    }
-
-    for pair in msg.message_annotations {
-        let key_opt = extract_str_value(pair.0)
-        if key_opt is .Some(key) {
-            if key == ANN_SCHEDULED_ENQUEUE_TIME {
-                if value_to_i64(pair.1) is .Some(ts) {
-                    let snap = match snap_opt {
-                        .Some(s) => s,
-                        .None => {
-                            let s = ClockSnapshot.capture()
-                            snap_opt = .Some(s)
-                            s
-                        },
-                    }
-                    scheduled_ms = .Some(ts)
-                    meta.scheduled_enqueue_at_ns = .Some(snap.wall_ms_to_mono_ns(ts))
-                }
-            } else if key == ANN_PARTITION_KEY {
-                if extract_str_value(pair.1) is .Some(pk) {
-                    meta.partition_key = .Some(pk)
-                }
-            }
-        }
-    }
-
-    if msg.properties is .Some(p) {
-        message_id = match p.message_id {
-            .String(s) => .Some(s.clone()),
-            _ => .None,
-        }
-        meta.to = extract_str_value(p.to)
-        meta.subject = extract_str_value(p.subject)
-        meta.reply_to = extract_str_value(p.reply_to)
-        meta.correlation_id = extract_str_value(p.correlation_id)
-        meta.content_type = extract_str_value(p.content_type)
-        meta.session_id = extract_str_value(p.group_id)
-        meta.reply_to_session_id = extract_str_value(p.reply_to_group_id)
-    }
-
-    for pair in msg.application_properties {
-        if amqp_to_queue_prop(pair.1) is .Some(v) {
-            meta.application_properties.push((pair.0.clone(), v))
-        }
-    }
-
-    let body: Vec<u8> = match msg.body {
-        .Empty => Vec.new<u8>(),
-        .Data(chunks) => {
-            if chunks.is_empty() {
-                Vec.new<u8>()
-            } else if chunks.len() == 1 {
-                let mut_chunks = move chunks
-                std.mem.take(mut mut_chunks[0])
-            } else {
-                let total: u64 = 0
-                for chunk in chunks { total = total + chunk.len() }
-                let out = Vec.with_capacity<u8>(total)
-                for chunk in chunks { out.append_copy(chunk) }
-                out
-            }
-        },
-        .AmqpValue(.Binary(bytes)) => move bytes,
-        .AmqpValue(.String(s)) => std.bytes.of_str(s),
-        .AmqpValue(_) => Vec.new<u8>(),
-        .AmqpSequence(_) => Vec.new<u8>(),
-    }
-
-    ParsedIncomingMessage {
-        body: move body,
-        message_id,
-        metadata: meta,
-        scheduled_enqueue_time_ms: scheduled_ms,
-    }
-}
-
-fn write_described_section_header(mut out: std.bytes.Bytes, code: u8) {
-    out.push_byte(0x00)
-    out.push_byte(0x53)
-    out.push_byte(code)
-}
-
-fn write_opt_str_field(mut out: std.bytes.Bytes, opt: Option<str>) -> () fails { serviceblood.amqp_codec.CodecError } {
-    match opt {
-        .Some(s) => serviceblood.amqp_codec.encode_blob(mut out, 0xa1, s)?,
-        .None => out.push_byte(0x40),
-    }
-}
-
-fn write_opt_sym_field(mut out: std.bytes.Bytes, opt: Option<str>) -> () fails { serviceblood.amqp_codec.CodecError } {
-    match opt {
-        .Some(s) => {
-            serviceblood.amqp_codec.encode_primitive(.Symbol(s.clone()), mut out)?
-        },
-        .None => out.push_byte(0x40),
-    }
-}
-
-fn encode_queued_message_into(
-    mut out: std.bytes.Bytes,
-    msg: serviceblood.QueuedMessage,
-    prior_delivery_count: u32,
-    locked_until_ms: Option<i64>,
-    snap: ClockSnapshot,
-) -> () fails { serviceblood.amqp_batch.BatchCodecError } {
-    try {
-        // Reserve approximate space for header + annotations + properties + body.
-        out.reserve(128 + msg.body.len())
-
-        // 0x70 Header: [null, null, ttl_ms, null, delivery_count]
-        write_described_section_header(mut out, 0x70)
-        let ttl_ms: Option<u32> = match msg.metadata.time_to_live_ns {
-            .Some(ns) => if ns > 0 { .Some((ns / NS_PER_MS).to_u32()) } else { .None },
-            .None => .None,
-        }
-        let h_pos = out.len()
-        out.push_byte(0xc0)
-        out.push_byte(0)
-        out.push_byte(5)
-        let h_body = out.len()
-        out.push_byte(0x40)
-        out.push_byte(0x40)
-        match ttl_ms {
-            .Some(t) => serviceblood.amqp_codec.encode_primitive(.UInt(t), mut out)?,
-            .None => out.push_byte(0x40),
-        }
-        out.push_byte(0x40)
-        serviceblood.amqp_codec.encode_primitive(.UInt(prior_delivery_count), mut out)?
-        let h_len = out.len() - h_body + 1
-        out.set(h_pos + 1, h_len.to_u8())
-
-        // 0x72 Message Annotations
-        let enqueued_ms = snap.mono_ns_to_wall_ms(msg.enqueued_at_ns)
-        let ann_pairs: u64 = 2
-        if locked_until_ms.is_some() { ann_pairs = ann_pairs + 1 }
-        if msg.metadata.scheduled_enqueue_at_ns.is_some() { ann_pairs = ann_pairs + 1 }
-        if msg.metadata.partition_key.is_some() { ann_pairs = ann_pairs + 1 }
-        let dlq_src = find_app_prop_str(msg.metadata.application_properties, SYM_DEAD_LETTER_SOURCE)
-        if dlq_src.is_some() { ann_pairs = ann_pairs + 1 }
-        let ann_count = ann_pairs * 2
-
-        write_described_section_header(mut out, 0x72)
-        let a_pos = out.len()
-        out.push_byte(0xd1)
-        out.push_u32_be(0)
-        out.push_u32_be(ann_count.to_u32())
-        let a_body = out.len()
-        if locked_until_ms is .Some(ts) {
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_LOCKED_UNTIL)?
-            out.push_byte(0x83)
-            out.push_u64_be(ts.to_u64())
-        }
-        serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_SEQUENCE_NUMBER)?
-        serviceblood.amqp_codec.encode_primitive(.Long(msg.sequence_number.to_i64()), mut out)?
-        serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_ENQUEUED_TIME)?
-        out.push_byte(0x83)
-        out.push_u64_be(enqueued_ms.to_u64())
-        if msg.metadata.scheduled_enqueue_at_ns is .Some(sched_ns) {
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_SCHEDULED_ENQUEUE_TIME)?
-            out.push_byte(0x83)
-            out.push_u64_be(snap.mono_ns_to_wall_ms(sched_ns).to_u64())
-        }
-        if msg.metadata.partition_key is .Some(pk) {
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_PARTITION_KEY)?
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa1, pk)?
-        }
-        if dlq_src is .Some(src) {
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa3, ANN_DEAD_LETTER_SOURCE)?
-            serviceblood.amqp_codec.encode_blob(mut out, 0xa1, src)?
-        }
-        let a_size = out.len() - a_body + 4
-        out.put_u32_be(a_pos + 1, a_size.to_u32())
-
-        // 0x73 Properties (13 fields)
-        write_described_section_header(mut out, 0x73)
-        let p_pos = out.len()
-        out.push_byte(0xd0)
-        out.push_u32_be(0)
-        out.push_u32_be(13)
-        let p_body = out.len()
-        write_opt_str_field(mut out, msg.message_id)?
-        out.push_byte(0x40)
-        write_opt_str_field(mut out, msg.metadata.to)?
-        write_opt_str_field(mut out, msg.metadata.subject)?
-        write_opt_str_field(mut out, msg.metadata.reply_to)?
-        write_opt_str_field(mut out, msg.metadata.correlation_id)?
-        write_opt_sym_field(mut out, msg.metadata.content_type)?
-        out.push_byte(0x40)
-        out.push_byte(0x40)
-        out.push_byte(0x40)
-        write_opt_str_field(mut out, msg.metadata.session_id)?
-        out.push_byte(0x40)
-        write_opt_str_field(mut out, msg.metadata.reply_to_session_id)?
-        let p_size = out.len() - p_body + 4
-        out.put_u32_be(p_pos + 1, p_size.to_u32())
-
-        // 0x74 Application Properties (only if non-empty)
-        if !msg.metadata.application_properties.is_empty() {
-            write_described_section_header(mut out, 0x74)
-            let ap_pos = out.len()
-            out.push_byte(0xd1)
-            out.push_u32_be(0)
-            out.push_u32_be((msg.metadata.application_properties.len() * 2).to_u32())
-            let ap_body = out.len()
-            for pair in msg.metadata.application_properties {
-                serviceblood.amqp_codec.encode_blob(mut out, 0xa1, pair.0)?
-                match pair.1 {
-                    .Null => out.push_byte(0x40),
-                    .Bool(b) => out.push_byte(if b { 0x41 } else { 0x42 }),
-                    .Int(n) => serviceblood.amqp_codec.encode_primitive(.Long(n), mut out)?,
-                    .String(s) => serviceblood.amqp_codec.encode_blob(mut out, 0xa1, s)?,
-                }
-            }
-            let ap_size = out.len() - ap_body + 4
-            out.put_u32_be(ap_pos + 1, ap_size.to_u32())
-        }
-
-        // 0x75 Data section — borrows msg.body directly with ZERO clone!
-        write_described_section_header(mut out, 0x75)
-        serviceblood.amqp_codec.encode_blob(mut out, 0xa0, msg.body)?
-    } catch {
-        err => { fail serviceblood.amqp_batch.BatchCodecError.Codec(err) },
-    }
-}
-
-fn encode_queued_message_full(
-    msg: serviceblood.QueuedMessage,
-    prior_delivery_count: u32,
-    locked_until_ms: Option<i64>,
-    snap: ClockSnapshot,
-) -> Vec<u8> fails { serviceblood.amqp_batch.BatchCodecError } {
-    let out = std.bytes.Bytes.with_capacity(128 + msg.body.len())
-    encode_queued_message_into(mut out, msg, prior_delivery_count, locked_until_ms, snap)?
-    std.bytes.Bytes.into_vec(move out)
 }
 
 fn default_decode_limits() -> serviceblood.amqp_codec.DecodeLimits {
@@ -779,7 +412,7 @@ fn FullBrokerState.enqueue_parsed_message_target(
     target: EntityTarget,
     entity_path: str,
     has_forward: bool,
-    parsed: ParsedIncomingMessage,
+    parsed: serviceblood.amqp_batch.ParsedIncomingMessage,
 ) -> Result<u64, str> needs { std.sys.Clock } {
     let is_future_schedule = match parsed.scheduled_enqueue_time_ms {
         .Some(sched_ms) => {
@@ -851,7 +484,7 @@ fn FullBrokerState.enqueue_parsed_message_target(
 fn FullBrokerState.enqueue_parsed_message(
     mut state: FullBrokerState,
     entity_path: str,
-    parsed: ParsedIncomingMessage,
+    parsed: serviceblood.amqp_batch.ParsedIncomingMessage,
 ) -> Result<u64, str> needs { std.sys.Clock } {
     if state.session_key_for_path(entity_path) is .Some(skey) {
         return state.enqueue_parsed_message_target(.Session { key: skey }, entity_path, false, parsed)
@@ -879,7 +512,7 @@ fn FullBrokerState.enqueue_raw_payload(
         .Err(_) => return .Err("invalid message payload"),
     }
     for msg in move msgs {
-        let parsed = full_message_to_parsed(move msg)
+        let parsed = serviceblood.amqp_batch.full_message_to_parsed(move msg)
         if state.enqueue_parsed_message(entity_path, parsed) is .Err(err) {
             return .Err(err)
         }
@@ -1015,7 +648,7 @@ fn decode_raw_attach(value: serviceblood.amqp_codec.AmqpValue) -> Option<RawAtta
         serviceblood.amqp_links.DESC_SOURCE,
         "amqp:source:list",
     ) {
-        .Some(sf) => if !sf.is_empty() { extract_str_value(sf[0]) } else { .None },
+        .Some(sf) => if !sf.is_empty() { serviceblood.amqp_batch.extract_str_value(sf[0]) } else { .None },
         .None => .None,
     }
     let is_coordinator = serviceblood.amqp_txn.is_coordinator_target(target_value)
@@ -1027,7 +660,7 @@ fn decode_raw_attach(value: serviceblood.amqp_codec.AmqpValue) -> Option<RawAtta
             serviceblood.amqp_links.DESC_TARGET,
             "amqp:target:list",
         ) {
-            .Some(tf) => if !tf.is_empty() { extract_str_value(tf[0]) } else { .None },
+            .Some(tf) => if !tf.is_empty() { serviceblood.amqp_batch.extract_str_value(tf[0]) } else { .None },
             .None => .None,
         }
     }
@@ -1096,12 +729,12 @@ fn extract_dead_letter_reason_from_error(err_val: serviceblood.amqp_codec.AmqpVa
     if !ok { return "" }
     let .List(efields) = body else { return "" }
     let cond = if !efields.is_empty() {
-        extract_str_value(efields[0]) ?? ""
+        serviceblood.amqp_batch.extract_str_value(efields[0]) ?? ""
     } else {
         ""
     }
     let desc_str: Option<str> = if efields.len() > 1 {
-        extract_str_value(efields[1])
+        serviceblood.amqp_batch.extract_str_value(efields[1])
     } else {
         Option.None
     }
@@ -1109,8 +742,8 @@ fn extract_dead_letter_reason_from_error(err_val: serviceblood.amqp_codec.AmqpVa
         if efields[2] is .Map(entries) {
             let i: u64 = 0
             while i + 1 < entries.len() {
-                if extract_str_value(entries[i]) == .Some(SYM_DEAD_LETTER_REASON) {
-                    if extract_str_value(entries[i + 1]) is .Some(r) {
+                if serviceblood.amqp_batch.extract_str_value(entries[i]) == .Some(SYM_DEAD_LETTER_REASON) {
+                    if serviceblood.amqp_batch.extract_str_value(entries[i + 1]) is .Some(r) {
                         return r
                     }
                 }
@@ -1936,14 +1569,14 @@ enum MgmtMutationResult {
 
 fn finalize_mgmt_result(
     move result: MgmtMutationResult,
-    snap: ClockSnapshot,
+    snap: serviceblood.amqp_batch.ClockSnapshot,
 ) -> Option<Vec<u8>> {
     let resp: serviceblood.amqp_management.ManagementResponse = match result {
         .Ready(r) => r,
         .PeekMessages { req, msgs } => {
             let encoded = Vec.with_capacity<Vec<u8>>(msgs.len())
             let ok = for m in msgs {
-                match try encode_queued_message_full(m, 0, .None, snap) {
+                match try serviceblood.amqp_batch.encode_queued_message_full(m, 0, .None, snap) {
                     .Ok(b) => encoded.push(move b),
                     .Err(_) => { break false },
                 }
@@ -1966,7 +1599,7 @@ fn finalize_mgmt_result(
                 let delivery = pair.1
                 let locked_ms = snap.mono_ns_to_wall_ms(delivery.locked_until_ns)
                 let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
-                match try encode_queued_message_full(delivery.message, prior, .Some(locked_ms), snap) {
+                match try serviceblood.amqp_batch.encode_queued_message_full(delivery.message, prior, .Some(locked_ms), snap) {
                     .Ok(b) => out_items.push(serviceblood.amqp_management.ReceiveDeferredItem {
                         lock_token: .Some(tok),
                         message_bytes: move b,
@@ -1988,7 +1621,7 @@ fn finalize_mgmt_result(
         .DeferredDestructive { req, msgs } => {
             let out_items = Vec.with_capacity<serviceblood.amqp_management.ReceiveDeferredItem>(msgs.len())
             let ok = for m in msgs {
-                match try encode_queued_message_full(m, 0, .None, snap) {
+                match try serviceblood.amqp_batch.encode_queued_message_full(m, 0, .None, snap) {
                     .Ok(b) => out_items.push(serviceblood.amqp_management.ReceiveDeferredItem {
                         lock_token: .None,
                         message_bytes: move b,
@@ -2045,7 +1678,7 @@ fn execute_registry_management(
             .Ok(r) => r,
             .Err(_) => return .Ready(serviceblood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
-        let snap = ClockSnapshot.capture()
+        let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
         let exps = Vec.with_capacity<i64>(renew_req.lock_tokens.len())
         for tok_opt in renew_req.lock_tokens {
             let .Some(tok) = tok_opt else {
@@ -2069,14 +1702,14 @@ fn execute_registry_management(
             .Ok(r) => r,
             .Err(_) => return .Ready(serviceblood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
-        let snap = ClockSnapshot.capture()
+        let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
         let seqs = Vec.with_capacity<i64>(sched_req.messages.len())
         for input in sched_req.messages {
             let full = match try serviceblood.amqp_batch.decode_full_message(input.message_bytes.clone(), limits) {
                 .Ok(f) => f,
                 .Err(_) => return .Ready(serviceblood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
             }
-            let parsed = full_message_to_parsed(move full)
+            let parsed = serviceblood.amqp_batch.full_message_to_parsed(move full)
             let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else {
                 return .Ready(serviceblood.amqp_management.make_response(req, 400, "Missing x-opt-scheduled-enqueue-time", .Null))
             }
@@ -2229,7 +1862,7 @@ fn execute_session_management(
             .Ok(r) => r,
             .Err(_) => return .Ready(serviceblood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
-        let snap = ClockSnapshot.capture()
+        let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
         let .Some(sq) = state.session_queues.remove(skey) else {
             return .Ready(serviceblood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
@@ -2239,7 +1872,7 @@ fn execute_session_management(
                 .Ok(f) => f,
                 .Err(_) => { break true },
             }
-            let parsed = full_message_to_parsed(move full)
+            let parsed = serviceblood.amqp_batch.full_message_to_parsed(move full)
             let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else { break true }
             if input.session_id is .Some(sid) { parsed.metadata.session_id = .Some(sid.clone()) }
             if input.partition_key is .Some(pk) { parsed.metadata.partition_key = .Some(pk.clone()) }
@@ -2300,7 +1933,7 @@ fn execute_session_management(
         let .Some(lease) = ls.session_leases_by_link.get_view(link_name) else {
             return .Ready(serviceblood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
         }
-        let snap = ClockSnapshot.capture()
+        let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
         let .Some(sq) = state.session_queues.remove(skey) else {
             return .Ready(serviceblood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
@@ -2705,12 +2338,12 @@ fn encode_outgoing_batch_into(
 ) -> Vec<FailedDeliveryRelease> needs { std.sys.Clock } fails { serviceblood.amqp_transport.FrameError } {
     let failed = Vec.new<FailedDeliveryRelease>()
     if batch.is_empty() { return failed }
-    let snap = ClockSnapshot.capture()
+    let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
     for item in move batch {
         match item {
             .Destructive { channel, handle, delivery_id, msg } => {
                 msg_buf.clear()
-                if (try encode_queued_message_into(mut msg_buf, msg, 0, .None, snap)).is_err() {
+                if (try serviceblood.amqp_batch.encode_queued_message_into(mut msg_buf, msg, 0, .None, snap)).is_err() {
                     continue
                 }
                 let tag: Vec<u8> = [
@@ -2736,7 +2369,7 @@ fn encode_outgoing_batch_into(
                 let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
                 let lock_token = delivery.lock_token
                 msg_buf.clear()
-                if (try encode_queued_message_into(mut msg_buf, delivery.message, prior, .Some(locked_ms), snap)).is_err() {
+                if (try serviceblood.amqp_batch.encode_queued_message_into(mut msg_buf, delivery.message, prior, .Some(locked_ms), snap)).is_err() {
                     failed.push(FailedDeliveryRelease {
                         target,
                         has_dlq_forward,
@@ -2998,7 +2631,7 @@ fn BrokerLinkSession.apply_attach_outcome(
             encode_attach_reply_into(mut out, channel, attach.name, attach.handle, serviceblood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .Some(0), .None)?
         },
         .SessionReceiver { canon, skey, session_id, session_lock_token, locked_until_ns } => {
-            let snap = ClockSnapshot.capture()
+            let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
             let locked_ms = snap.mono_ns_to_wall_ms(locked_until_ns)
             let locked_ticks = unix_ms_to_dotnet_ticks(locked_ms)
             let reply_source = encode_session_source(attach.source_address, session_id)
@@ -3057,7 +2690,7 @@ enum PreparedTransfer {
         target: EntityTarget,
         path: str,
         has_forward: bool,
-        msgs: Vec<ParsedIncomingMessage>,
+        msgs: Vec<serviceblood.amqp_batch.ParsedIncomingMessage>,
         refill_flow: Option<(u32, u32, u32)>,
     },
     EntityTxnSend {
@@ -3240,9 +2873,9 @@ fn BrokerLinkSession.prepare_transfer(
                     }
                 },
                 .None => {
-                    let parsed_msgs = Vec.with_capacity<ParsedIncomingMessage>(decoded.len())
+                    let parsed_msgs = Vec.with_capacity<serviceblood.amqp_batch.ParsedIncomingMessage>(decoded.len())
                     for m in move decoded {
-                        parsed_msgs.push(full_message_to_parsed(move m))
+                        parsed_msgs.push(serviceblood.amqp_batch.full_message_to_parsed(move m))
                     }
                     .EntitySend {
                         delivery_id: did,
@@ -3407,7 +3040,7 @@ fn BrokerLinkSession.encode_transfer_outcome_into(
             encode_raw_disposition_into(mut out, channel, serviceblood.amqp_links.ROLE_RECEIVER, delivery_id, true, wire)?
         },
         .MgmtDone { delivery_id, pre_settled, entity_path, result } => {
-            let snap = ClockSnapshot.capture()
+            let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
             if finalize_mgmt_result(move result, snap) is .Some(resp_bytes) {
                 if ls.find_mgmt_receiver_key(channel, entity_path) is .Some(rkey) {
                     let q = ls.pending_mgmt.remove(rkey) ?? Vec.new<Vec<u8>>()
@@ -4509,7 +4142,7 @@ test "broker loads parity config and routes core properties, abandon, DLQ, and R
 
         // Full properties round-trip.
         let msg = serviceblood.amqp_batch.FullAmqpMessage {
-            message_annotations: [(.Symbol(ANN_PARTITION_KEY), .String("partition"))],
+            message_annotations: [(.Symbol(serviceblood.amqp_batch.ANN_PARTITION_KEY), .String("partition"))],
             properties: .Some(serviceblood.amqp_batch.MessageProperties {
                 message_id: .String("id-1"),
                 to: .String("destination"),
