@@ -1,0 +1,705 @@
+namespace servicebus_blood.amqp_codec
+
+/// Resource limits for untrusted AMQP input.
+@derive(Copy)
+pub struct DecodeLimits {
+    max_depth: u64 = 32
+    max_bytes: u64 = 1048576
+    max_elements: u64 = 65536
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    Truncated,
+    DepthLimit,
+    ByteLimit,
+    ElementLimit,
+    OddMapCount,
+    SizeMismatch,
+    UnknownFormat,
+    InvalidUtf8,
+    InvalidSymbol,
+    TrailingBytes,
+}
+
+@derive(Eq)
+pub enum AmqpValue {
+    Null,
+    Bool(bool),
+    UByte(u8),
+    UShort(u16),
+    UInt(u32),
+    ULong(u64),
+    Int(i32),
+    Long(i64),
+    Timestamp(i64),
+    Uuid(Vec<u8>),
+    Binary(Vec<u8>),
+    String(str),
+    Symbol(str),
+    List(Vec<AmqpValue>),
+    Map(Vec<AmqpValue>),
+    Array { constructor: u8, values: Vec<AmqpValue> },
+    DescribedArray { descriptors: Vec<AmqpValue>, constructor: u8, values: Vec<AmqpValue> },
+    Described(AmqpValue, AmqpValue),
+}
+
+/// Properties are represented by the AMQP list itself. Its positions 0, 2,
+/// 4, 5 and 6 are message-id, to, reply-to, correlation-id and content-type.
+@derive(Eq)
+pub enum MessageSection {
+    Header(AmqpValue),
+    Properties(AmqpValue),
+    ApplicationProperties(AmqpValue),
+    Data(Vec<u8>),
+    AmqpValue(AmqpValue),
+}
+
+/// A bounded cursor. Lengths are checked against the input and limits before
+/// callers copy or allocate any data.
+pub struct Decoder {
+    input: Vec<u8>,
+    offset: u64,
+    end: u64,
+    elements: u64,
+    limits: DecodeLimits,
+}
+
+pub fn Decoder.new(move input: Vec<u8>, limits: DecodeLimits) -> Decoder fails { CodecError } {
+    if input.len() > limits.max_bytes { fail .ByteLimit }
+    let end = input.len()
+    Decoder { input: move input, offset: 0, end, elements: 0, limits }
+}
+
+pub fn Decoder.remaining(decoder: Decoder) -> u64 {
+    decoder.end - decoder.offset
+}
+
+pub fn Decoder.read_u8(mut decoder: Decoder) -> u8 fails { CodecError } {
+    if decoder.remaining() < 1 { fail .Truncated }
+    let byte = decoder.input[decoder.offset]
+    decoder.offset = decoder.offset + 1
+    byte
+}
+
+pub fn Decoder.read_u32(mut decoder: Decoder) -> u32 fails { CodecError } {
+    if decoder.remaining() < 4 { fail .Truncated }
+    let a = decoder.read_u8()?.to_u32()
+    let b = decoder.read_u8()?.to_u32()
+    let c = decoder.read_u8()?.to_u32()
+    let d = decoder.read_u8()?.to_u32()
+    (a << 24) | (b << 16) | (c << 8) | d
+}
+
+pub fn Decoder.read_unsigned(mut decoder: Decoder, width: u64) -> u64 fails { CodecError } {
+    if width > 8 { fail .SizeMismatch }
+    if decoder.remaining() < width { fail .Truncated }
+    let value: u64 = 0
+    for _ in 0..width {
+        value = (value << 8) | decoder.read_u8()?.to_u64()
+    }
+    value
+}
+
+pub fn Decoder.read_bytes(mut decoder: Decoder, length: u64) -> Vec<u8> fails { CodecError } {
+    decoder.check_length(length)?
+    let bytes = Vec.with_capacity<u8>(length)
+    for _ in 0..length {
+        bytes.push(decoder.read_u8()?)
+    }
+    bytes
+}
+
+pub fn Decoder.check_length(decoder: Decoder, length: u64) -> () fails { CodecError } {
+    if length > decoder.limits.max_bytes { fail .ByteLimit }
+    if length > decoder.remaining() { fail .Truncated }
+}
+
+pub fn Decoder.check_elements(decoder: Decoder, count: u64) -> () fails { CodecError } {
+    if count > decoder.limits.max_elements - decoder.elements { fail .ElementLimit }
+}
+
+pub fn Decoder.check_depth(decoder: Decoder, depth: u64) -> () fails { CodecError } {
+    if depth > decoder.limits.max_depth { fail .DepthLimit }
+}
+
+pub fn decode_inner(mut decoder: Decoder, depth: u64) -> AmqpValue fails { CodecError } {
+    decoder.check_depth(depth)?
+    let code = decoder.read_u8()?
+    decode_code(mut decoder, code, depth)?
+}
+
+pub fn decode_code(mut decoder: Decoder, code: u8, depth: u64) -> AmqpValue fails { CodecError } {
+    decoder.check_depth(depth)?
+    match code {
+        0x00 => {
+            let descriptor = decode_inner(mut decoder, depth + 1)?
+            if !(descriptor is .ULong(_) | .Symbol(_)) { fail .UnknownFormat }
+            let value = decode_inner(mut decoder, depth + 1)?
+            .Described(move descriptor, move value)
+        },
+        0x40 => .Null,
+        0x41 => .Bool(true),
+        0x42 => .Bool(false),
+        0x43 => .UInt(0),
+        0x44 => .ULong(0),
+        0x50 => .UByte(decoder.read_u8()?),
+        0x52 => .UInt(decoder.read_u8()?.to_u32()),
+        0x53 => .ULong(decoder.read_u8()?.to_u64()),
+        0x54 => .Int(decoder.read_u8()?.to_i8().to_i32()),
+        0x55 => .Long(decoder.read_u8()?.to_i8().to_i64()),
+        0x56 => {
+            let b = decoder.read_u8()?
+            if b > 1 { fail .UnknownFormat }
+            .Bool(b == 1)
+        },
+        0x60 => .UShort(decoder.read_unsigned(2)?.to_u16()),
+        0x70 => .UInt(decoder.read_unsigned(4)?.to_u32()),
+        0x71 => .Int(decoder.read_unsigned(4)?.to_i32()),
+        0x80 => .ULong(decoder.read_unsigned(8)?),
+        0x81 => .Long(decoder.read_unsigned(8)?.to_i64()),
+        0x83 => .Timestamp(decoder.read_unsigned(8)?.to_i64()),
+        0x98 => .Uuid(decoder.read_bytes(16)?),
+        0x45 => .List([]),
+        0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xe0 | 0xf0 => {
+            let wide = code == 0xd0 || code == 0xd1 || code == 0xf0
+            let size = if wide { decoder.read_u32()?.to_u64() } else { decoder.read_u8()?.to_u64() }
+            decoder.check_length(size)?
+            let count_width: u64 = if wide { 4 } else { 1 }
+            if size < count_width { fail .SizeMismatch }
+            let old_end = decoder.end
+            decoder.end = decoder.offset + size
+            let count = if wide { decoder.read_u32()?.to_u64() } else { decoder.read_u8()?.to_u64() }
+            decoder.check_elements(count)?
+            if (code == 0xc1 || code == 0xd1) && count % 2 != 0 { fail .OddMapCount }
+            decoder.elements = decoder.elements + count
+            let array = code == 0xe0 || code == 0xf0
+            let constructor: u8 = if array { decoder.read_u8()? } else { 0 }
+            let descriptors = Vec.new<AmqpValue>()
+            while array && constructor == 0x00 {
+                decoder.check_elements(1)?
+                decoder.elements = decoder.elements + 1
+                let d = decode_inner(mut decoder, depth + 1 + descriptors.len())?
+                if !(d is .ULong(_) | .Symbol(_)) { fail .UnknownFormat }
+                descriptors.push(move d)
+                constructor = decoder.read_u8()?
+            }
+            if array && !valid_array_constructor(constructor) { fail .UnknownFormat }
+            if !array && count > decoder.remaining() { fail .Truncated }
+            if array {
+                let minimum = array_item_minimum(constructor)
+                if minimum > 0 && count > decoder.remaining() / minimum { fail .Truncated }
+            }
+            let values = Vec.new<AmqpValue>()
+            for _ in 0..count {
+                let value = if array { decode_code(mut decoder, constructor, depth + 1 + descriptors.len())? }
+                            else { decode_inner(mut decoder, depth + 1)? }
+                values.push(move value)
+            }
+            if decoder.remaining() != 0 { fail .SizeMismatch }
+            decoder.end = old_end
+            if !descriptors.is_empty() {
+                .DescribedArray { descriptors: move descriptors, constructor, values: move values }
+            }
+            else if array { .Array { constructor, values: move values } }
+            else if code == 0xc1 || code == 0xd1 { .Map(move values) }
+            else { .List(move values) }
+        },
+        0xa0 | 0xa1 | 0xa3 | 0xb0 | 0xb1 | 0xb3 => {
+            let length = if code < 0xb0 { decoder.read_u8()?.to_u64() } else { decoder.read_u32()?.to_u64() }
+            let bytes = decoder.read_bytes(length)?
+            if code == 0xa0 || code == 0xb0 { return .Binary(move bytes) }
+            if code == 0xa3 || code == 0xb3 { check_symbol(bytes)? }
+            let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => { fail .InvalidUtf8 } }
+            if code == 0xa1 || code == 0xb1 { .String(move text) } else { .Symbol(move text) }
+        },
+        _ => { fail .UnknownFormat },
+    }
+}
+
+pub fn decode(move input: Vec<u8>, limits: DecodeLimits) -> AmqpValue fails { CodecError } {
+    let decoder = Decoder.new(move input, limits)?
+    let value = decode_inner(mut decoder, 0)?
+    if decoder.remaining() != 0 { fail .TrailingBytes }
+    value
+}
+
+pub fn encode_primitive(value: AmqpValue, mut out: std.bytes.Bytes) -> () fails { CodecError } {
+    match value {
+        .Null => out.push_byte(0x40),
+        .Bool(b) => { if b { out.push_byte(0x41) } else { out.push_byte(0x42) } },
+        .UByte(n) => { out.push_byte(0x50); out.push_byte(n) },
+        .UShort(n) => { out.push_byte(0x60); out.push_u16_be(n) },
+        .UInt(n) => {
+            if n == 0 { out.push_byte(0x43) }
+            else if n <= 255 { out.push_byte(0x52); out.push_byte(n.to_u8()) }
+            else { out.push_byte(0x70); out.push_u32_be(n) }
+        },
+        .ULong(n) => {
+            if n == 0 { out.push_byte(0x44) }
+            else if n <= 255 { out.push_byte(0x53); out.push_byte(n.to_u8()) }
+            else { out.push_byte(0x80); out.push_u64_be(n) }
+        },
+        .Int(n) => {
+            if n >= -128 && n <= 127 { out.push_byte(0x54); out.push_byte(n.to_u8()) }
+            else { out.push_byte(0x71); out.push_u32_be(n.to_u32()) }
+        },
+        .Long(n) => {
+            if n >= -128 && n <= 127 { out.push_byte(0x55); out.push_byte(n.to_u8()) }
+            else { out.push_byte(0x81); out.push_u64_be(n.to_u64()) }
+        },
+        .Timestamp(n) => { out.push_byte(0x83); out.push_u64_be(n.to_u64()) },
+        .Uuid(bytes) => {
+            if bytes.len() != 16 { fail .SizeMismatch }
+            out.push_byte(0x98)
+            out.push_bytes(bytes)
+        },
+        .Binary(bytes) => encode_blob(mut out, 0xa0, bytes)?,
+        .String(text) => encode_blob(mut out, 0xa1, text)?,
+        .Symbol(text) => {
+            check_symbol(text)?
+            encode_blob(mut out, 0xa3, text)?
+        },
+        .List(values) => encode_container(mut out, 0xc0, values, 0)?,
+        .Map(values) => {
+            if values.len() % 2 != 0 { fail .OddMapCount }
+            encode_container(mut out, 0xc1, values, 0)?
+        },
+        .Array { constructor, values } => encode_container(mut out, 0xe0, values, constructor)?,
+        .DescribedArray { descriptors, constructor, values } => {
+            if descriptors.is_empty() { fail .UnknownFormat }
+            if !valid_array_constructor(constructor) { fail .UnknownFormat }
+            if values.len() > 4294967295 { fail .ElementLimit }
+            let payload = std.bytes.Bytes.new()
+            for descriptor in descriptors {
+                if !(descriptor is .ULong(_) | .Symbol(_)) { fail .UnknownFormat }
+                payload.push_byte(0x00)
+                encode_primitive(descriptor, mut payload)?
+            }
+            payload.push_byte(constructor)
+            for element in values { encode_array_item(element, constructor, mut payload)? }
+            write_container(mut out, 0xe0, values.len(), payload.view_of())?
+        },
+        .Described(descriptor, body) => {
+            if !(descriptor is .ULong(_) | .Symbol(_)) { fail .UnknownFormat }
+            out.push_byte(0x00)
+            encode_primitive(descriptor, mut out)?
+            encode_primitive(body, mut out)?
+        },
+    }
+}
+
+pub fn encode_container(mut out: std.bytes.Bytes, code: u8, values: Vec<AmqpValue>, constructor: u8) -> () fails { CodecError } {
+    if values.len() > 4294967295 { fail .ElementLimit }
+    if code == 0xc0 && values.is_empty() { out.push_byte(0x45); return }
+    let payload = std.bytes.Bytes.new()
+    if code == 0xe0 {
+        if !valid_array_constructor(constructor) { fail .UnknownFormat }
+        payload.push_byte(constructor)
+    }
+    for value in values {
+        if code == 0xe0 {
+            encode_array_item(value, constructor, mut payload)?
+        } else {
+            encode_primitive(value, mut payload)?
+        }
+    }
+    write_container(mut out, code, values.len(), payload.view_of())?
+}
+
+pub fn write_container(mut out: std.bytes.Bytes, code: u8, count: u64, payload: [u8]) -> () fails { CodecError } {
+    if payload.len() > 4294967291 { fail .ByteLimit }
+    if payload.len() + 1 <= 255 && count <= 255 {
+        out.push_byte(code)
+        out.push_byte((payload.len() + 1).to_u8())
+        out.push_byte(count.to_u8())
+    } else {
+        out.push_byte(code + 0x10)
+        out.push_u32_be((payload.len() + 4).to_u32())
+        out.push_u32_be(count.to_u32())
+    }
+    out.push_bytes(payload)
+}
+
+pub fn valid_array_constructor(code: u8) -> bool {
+    code == 0x41 || code == 0x42 || code == 0x43 || code == 0x44 ||
+    code == 0x45 || code == 0x50 || code == 0x52 || code == 0x53 ||
+    code == 0x54 || code == 0x55 || code == 0x56 || code == 0x60 ||
+    code == 0x70 || code == 0x71 || code == 0x80 || code == 0x81 ||
+    code == 0x83 || code == 0x98 || code == 0xa0 || code == 0xa1 ||
+    code == 0xa3 || code == 0xb0 || code == 0xb1 || code == 0xb3 ||
+    code == 0xc0 || code == 0xc1 || code == 0xd0 || code == 0xd1 ||
+    code == 0xe0 || code == 0xf0
+}
+
+pub fn array_item_minimum(code: u8) -> u64 {
+    match code {
+        0x41 | 0x42 | 0x43 | 0x44 | 0x45 => 0,
+        0x50 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0xa0 | 0xa1 | 0xa3 => 1,
+        0x60 | 0xc0 | 0xc1 => 2,
+        0xe0 => 3,
+        0x70 | 0x71 | 0xb0 | 0xb1 | 0xb3 => 4,
+        0x80 | 0x81 | 0x83 | 0xd0 | 0xd1 => 8,
+        0xf0 => 9,
+        0x98 => 16,
+        _ => 0,
+    }
+}
+
+pub fn encode_array_item(value: AmqpValue, code: u8, mut out: std.bytes.Bytes) -> () fails { CodecError } {
+    match value {
+        .Bool(n) => {
+            if code == 0x56 { out.push_byte(if n { 1 } else { 0 }) }
+            else if (code == 0x41 && n) || (code == 0x42 && !n) { }
+            else { fail .UnknownFormat }
+        },
+        .UInt(n) => {
+            if code == 0x43 && n == 0 { }
+            else if code == 0x52 && n <= 255 { out.push_byte(n.to_u8()) }
+            else if code == 0x70 { out.push_u32_be(n) }
+            else { fail .UnknownFormat }
+        },
+        .ULong(n) => {
+            if code == 0x44 && n == 0 { }
+            else if code == 0x53 && n <= 255 { out.push_byte(n.to_u8()) }
+            else if code == 0x80 { out.push_u64_be(n) }
+            else { fail .UnknownFormat }
+        },
+        .Int(n) => {
+            if code == 0x54 && n >= -128 && n <= 127 { out.push_byte(n.to_u8()) }
+            else if code == 0x71 { out.push_u32_be(n.to_u32()) }
+            else { fail .UnknownFormat }
+        },
+        .Long(n) => {
+            if code == 0x55 && n >= -128 && n <= 127 { out.push_byte(n.to_u8()) }
+            else if code == 0x81 { out.push_u64_be(n.to_u64()) }
+            else { fail .UnknownFormat }
+        },
+        .Binary(bytes) => encode_array_blob(mut out, code, 0xa0, bytes)?,
+        .String(text) => encode_array_blob(mut out, code, 0xa1, text)?,
+        .Symbol(text) => {
+            check_symbol(text)?
+            encode_array_blob(mut out, code, 0xa3, text)?
+        },
+        _ => {
+            let item = std.bytes.Bytes.new()
+            encode_primitive(value, mut item)?
+            let bytes = item.view_of()
+            if bytes.len() == 0 { fail .UnknownFormat }
+            if bytes[0] == code {
+                out.push_bytes(bytes[1..])
+            } else if bytes[0] == 0x45 && code == 0xc0 {
+                out.push_byte(1)
+                out.push_byte(0)
+            } else if bytes[0] == 0x45 && code == 0xd0 {
+                out.push_u32_be(4)
+                out.push_u32_be(0)
+            } else if (code == 0xd0 && bytes[0] == 0xc0) ||
+                      (code == 0xd1 && bytes[0] == 0xc1) ||
+                      (code == 0xf0 && bytes[0] == 0xe0) {
+                out.push_u32_be(bytes[1].to_u32() + 3)
+                out.push_u32_be(bytes[2].to_u32())
+                out.push_bytes(bytes[3..])
+            } else { fail .UnknownFormat }
+        },
+    }
+}
+
+pub fn encode_array_blob(mut out: std.bytes.Bytes, code: u8, small: u8, bytes: [u8]) -> () fails { CodecError } {
+    if bytes.len() > 4294967295 { fail .ByteLimit }
+    if code == small && bytes.len() <= 255 { out.push_byte(bytes.len().to_u8()) }
+    else if code == small + 0x10 { out.push_u32_be(bytes.len().to_u32()) }
+    else { fail .UnknownFormat }
+    out.push_bytes(bytes)
+}
+
+pub fn check_symbol(bytes: [u8]) -> () fails { CodecError } {
+    for byte in bytes {
+        if byte > 127 { fail .InvalidSymbol }
+    }
+}
+
+pub fn encode_blob(mut out: std.bytes.Bytes, code: u8, bytes: [u8]) -> () fails { CodecError } {
+    if bytes.len() > 4294967295 { fail .ByteLimit }
+    if bytes.len() <= 255 {
+        out.push_byte(code)
+        out.push_byte(bytes.len().to_u8())
+    } else {
+        out.push_byte(code + 0x10)
+        out.push_u32_be(bytes.len().to_u32())
+    }
+    out.push_bytes(bytes)
+}
+
+pub fn encode(value: AmqpValue) -> Vec<u8> fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    encode_primitive(value, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_message(sections: Vec<MessageSection>) -> Vec<u8> fails { CodecError } {
+    let out = std.bytes.Bytes.new()
+    let previous: u8 = 0
+    for section in sections {
+        let (descriptor, value) = match section {
+            .Header(v) => (0x70u8, v.clone()),
+            .Properties(v) => (0x73u8, v.clone()),
+            .ApplicationProperties(v) => (0x74u8, v.clone()),
+            .Data(v) => (0x75u8, AmqpValue.Binary(v.clone())),
+            .AmqpValue(v) => (0x77u8, v.clone()),
+        }
+        check_section(descriptor, previous, value)?
+        previous = descriptor
+        out.push_byte(0x00)
+        out.push_byte(0x53)
+        out.push_byte(descriptor)
+        encode_primitive(value, mut out)?
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn check_section(code: u8, previous: u8, value: AmqpValue) -> () fails { CodecError } {
+    if code < previous || (code == previous && code != 0x75) { fail .SizeMismatch }
+    if previous == 0x75 && code == 0x77 { fail .SizeMismatch }
+    if (code == 0x70 || code == 0x73) && !(value is .List(_)) { fail .UnknownFormat }
+    if code == 0x74 && !(value is .Map(_)) { fail .UnknownFormat }
+    if code == 0x75 && !(value is .Binary(_)) { fail .UnknownFormat }
+    if code != 0x70 && code != 0x73 && code != 0x74 && code != 0x75 && code != 0x77 { fail .UnknownFormat }
+}
+
+pub fn decode_message(move input: Vec<u8>, limits: DecodeLimits) -> Vec<MessageSection> fails { CodecError } {
+    let decoder = Decoder.new(move input, limits)?
+    let result = Vec.new<MessageSection>()
+    let previous: u8 = 0
+    while decoder.remaining() > 0 {
+        decoder.check_elements(1)?
+        decoder.elements = decoder.elements + 1
+        let item = decode_inner(mut decoder, 0)?
+        let .Described(descriptor, value) = move item else { fail .UnknownFormat }
+        let code: u8 = match descriptor {
+            .ULong(number) => {
+                if number > 255 { fail .UnknownFormat }
+                number.to_u8()
+            },
+            .Symbol(name) => {
+                if name == "amqp:header:list" { 0x70 }
+                else if name == "amqp:properties:list" { 0x73 }
+                else if name == "amqp:application-properties:map" { 0x74 }
+                else if name == "amqp:data:binary" { 0x75 }
+                else if name == "amqp:amqp-value:*" { 0x77 }
+                else { fail .UnknownFormat }
+            },
+            _ => { fail .UnknownFormat },
+        }
+        check_section(code, previous, value)?
+        previous = code
+        match code {
+            0x70 => result.push(.Header(move value)),
+            0x73 => result.push(.Properties(move value)),
+            0x74 => result.push(.ApplicationProperties(move value)),
+            0x75 => {
+                let .Binary(bytes) = move value else { fail .UnknownFormat }
+                result.push(.Data(move bytes))
+            },
+            0x77 => result.push(.AmqpValue(move value)),
+            _ => { fail .UnknownFormat },
+        }
+    }
+    result
+}
+
+test "primitive exact fixtures" {
+    let value = AmqpValue.UInt(256)
+    assert encode(value)? == [0x70u8, 0x00, 0x00, 0x01, 0x00]
+    assert decode([0x70u8, 0x00, 0x00, 0x01, 0x00], DecodeLimits {})? == value
+    assert encode(AmqpValue.Int(-1))? == [0x54u8, 0xff]
+    assert decode([0x54u8, 0xff], DecodeLimits {})? == AmqpValue.Int(-1)
+}
+
+fn fixture(value: AmqpValue, wire: Vec<u8>) -> () fails { CodecError } {
+    assert encode(value)? == wire
+    assert decode(wire.clone(), DecodeLimits {})? == value
+    for n in 0..wire.len() {
+        assert (try decode(wire.slice(0, n), DecodeLimits {})).is_err()
+    }
+}
+
+test "primitive and alternate wire forms" {
+    fixture(.Null, [0x40u8])?
+    fixture(.Bool(true), [0x41u8])?
+    fixture(.Bool(false), [0x42u8])?
+    fixture(.UByte(255), [0x50u8, 255])?
+    fixture(.UShort(0x1234), [0x60u8, 0x12, 0x34])?
+    fixture(.UInt(0), [0x43u8])?
+    fixture(.UInt(255), [0x52u8, 255])?
+    fixture(.ULong(0), [0x44u8])?
+    fixture(.ULong(255), [0x53u8, 255])?
+    fixture(.ULong(256), [0x80u8, 0, 0, 0, 0, 0, 0, 1, 0])?
+    fixture(.Int(-129), [0x71u8, 0xff, 0xff, 0xff, 0x7f])?
+    fixture(.Long(-1), [0x55u8, 0xff])?
+    fixture(.Long(-129), [0x81u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f])?
+    fixture(.Timestamp(1), [0x83u8, 0, 0, 0, 0, 0, 0, 0, 1])?
+    fixture(.Uuid([0u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]), [0x98u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])?
+    fixture(.Binary([1u8, 2]), [0xa0u8, 2, 1, 2])?
+    fixture(.String("ok"), [0xa1u8, 2, 0x6f, 0x6b])?
+    fixture(.Symbol("x"), [0xa3u8, 1, 0x78])?
+    assert decode([0x56u8, 1], DecodeLimits {})? == AmqpValue.Bool(true)
+    assert decode([0x70u8, 0, 0, 0, 0], DecodeLimits {})? == AmqpValue.UInt(0)
+    assert decode([0x80u8, 0, 0, 0, 0, 0, 0, 0, 0], DecodeLimits {})? == AmqpValue.ULong(0)
+}
+
+test "container exact fixtures" {
+    let list = AmqpValue.List([.UInt(1), .Null])
+    let list_wire: Vec<u8> = [0xc0u8, 4, 2, 0x52, 1, 0x40]
+    assert encode(list)? == list_wire
+    assert decode(move list_wire, DecodeLimits {})? == list
+    let map = AmqpValue.Map([.String("a"), .Bool(true)])
+    let map_wire: Vec<u8> = [0xc1u8, 5, 2, 0xa1, 1, 0x61, 0x41]
+    assert encode(map)? == map_wire
+    assert decode(move map_wire, DecodeLimits {})? == map
+    let array = AmqpValue.Array { constructor: 0xa3, values: [.Symbol("PLAIN"), .Symbol("ANONYMOUS")] }
+    let array_wire: Vec<u8> = [0xe0u8, 18, 2, 0xa3, 5, 0x50, 0x4c, 0x41, 0x49, 0x4e, 9, 0x41, 0x4e, 0x4f, 0x4e, 0x59, 0x4d, 0x4f, 0x55, 0x53]
+    assert encode(array)? == array_wire
+    assert decode(move array_wire, DecodeLimits {})? == array
+    let described = AmqpValue.Described(.ULong(0x40), .List([]))
+    let described_wire: Vec<u8> = [0x00u8, 0x53, 0x40, 0x45]
+    assert encode(described)? == described_wire
+    assert decode(move described_wire, DecodeLimits {})? == described
+    fixture(.Described(.Symbol("tag"), .Null), [0x00u8, 0xa3, 3, 0x74, 0x61, 0x67, 0x40])?
+    fixture(.DescribedArray { descriptors: [.ULong(0x40)], constructor: 0x52, values: [.UInt(1), .UInt(2)] },
+        [0xe0u8, 7, 2, 0x00, 0x53, 0x40, 0x52, 1, 2])?
+    fixture(.DescribedArray { descriptors: [.ULong(0x40), .Symbol("x")], constructor: 0x52, values: [.UInt(1)] },
+        [0xe0u8, 10, 1, 0x00, 0x53, 0x40, 0x00, 0xa3, 1, 0x78, 0x52, 1])?
+    fixture(.Array { constructor: 0x70, values: [.UInt(0), .UInt(256)] },
+        [0xe0u8, 10, 2, 0x70, 0, 0, 0, 0, 0, 0, 1, 0])?
+    fixture(.Array { constructor: 0xd0, values: [.List([]), .List([.UInt(1)])] },
+        [0xe0u8, 20, 2, 0xd0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 1, 0x52, 1])?
+}
+
+test "wide encodings" {
+    let payload = Vec.filled<u8>(256, 0x61)
+    let binary = AmqpValue.Binary(payload)
+    let encoded = encode(binary)?
+    assert encoded[0] == 0xb0
+    assert decode(move encoded, DecodeLimits {})? == binary
+    let list = AmqpValue.List([binary.clone()])
+    let encoded_list = encode(list)?
+    assert encoded_list[0] == 0xd0
+    assert decode(move encoded_list, DecodeLimits {})? == list
+    let map = AmqpValue.Map([.String("key"), binary.clone()])
+    let encoded_map = encode(map)?
+    assert encoded_map[0] == 0xd1
+    assert decode(move encoded_map, DecodeLimits {})? == map
+    let array = AmqpValue.Array { constructor: 0xb0, values: [binary.clone()] }
+    let encoded_array = encode(array)?
+    assert encoded_array[0] == 0xf0
+    assert decode(move encoded_array, DecodeLimits {})? == array
+}
+
+test "message section exact fixtures" {
+    let message: Vec<MessageSection> = [
+        .Header(.List([.Bool(true)])),
+        .Properties(.List([.String("id"), .Null, .String("orders"), .Null, .String("reply"), .String("cid"), .Symbol("text/plain")])),
+        .ApplicationProperties(.Map([.String("key"), .String("value")])),
+        .Data([0xdeu8, 0xad]),
+    ]
+    let wire: Vec<u8> = [
+        0x00u8, 0x53, 0x70, 0xc0, 2, 1, 0x41,
+        0x00, 0x53, 0x73, 0xc0, 39, 7, 0xa1, 2, 0x69, 0x64, 0x40,
+        0xa1, 6, 0x6f, 0x72, 0x64, 0x65, 0x72, 0x73, 0x40,
+        0xa1, 5, 0x72, 0x65, 0x70, 0x6c, 0x79,
+        0xa1, 3, 0x63, 0x69, 0x64,
+        0xa3, 10, 0x74, 0x65, 0x78, 0x74, 0x2f, 0x70, 0x6c, 0x61, 0x69, 0x6e,
+        0x00, 0x53, 0x74, 0xc1, 13, 2, 0xa1, 3, 0x6b, 0x65, 0x79, 0xa1, 5, 0x76, 0x61, 0x6c, 0x75, 0x65,
+        0x00, 0x53, 0x75, 0xa0, 2, 0xde, 0xad,
+    ]
+    assert encode_message(message)? == wire
+    assert decode_message(move wire, DecodeLimits {})? == message
+    let value_message: Vec<MessageSection> = [.AmqpValue(.String("ok"))]
+    let value_wire: Vec<u8> = [0x00u8, 0x53, 0x77, 0xa1, 2, 0x6f, 0x6b]
+    assert encode_message(value_message)? == value_wire
+    for n in 1..value_wire.len() {
+        assert (try decode_message(value_wire.slice(0, n), DecodeLimits {})).is_err()
+    }
+    assert decode_message(move value_wire, DecodeLimits {})? == value_message
+}
+
+fn next_seed(mut seed: u64) -> u64 {
+    seed = (seed * 25173 + 13849) % 65536
+    seed
+}
+
+fn random_value(mut seed: u64, depth: u64) -> AmqpValue {
+    let n = next_seed(mut seed)
+    if depth == 0 {
+        match (n / 256) % 7 {
+            0 => .Null,
+            1 => .Bool(n % 2 == 0),
+            2 => .UInt(n.to_u32()),
+            3 => .ULong(n),
+            4 => .Int(n.to_i32() - 32768),
+            5 => .String("hello"),
+            _ => .Binary([n.to_u8()]),
+        }
+    } else {
+        match (n / 256) % 4 {
+            0 => .List([random_value(mut seed, depth - 1), random_value(mut seed, depth - 1)]),
+            1 => .Map([.String("key"), random_value(mut seed, depth - 1)]),
+            2 => .Described(.ULong(0x123), random_value(mut seed, depth - 1)),
+            _ => random_value(mut seed, 0),
+        }
+    }
+}
+
+test "deterministic value and message round trips" {
+    let seed: u64 = 127
+    for _ in 0..1000 {
+        let value = random_value(mut seed, 3)
+        let bytes = encode(value)?
+        assert decode(move bytes, DecodeLimits {})? == value
+        let message: Vec<MessageSection> = [.Header(.List([.Bool(true)])), .AmqpValue(value.clone())]
+        let message_bytes = encode_message(message)?
+        assert decode_message(move message_bytes, DecodeLimits {})? == message
+    }
+}
+
+test "truncated values and malformed inputs are rejected" {
+    let value = AmqpValue.Described(.ULong(0x40), .List([.String("hello"), .Map([.Symbol("a"), .Binary([1u8, 2, 3])])]))
+    let bytes = encode(value)?
+    for n in 0..bytes.len() {
+        assert (try decode(bytes.slice(0, n), DecodeLimits {})).is_err()
+    }
+    assert (try decode([0xb0u8, 0x7f, 0xff, 0xff, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xb1u8, 0x7f, 0xff, 0xff, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xd0u8, 0x7f, 0xff, 0xff, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xd1u8, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xf0u8, 0, 0, 0, 5, 0x7f, 0xff, 0xff, 0xff, 0x41], DecodeLimits {})).is_err()
+    assert (try decode([0xc1u8, 2, 1, 0x40], DecodeLimits {})).is_err()
+    assert (try decode([0xc0u8, 3, 1, 0x40, 0x40], DecodeLimits {})).is_err()
+    assert (try decode([0xa1u8, 1, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xffu8], DecodeLimits {})).is_err()
+    assert (try decode([0xe0u8, 2, 0, 0xff], DecodeLimits {})).is_err()
+    assert (try decode([0xc0u8, 5, 1, 0xc0, 2, 1, 0x40], DecodeLimits { max_depth: 1, ..DecodeLimits {} })).is_err()
+    let bad_utf8 = try decode([0xa1u8, 1, 0xff], DecodeLimits {})
+    assert bad_utf8 is .Err(.InvalidUtf8)
+    let bad_map = try decode([0xc1u8, 2, 1, 0x40], DecodeLimits {})
+    assert bad_map is .Err(.OddMapCount)
+    let bad_code = try decode([0xffu8], DecodeLimits {})
+    assert bad_code is .Err(.UnknownFormat)
+    let depth = try decode([0xc0u8, 5, 1, 0xc0, 2, 1, 0x40], DecodeLimits { max_depth: 1, ..DecodeLimits {} })
+    assert depth is .Err(.DepthLimit)
+}
+
+test "bounded cursor checks input before reads" {
+    let d = Decoder.new([0x01u8, 0x02, 0x03, 0x04], DecodeLimits {})?
+    assert d.read_u32()? == 0x01020304
+    assert (try d.read_u8()).is_err()
+}
+
+test "bounded cursor rejects hostile lengths" {
+    let d = Decoder.new([0x7fu8, 0xff, 0xff, 0xff], DecodeLimits {})?
+    let length = d.read_u32()?.to_u64()
+    assert (try d.check_length(length)).is_err()
+    assert (try d.check_elements(length)).is_err()
+    assert (try d.check_depth(33)).is_err()
+}
