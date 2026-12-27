@@ -37,6 +37,7 @@ After AMQP `Open` and session `Begin`, clients attach a request sender link targ
     - Invalid operation or missing/malformed required fields: `status-code = 400` (`int`), `status-description = "Bad Request"`.
   - Message body: omitted.
   - If the client's `$cbs` transfer was not pre-settled, the server acknowledges settlement with an `accepted` `Disposition` (`settled = true`).
+  - The response is queued until the `$cbs` receiver grants link credit. Each response consumes one credit.
 
 ### 3. Queue Addressing & Unknown Entities
 
