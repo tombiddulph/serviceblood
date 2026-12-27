@@ -2,6 +2,7 @@ namespace servicebus_blood.http_health
 
 /// Maximum request header size, including the terminating CRLF.
 pub const MAX_REQUEST_BYTES: u64 = 4096
+const REQUEST_TIMEOUT_NS: u64 = 2_000_000_000
 
 pub struct HealthConfig {
     pub host: str = "127.0.0.1",
@@ -106,73 +107,140 @@ pub fn bind_health_listener(cfg: HealthConfig) -> (std.os.Fd, u16)
     (move listener, port)
 }
 
-fn serve_health_connection(move fd: std.os.Fd) -> () needs { std.sys.Net, std.tasks.Tasks } {
+fn wait_readable(fd: view std.os.Fd, deadline_ns: u64) -> bool
+    needs { std.sys.Poll } {
+    if std.sync.wait_clock_ns() >= deadline_ns { return false }
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    let borrowed = std.os.Fd.borrow(fd)
+    let src = match try slot.io(borrowed, std.sys.Interest.of(.Readable)) {
+        .Ok(src) => src,
+        .Err(_) => return false,
+    }
+    let ready: Option<Option<u32>> = try std.sync.wait_any(mut slot, [src], .Some(deadline_ns))
+    match ready {
+        .Some(.Some(_)) => true,
+        _ => false,
+    }
+}
+
+fn serve_health_connection(move fd: std.os.Fd) -> () needs { std.sys.Net } {
     defer std.sys.Net.close_quiet(move fd)
-    let result = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        let buf = std.bytes.Bytes.with_capacity(MAX_REQUEST_BYTES)
-        let response = HttpResponse.BadRequest
-        let attempts: u64 = 0
-        while true {
-            if attempts == 1000 { return }
-            attempts = attempts + 1
-            if (try std.tasks.sleep(std.time.Duration { ns: 2_000_000 })).is_err() { return }
-            let remaining = MAX_REQUEST_BYTES - buf.len()
-            if remaining == 0 {
-                response = .TooLarge
-                break
+    let result = provide { std.sys.Poll.Live } {
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            let deadline_ns = std.sync.wait_clock_ns() + REQUEST_TIMEOUT_NS
+            let buf = std.bytes.Bytes.with_capacity(MAX_REQUEST_BYTES)
+            let response = HttpResponse.BadRequest
+            while true {
+                let remaining = MAX_REQUEST_BYTES - buf.len()
+                if remaining == 0 {
+                    response = .TooLarge
+                    break
+                }
+                let n = match try std.sys.Net.recv_upto(fd, mut buf, remaining) {
+                    .Ok(n) => n,
+                    .Err(err) => {
+                        if err.kind != .WouldBlock { fail err }
+                        if !wait_readable(fd, deadline_ns) { return }
+                        continue
+                    },
+                }
+                if n == 0 { break }
+                let raw = buf.view_of()
+                if header_end(raw) != 0 {
+                    response = parse_health_request(raw)
+                    break
+                }
             }
-            let n = match try std.sys.Net.recv_upto(fd, mut buf, remaining) {
-                .Ok(n) => n,
-                .Err(err) => {
-                    if err.kind != .WouldBlock { fail err }
-                    continue
-                },
-            }
-            if n == 0 { break }
-            let raw = buf.view_of()
-            if header_end(raw) != 0 {
-                response = parse_health_request(raw)
-                break
-            }
+            std.sys.Net.send(fd, std.bytes.of_str(response_wire(response)))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
         }
-        std.sys.Net.send(fd, std.bytes.of_str(response_wire(response)))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
     }
     let _ = result
+}
+
+linear struct ActiveWorker {
+    id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+fn reap_finished(mut workers: Vec<ActiveWorker>, finished: std.sync.Channel<u64>) -> ()
+    needs { std.tasks.Tasks } {
+    while true {
+        let done_id = match finished.try_recv() {
+            .Ok(id) => id,
+            .Err(_) => break,
+        }
+        let idx: u64 = 0
+        let found = false
+        while idx < workers.len() {
+            if workers[idx].id == done_id {
+                found = true
+                break
+            }
+            idx = idx + 1
+        }
+        if found {
+            if (try workers.swap_remove(idx)) is .Ok(active) {
+                let ActiveWorker { id: _, task } = move active
+                std.tasks.Task.join_ok(move task)
+            }
+        }
+    }
 }
 
 /// Serve until the enclosing task is cancelled; owns and closes the listener.
 pub fn serve_health_listener(move listener: std.os.Fd) -> ()
     needs { std.sys.Net, std.tasks.Tasks } {
     defer std.sys.Net.close_quiet(move listener)
-    let connections = std.sync.Channel.new<std.os.Fd>(1024)
-    defer std.sync.Channel.close_drain(move connections) { move fd => std.sys.Net.close_quiet(move fd) }
-    let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    let connections = std.sync.Channel.new<(u64, std.os.Fd)>(1024)
+    defer std.sync.Channel.close_drain(move connections) { move item =>
+        let (_, conn) = move item
+        std.sys.Net.close_quiet(move conn)
+    }
+    let finished = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move finished)
+    let workers = Vec.new<ActiveWorker>()
+    let next_id: u64 = 0
     scope {
         let token = std.tasks.scope_token()
         while !token.is_cancelled() {
+            reap_finished(mut workers, finished)
             match try std.sys.Net.accept(listener) {
                 .Ok(fd) => {
-                    match connections.try_send(move fd) {
+                    reap_finished(mut workers, finished)
+                    let id = next_id
+                    next_id = next_id + 1
+                    match connections.try_send((id, move fd)) {
                         .Ok(()) => {
-                            workers.push(fork {
+                            let task = fork {
                                 match try connections.recv() {
-                                    .Ok(conn) => serve_health_connection(move conn),
+                                    .Ok((conn_id, conn)) => {
+                                        serve_health_connection(move conn)
+                                        let _ = finished.try_send(conn_id)
+                                    },
                                     .Err(_) => {},
                                 }
-                            })
+                            }
+                            workers.push(ActiveWorker { id, task: move task })
                         },
-                        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let (_, conn) = move item
+                            std.sys.Net.close_quiet(move conn)
+                        },
                     }
                 },
                 .Err(_) => break,
             }
         }
         std.sync.Channel.close(connections)
-        for worker in move workers { std.tasks.Task.join_ok(move worker) }
+        for active in move workers {
+            let ActiveWorker { id: _, task } = move active
+            std.tasks.Task.join_ok(move task)
+        }
     }
 }
 
