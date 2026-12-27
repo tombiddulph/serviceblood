@@ -1,0 +1,1615 @@
+namespace servicebus_blood.amqp_transport
+
+/// Length of an AMQP 1.0 protocol header in bytes.
+pub const PROTOCOL_HEADER_LEN: u64 = 8
+/// Length of the fixed AMQP 1.0 frame header in bytes.
+pub const FRAME_HEADER_LEN: u64 = 8
+/// Minimum allowed `max-frame-size` per OASIS AMQP 1.0 Part 2.7.1.
+pub const MIN_MAX_FRAME_SIZE: u32 = 512
+/// Default maximum frame size for the transport.
+pub const DEFAULT_MAX_FRAME_SIZE: u32 = 65536
+/// Default maximum channel number advertised in `Open`.
+pub const DEFAULT_CHANNEL_MAX: u16 = 65535
+/// Default idle timeout in milliseconds (`0` means no idle timeout).
+pub const DEFAULT_IDLE_TIME_OUT: u32 = 0
+/// Default session flow window used in `Begin` responses.
+pub const DEFAULT_SESSION_WINDOW: u32 = 2048
+/// Default link handle maximum advertised in `Begin`.
+pub const DEFAULT_HANDLE_MAX: u32 = 65535
+
+/// AMQP frame type (`0x00`).
+pub const FRAME_TYPE_AMQP: u8 = 0x00
+/// SASL frame type (`0x01`).
+pub const FRAME_TYPE_SASL: u8 = 0x01
+
+/// AMQP 1.0 performative and composite type descriptors.
+pub const DESC_OPEN: u64 = 0x10
+pub const DESC_BEGIN: u64 = 0x11
+pub const DESC_END: u64 = 0x17
+pub const DESC_CLOSE: u64 = 0x18
+pub const DESC_ERROR: u64 = 0x1d
+
+/// Parsed 8-byte AMQP 1.0 protocol header.
+@derive(Copy, Eq, Show)
+pub enum ProtocolHeader {
+    /// `AMQP\x00\x01\x00\x00`
+    Amqp,
+    /// `AMQP\x03\x01\x00\x00`
+    Sasl,
+}
+
+/// Errors produced by AMQP framing, performative coding, state transitions, and config checks.
+@derive(Copy, Eq, Show)
+pub enum FrameError {
+    InvalidProtocolHeader,
+    FrameTooSmall,
+    FrameTooLarge,
+    InvalidDoff,
+    UnknownFrameType,
+    InvalidConfig,
+    InvalidPerformative,
+    InvalidState,
+    Codec(servicebus_blood.amqp_codec.CodecError),
+}
+
+/// Parsed 8-byte AMQP 1.0 frame header.
+@derive(Copy, Eq, Show)
+pub struct FrameHeader {
+    pub size: u32,
+    pub doff: u8,
+    pub frame_type: u8,
+    pub channel: u16,
+}
+
+/// Decoded AMQP 1.0 frame with optional extended header bytes (when `doff > 2`).
+@derive(Eq)
+pub struct Frame {
+    pub frame_type: u8,
+    pub channel: u16,
+    pub extended_header: Vec<u8>,
+    pub body: Vec<u8>,
+}
+
+/// True when the frame carries an empty body (`size == doff * 4`), i.e. a heartbeat frame.
+pub fn Frame.is_heartbeat(frame: Frame) -> bool {
+    frame.body.is_empty()
+}
+
+/// Encodes the 8-byte protocol header (`AMQP\x00\x01\x00\x00` or `AMQP\x03\x01\x00\x00`).
+pub fn encode_protocol_header(header: ProtocolHeader) -> Vec<u8> {
+    let proto_id: u8 = match header {
+        .Amqp => 0x00,
+        .Sasl => 0x03,
+    }
+    [0x41u8, 0x4d, 0x51, 0x50, proto_id, 0x01, 0x00, 0x00]
+}
+
+/// Validates and identifies an exact 8-byte AMQP 1.0 protocol header.
+pub fn parse_protocol_header(bytes: [u8]) -> ProtocolHeader fails { FrameError } {
+    if bytes.len() != PROTOCOL_HEADER_LEN { fail .InvalidProtocolHeader }
+    if bytes[0] != 0x41 || bytes[1] != 0x4d || bytes[2] != 0x51 || bytes[3] != 0x50 {
+        fail .InvalidProtocolHeader
+    }
+    if bytes[5] != 0x01 || bytes[6] != 0x00 || bytes[7] != 0x00 {
+        fail .InvalidProtocolHeader
+    }
+    match bytes[4] {
+        0x00 => .Amqp,
+        0x03 => .Sasl,
+        _ => { fail .InvalidProtocolHeader },
+    }
+}
+
+/// Incremental reader for the 8-byte protocol header across fragmented reads.
+pub struct ProtocolHeaderReader {
+    buf: Vec<u8>,
+}
+
+pub fn ProtocolHeaderReader.new() -> ProtocolHeaderReader {
+    ProtocolHeaderReader { buf: Vec.with_capacity<u8>(PROTOCOL_HEADER_LEN) }
+}
+
+/// Consumes bytes from `chunk` until 8 protocol header bytes are collected.
+/// Returns `Some((header, consumed))` once complete; `consumed` is the offset in
+/// `chunk` where subsequent frame bytes begin (supporting coalesced header+frames).
+pub fn ProtocolHeaderReader.feed(
+    mut reader: ProtocolHeaderReader,
+    chunk: [u8],
+) -> Option<(ProtocolHeader, u64)> fails { FrameError } {
+    let need = PROTOCOL_HEADER_LEN - reader.buf.len()
+    let take = if chunk.len() < need { chunk.len() } else { need }
+    for i in 0..take {
+        reader.buf.push(chunk[i])
+    }
+    if reader.buf.len() < PROTOCOL_HEADER_LEN {
+        return .None
+    }
+    let header = parse_protocol_header(reader.buf)?
+    .Some((header, take))
+}
+
+fn read_u16_be(bytes: [u8], offset: u64) -> u16 {
+    (bytes[offset].to_u16() << 8) | bytes[offset + 1].to_u16()
+}
+
+fn read_u32_be(bytes: [u8], offset: u64) -> u32 {
+    (bytes[offset].to_u32() << 24)
+        | (bytes[offset + 1].to_u32() << 16)
+        | (bytes[offset + 2].to_u32() << 8)
+        | bytes[offset + 3].to_u32()
+}
+
+fn validate_frame_type(frame_type: u8) -> () fails { FrameError } {
+    if frame_type != FRAME_TYPE_AMQP && frame_type != FRAME_TYPE_SASL {
+        fail .UnknownFrameType
+    }
+}
+
+/// Parses and validates an 8-byte AMQP 1.0 frame header against `max_frame_size`.
+pub fn parse_frame_header(header_bytes: [u8], max_frame_size: u32) -> FrameHeader fails { FrameError } {
+    if max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidConfig }
+    if header_bytes.len() < FRAME_HEADER_LEN { fail .FrameTooSmall }
+    let size = read_u32_be(header_bytes, 0)
+    if size.to_u64() < FRAME_HEADER_LEN { fail .FrameTooSmall }
+    if size > max_frame_size { fail .FrameTooLarge }
+    let doff = header_bytes[4]
+    if doff < 2 { fail .InvalidDoff }
+    let header_len = doff.to_u64() * 4
+    if header_len > size.to_u64() { fail .InvalidDoff }
+    let frame_type = header_bytes[5]
+    validate_frame_type(frame_type)?
+    let channel = read_u16_be(header_bytes, 6)
+    FrameHeader { size, doff, frame_type, channel }
+}
+
+/// Incremental streaming AMQP 1.0 frame decoder.
+///
+/// Validates the 8-byte frame header immediately upon receiving the 8th byte,
+/// rejecting oversized or malformed frames before copying or allocating body bytes.
+pub struct FrameDecoder {
+    max_frame_size: u32,
+    header_buf: Vec<u8>,
+    active_header: Option<FrameHeader>,
+    body_buf: Vec<u8>,
+}
+
+pub fn FrameDecoder.new(max_frame_size: u32) -> FrameDecoder fails { FrameError } {
+    if max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidConfig }
+    FrameDecoder {
+        max_frame_size,
+        header_buf: Vec.with_capacity<u8>(FRAME_HEADER_LEN),
+        active_header: .None,
+        body_buf: Vec.new<u8>(),
+    }
+}
+
+pub fn FrameDecoder.max_frame_size(decoder: FrameDecoder) -> u32 {
+    decoder.max_frame_size
+}
+
+/// Updates the maximum frame size after `Open` negotiation.
+pub fn FrameDecoder.set_max_frame_size(
+    mut decoder: FrameDecoder,
+    max_frame_size: u32,
+) -> () fails { FrameError } {
+    if max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidConfig }
+    decoder.max_frame_size = max_frame_size
+}
+
+/// True when the decoder has buffered part of an incomplete frame.
+pub fn FrameDecoder.is_mid_frame(decoder: FrameDecoder) -> bool {
+    !decoder.header_buf.is_empty() || decoder.active_header.is_some()
+}
+
+/// Number of bytes currently buffered for the in-progress frame.
+pub fn FrameDecoder.buffered_len(decoder: FrameDecoder) -> u64 {
+    decoder.header_buf.len() + decoder.body_buf.len()
+}
+
+/// Feeds an arbitrary chunk (1-byte fragment, split header, or coalesced frames)
+/// and returns every complete frame decoded from it.
+pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> fails { FrameError } {
+    let frames = Vec.new<Frame>()
+    let pos: u64 = 0
+    let total = chunk.len()
+    while pos < total {
+        match decoder.active_header {
+            .None => {
+                let need = FRAME_HEADER_LEN - decoder.header_buf.len()
+                let avail = total - pos
+                let take = if avail < need { avail } else { need }
+                for i in 0..take {
+                    decoder.header_buf.push(chunk[pos + i])
+                }
+                pos = pos + take
+                if decoder.header_buf.len() == FRAME_HEADER_LEN {
+                    let header = parse_frame_header(decoder.header_buf, decoder.max_frame_size)?
+                    let remaining = header.size.to_u64() - FRAME_HEADER_LEN
+                    if remaining == 0 {
+                        decoder.header_buf.clear()
+                        frames.push(Frame {
+                            frame_type: header.frame_type,
+                            channel: header.channel,
+                            extended_header: Vec.new<u8>(),
+                            body: Vec.new<u8>(),
+                        })
+                    } else {
+                        decoder.active_header = .Some(header)
+                    }
+                }
+            },
+            .Some(header) => {
+                let remaining_frame = header.size.to_u64() - FRAME_HEADER_LEN
+                let need = remaining_frame - decoder.body_buf.len()
+                let avail = total - pos
+                let take = if avail < need { avail } else { need }
+                for i in 0..take {
+                    decoder.body_buf.push(chunk[pos + i])
+                }
+                pos = pos + take
+                if decoder.body_buf.len() == remaining_frame {
+                    let ext_len = header.doff.to_u64() * 4 - FRAME_HEADER_LEN
+                    let ext = if ext_len > 0 {
+                        decoder.body_buf.slice(0, ext_len)
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    let body = if ext_len < remaining_frame {
+                        decoder.body_buf.slice(ext_len, remaining_frame)
+                    } else {
+                        Vec.new<u8>()
+                    }
+                    decoder.header_buf.clear()
+                    decoder.body_buf.clear()
+                    decoder.active_header = .None
+                    frames.push(Frame {
+                        frame_type: header.frame_type,
+                        channel: header.channel,
+                        extended_header: move ext,
+                        body: move body,
+                    })
+                }
+            },
+        }
+    }
+    frames
+}
+
+/// Encodes a single AMQP 1.0 or SASL frame with a standard 8-byte header (`doff = 2`).
+pub fn encode_frame(frame_type: u8, channel: u16, body: [u8]) -> Vec<u8> fails { FrameError } {
+    validate_frame_type(frame_type)?
+    let max_body: u64 = 4294967295 - FRAME_HEADER_LEN
+    if body.len() > max_body { fail .FrameTooLarge }
+    let frame_size = (FRAME_HEADER_LEN + body.len()).to_u32()
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + body.len())
+    out.push_u32_be(frame_size)
+    out.push_byte(2)
+    out.push_byte(frame_type)
+    out.push_u16_be(channel)
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an empty AMQP heartbeat frame (`size = 8`, `doff = 2`, `type = 0x00`).
+pub fn encode_heartbeat(channel: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN)
+    out.push_u32_be(8)
+    out.push_byte(2)
+    out.push_byte(FRAME_TYPE_AMQP)
+    out.push_u16_be(channel)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an AMQP performative frame with optional trailing payload bytes
+/// (used by `Transfer` frames in downstream issue #8).
+pub fn encode_amqp_performative(
+    channel: u16,
+    performative: servicebus_blood.amqp_codec.AmqpValue,
+    payload: [u8],
+) -> Vec<u8> fails { FrameError } {
+    let encoded_perf = try {
+        servicebus_blood.amqp_codec.encode(performative)?
+    } catch {
+        err => { fail .Codec(err) },
+    }
+    let body = std.bytes.Bytes.with_capacity(encoded_perf.len() + payload.len())
+    body.push_bytes(encoded_perf)
+    body.push_bytes(payload)
+    encode_frame(FRAME_TYPE_AMQP, channel, body.view_of())?
+}
+
+/// Decodes an AMQP performative and separates any trailing payload bytes from the frame body.
+pub fn decode_amqp_performative(
+    body: [u8],
+    limits: servicebus_blood.amqp_codec.DecodeLimits,
+) -> (servicebus_blood.amqp_codec.AmqpValue, Vec<u8>) fails { FrameError } {
+    let input = Vec.with_capacity<u8>(body.len())
+    for b in body { input.push(b) }
+    let (value, offset) = try {
+        let decoder = servicebus_blood.amqp_codec.Decoder.new(move input, limits)?
+        let v = servicebus_blood.amqp_codec.decode_inner(mut decoder, 0)?
+        (move v, decoder.offset)
+    } catch {
+        err => { fail .Codec(err) },
+    }
+    let payload = if offset < body.len() {
+        let rest = Vec.with_capacity<u8>(body.len() - offset)
+        for i in offset..body.len() {
+            rest.push(body[i])
+        }
+        rest
+    } else {
+        Vec.new<u8>()
+    }
+    (move value, move payload)
+}
+
+// =============================================================================
+// Connection & Session Performatives (OASIS AMQP 1.0 Part 2.7)
+// =============================================================================
+
+/// AMQP `error` composite type (descriptor `0x1d`).
+@derive(Eq)
+pub struct AmqpErrorCondition {
+    pub condition: str,
+    pub description: Option<str> = .None,
+}
+
+/// AMQP `open` performative (descriptor `0x10`).
+@derive(Eq)
+pub struct Open {
+    pub container_id: str,
+    pub hostname: Option<str> = .None,
+    pub max_frame_size: u32 = DEFAULT_MAX_FRAME_SIZE,
+    pub channel_max: u16 = DEFAULT_CHANNEL_MAX,
+    pub idle_time_out: Option<u32> = .None,
+}
+
+/// AMQP `begin` performative (descriptor `0x11`).
+@derive(Copy, Eq)
+pub struct Begin {
+    pub remote_channel: Option<u16> = .None,
+    pub next_outgoing_id: u32 = 0,
+    pub incoming_window: u32 = DEFAULT_SESSION_WINDOW,
+    pub outgoing_window: u32 = DEFAULT_SESSION_WINDOW,
+    pub handle_max: u32 = DEFAULT_HANDLE_MAX,
+}
+
+/// AMQP `end` performative (descriptor `0x17`).
+@derive(Eq)
+pub struct End {
+    pub error: Option<AmqpErrorCondition> = .None,
+}
+
+/// AMQP `close` performative (descriptor `0x18`).
+@derive(Eq)
+pub struct Close {
+    pub error: Option<AmqpErrorCondition> = .None,
+}
+
+/// Decoded AMQP performative; `Other` preserves unknown performatives and trailing
+/// payloads so #8 (Attach/Flow/Transfer/Disposition/Detach) can extend handling cleanly.
+@derive(Eq)
+pub enum Performative {
+    Open(Open),
+    Begin(Begin),
+    End(End),
+    Close(Close),
+    Other {
+        descriptor: u64,
+        value: servicebus_blood.amqp_codec.AmqpValue,
+        payload: Vec<u8>,
+    },
+}
+
+pub fn encode_error_condition(err: AmqpErrorCondition) -> servicebus_blood.amqp_codec.AmqpValue {
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match err.description {
+        .None => [.Symbol(err.condition.clone())],
+        .Some(desc) => [.Symbol(err.condition.clone()), .String(desc.clone())],
+    }
+    .Described(.ULong(DESC_ERROR), .List(move fields))
+}
+
+pub fn encode_open(open: Open) -> servicebus_blood.amqp_codec.AmqpValue {
+    let hostname_val: servicebus_blood.amqp_codec.AmqpValue = match open.hostname {
+        .None => .Null,
+        .Some(h) => .String(h.clone()),
+    }
+    let idle_val: servicebus_blood.amqp_codec.AmqpValue = match open.idle_time_out {
+        .None => .Null,
+        .Some(ms) => .UInt(ms),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        .String(open.container_id.clone()),
+        move hostname_val,
+        .UInt(open.max_frame_size),
+        .UShort(open.channel_max),
+        move idle_val,
+    ]
+    .Described(.ULong(DESC_OPEN), .List(move fields))
+}
+
+pub fn encode_begin(begin: Begin) -> servicebus_blood.amqp_codec.AmqpValue {
+    let remote_val: servicebus_blood.amqp_codec.AmqpValue = match begin.remote_channel {
+        .None => .Null,
+        .Some(ch) => .UShort(ch),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        move remote_val,
+        .UInt(begin.next_outgoing_id),
+        .UInt(begin.incoming_window),
+        .UInt(begin.outgoing_window),
+        .UInt(begin.handle_max),
+    ]
+    .Described(.ULong(DESC_BEGIN), .List(move fields))
+}
+
+pub fn encode_end(end: End) -> servicebus_blood.amqp_codec.AmqpValue {
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match end.error {
+        .None => [],
+        .Some(err) => [encode_error_condition(err)],
+    }
+    .Described(.ULong(DESC_END), .List(move fields))
+}
+
+pub fn encode_close(close: Close) -> servicebus_blood.amqp_codec.AmqpValue {
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match close.error {
+        .None => [],
+        .Some(err) => [encode_error_condition(err)],
+    }
+    .Described(.ULong(DESC_CLOSE), .List(move fields))
+}
+
+/// Encodes a typed performative into a framed AMQP byte vector.
+pub fn encode_performative(channel: u16, perf: Performative) -> Vec<u8> fails { FrameError } {
+    match perf {
+        .Open(open) => encode_amqp_performative(channel, encode_open(open), [])?,
+        .Begin(begin) => encode_amqp_performative(channel, encode_begin(begin), [])?,
+        .End(end) => encode_amqp_performative(channel, encode_end(end), [])?,
+        .Close(close) => encode_amqp_performative(channel, encode_close(close), [])?,
+        .Other { descriptor, value, payload } => {
+            let described = servicebus_blood.amqp_codec.AmqpValue.Described(.ULong(descriptor), value.clone())
+            encode_amqp_performative(channel, described, payload)?
+        },
+    }
+}
+
+fn descriptor_code(descriptor: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { FrameError } {
+    match descriptor {
+        .ULong(n) => n,
+        .Symbol(name) => {
+            if name == "amqp:open:list" { DESC_OPEN }
+            else if name == "amqp:begin:list" { DESC_BEGIN }
+            else if name == "amqp:end:list" { DESC_END }
+            else if name == "amqp:close:list" { DESC_CLOSE }
+            else if name == "amqp:error:list" { DESC_ERROR }
+            else { fail .InvalidPerformative }
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_string_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    idx: u64,
+) -> Option<str> fails { FrameError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .String(s) => .Some(s.clone()),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn req_string_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    idx: u64,
+) -> str fails { FrameError } {
+    if idx >= fields.len() { fail .InvalidPerformative }
+    match fields[idx] {
+        .String(s) => s.clone(),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn req_uint_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    idx: u64,
+) -> u32 fails { FrameError } {
+    if idx >= fields.len() { fail .InvalidPerformative }
+    match fields[idx] {
+        .UInt(n) => n,
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_uint_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    idx: u64,
+) -> Option<u32> fails { FrameError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .UInt(n) => .Some(n),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_ushort_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    idx: u64,
+) -> Option<u16> fails { FrameError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .UShort(n) => .Some(n),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn decode_error_condition(
+    val: servicebus_blood.amqp_codec.AmqpValue,
+) -> Option<AmqpErrorCondition> fails { FrameError } {
+    match val {
+        .Null => .None,
+        .Described(desc, body) => {
+            if descriptor_code(desc)? != DESC_ERROR { fail .InvalidPerformative }
+            let .List(fields) = body else { fail .InvalidPerformative }
+            if fields.is_empty() { fail .InvalidPerformative }
+            let condition = match fields[0] {
+                .Symbol(s) => s.clone(),
+                _ => { fail .InvalidPerformative },
+            }
+            let description = opt_string_field(fields, 1)?
+            .Some(AmqpErrorCondition { condition, description })
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn decode_optional_error_field(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+) -> Option<AmqpErrorCondition> fails { FrameError } {
+    if fields.is_empty() { return .None }
+    decode_error_condition(fields[0].clone())?
+}
+
+/// Decodes an `Open` performative from its field list.
+pub fn decode_open(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Open fails { FrameError } {
+    let container_id = req_string_field(fields, 0)?
+    let hostname = opt_string_field(fields, 1)?
+    let max_frame_size = opt_uint_field(fields, 2)? ?? 4294967295u32
+    let channel_max = opt_ushort_field(fields, 3)? ?? DEFAULT_CHANNEL_MAX
+    let idle_time_out = opt_uint_field(fields, 4)?
+    Open { container_id, hostname, max_frame_size, channel_max, idle_time_out }
+}
+
+/// Decodes a `Begin` performative from its field list.
+pub fn decode_begin(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Begin fails { FrameError } {
+    let remote_channel = opt_ushort_field(fields, 0)?
+    let next_outgoing_id = req_uint_field(fields, 1)?
+    let incoming_window = req_uint_field(fields, 2)?
+    let outgoing_window = req_uint_field(fields, 3)?
+    let handle_max = opt_uint_field(fields, 4)? ?? 4294967295u32
+    Begin { remote_channel, next_outgoing_id, incoming_window, outgoing_window, handle_max }
+}
+
+/// Decodes an `End` performative from its field list.
+pub fn decode_end(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> End fails { FrameError } {
+    End { error: decode_optional_error_field(fields)? }
+}
+
+/// Decodes a `Close` performative from its field list.
+pub fn decode_close(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Close fails { FrameError } {
+    Close { error: decode_optional_error_field(fields)? }
+}
+
+/// Decodes an AMQP performative frame body into a typed `Performative`.
+pub fn decode_performative(
+    body: [u8],
+    limits: servicebus_blood.amqp_codec.DecodeLimits,
+) -> Performative fails { FrameError } {
+    let (value, payload) = decode_amqp_performative(body, limits)?
+    let .Described(desc, inner) = move value else { fail .InvalidPerformative }
+    let code = match desc {
+        .ULong(n) => n,
+        .Symbol(name) => {
+            if name == "amqp:open:list" { DESC_OPEN }
+            else if name == "amqp:begin:list" { DESC_BEGIN }
+            else if name == "amqp:end:list" { DESC_END }
+            else if name == "amqp:close:list" { DESC_CLOSE }
+            else {
+                return .Other {
+                    descriptor: 0,
+                    value: .Described(.Symbol(move name), move inner),
+                    payload: move payload,
+                }
+            }
+        },
+        _ => { fail .InvalidPerformative },
+    }
+    if code == DESC_OPEN {
+        let .List(fields) = move inner else { fail .InvalidPerformative }
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Open(decode_open(fields)?)
+    } else if code == DESC_BEGIN {
+        let .List(fields) = move inner else { fail .InvalidPerformative }
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Begin(decode_begin(fields)?)
+    } else if code == DESC_END {
+        let .List(fields) = move inner else { fail .InvalidPerformative }
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .End(decode_end(fields)?)
+    } else if code == DESC_CLOSE {
+        let .List(fields) = move inner else { fail .InvalidPerformative }
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Close(decode_close(fields)?)
+    } else {
+        .Other { descriptor: code, value: move inner, payload: move payload }
+    }
+}
+
+// =============================================================================
+// Connection & Session State Machine
+// =============================================================================
+
+/// Lifecycle phase for a single AMQP 1.0 connection.
+@derive(Copy, Eq, Show)
+pub enum ConnPhase {
+    AwaitHeader,
+    HeaderReceived,
+    OpenReceived,
+    Closing,
+    Closed,
+}
+
+/// Active session tracked for a negotiated channel.
+@derive(Copy, Eq)
+pub struct SessionState {
+    pub local_channel: u16,
+    pub remote_channel: u16,
+    pub next_outgoing_id: u32,
+    pub incoming_window: u32,
+    pub outgoing_window: u32,
+    pub handle_max: u32,
+}
+
+/// Local peer parameters used by `ConnectionState`.
+pub struct ConnectionConfig {
+    pub container_id: str = "servicebus-blood",
+    pub hostname: Option<str> = .None,
+    pub max_frame_size: u32 = DEFAULT_MAX_FRAME_SIZE,
+    pub channel_max: u16 = DEFAULT_CHANNEL_MAX,
+    pub idle_time_out: Option<u32> = .None,
+}
+
+/// Action returned by `ConnectionState` for the transport driver to execute.
+@derive(Eq)
+pub enum ConnectionAction {
+    /// No reply needed (e.g. heartbeat).
+    None,
+    /// Write bytes to the socket and stay open.
+    Send(Vec<u8>),
+    /// Write bytes (e.g. `Close`) and close the socket cleanly.
+    CloseWith(Vec<u8>),
+    /// Non-AMQP frame (e.g. SASL) passed through for extension by #10.
+    UnhandledFrame { channel: u16, frame_type: u8, body: Vec<u8> },
+    /// Performative not handled by #7 passed through for extension by #8.
+    UnhandledPerformative { channel: u16, performative: Performative },
+}
+
+/// Pure AMQP connection and session state machine (no direct socket I/O).
+pub struct ConnectionState {
+    pub config: ConnectionConfig,
+    pub phase: ConnPhase,
+    pub negotiated_max_frame_size: u32,
+    pub negotiated_channel_max: u16,
+    pub peer_container_id: Option<str>,
+    pub sessions: Map<u16, SessionState>,
+}
+
+pub fn ConnectionState.new(config: ConnectionConfig) -> ConnectionState fails { FrameError } {
+    if config.max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidConfig }
+    let negotiated_max_frame_size = config.max_frame_size
+    let negotiated_channel_max = config.channel_max
+    ConnectionState {
+        config: config.clone(),
+        phase: .AwaitHeader,
+        negotiated_max_frame_size,
+        negotiated_channel_max,
+        peer_container_id: .None,
+        sessions: Map.new<u16, SessionState>(),
+    }
+}
+
+/// Processes the initial 8-byte AMQP protocol header.
+pub fn ConnectionState.handle_protocol_header(
+    mut state: ConnectionState,
+    header: ProtocolHeader,
+) -> ConnectionAction fails { FrameError } {
+    if state.phase != .AwaitHeader { fail .InvalidState }
+    match header {
+        .Amqp => {
+            state.phase = .HeaderReceived
+            .Send(encode_protocol_header(.Amqp))
+        },
+        .Sasl => { fail .InvalidState },
+    }
+}
+
+/// Processes a decoded frame and returns the action for the transport loop.
+pub fn ConnectionState.handle_frame(
+    mut state: ConnectionState,
+    move frame: Frame,
+) -> ConnectionAction fails { FrameError } {
+    if state.phase == .AwaitHeader || state.phase == .Closed {
+        fail .InvalidState
+    }
+    if frame.is_heartbeat() {
+        return .None
+    }
+    if frame.frame_type != FRAME_TYPE_AMQP {
+        return .UnhandledFrame {
+            channel: frame.channel,
+            frame_type: frame.frame_type,
+            body: move frame.body,
+        }
+    }
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {
+        max_bytes: state.negotiated_max_frame_size.to_u64(),
+        ..servicebus_blood.amqp_codec.DecodeLimits {}
+    }
+    let perf = decode_performative(frame.body, limits)?
+    match perf {
+        .Open(open) => {
+            if state.phase != .HeaderReceived { fail .InvalidState }
+            if frame.channel != 0 { fail .InvalidPerformative }
+            if open.max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidPerformative }
+            let neg_frame = if open.max_frame_size < state.config.max_frame_size {
+                open.max_frame_size
+            } else {
+                state.config.max_frame_size
+            }
+            let neg_chan = if open.channel_max < state.config.channel_max {
+                open.channel_max
+            } else {
+                state.config.channel_max
+            }
+            state.negotiated_max_frame_size = neg_frame
+            state.negotiated_channel_max = neg_chan
+            state.peer_container_id = .Some(open.container_id.clone())
+            state.phase = .OpenReceived
+            let reply = Open {
+                container_id: state.config.container_id.clone(),
+                hostname: state.config.hostname.clone(),
+                max_frame_size: neg_frame,
+                channel_max: neg_chan,
+                idle_time_out: state.config.idle_time_out,
+            }
+            .Send(encode_performative(0, .Open(move reply))?)
+        },
+        .Begin(begin) => {
+            if state.phase != .OpenReceived { fail .InvalidState }
+            if frame.channel > state.negotiated_channel_max { fail .InvalidPerformative }
+            if state.sessions.contains(frame.channel) { fail .InvalidState }
+            let session = SessionState {
+                local_channel: frame.channel,
+                remote_channel: frame.channel,
+                next_outgoing_id: 0,
+                incoming_window: DEFAULT_SESSION_WINDOW,
+                outgoing_window: DEFAULT_SESSION_WINDOW,
+                handle_max: begin.handle_max,
+            }
+            state.sessions.insert(frame.channel, move session)
+            let reply = Begin {
+                remote_channel: .Some(frame.channel),
+                next_outgoing_id: 0,
+                incoming_window: DEFAULT_SESSION_WINDOW,
+                outgoing_window: DEFAULT_SESSION_WINDOW,
+                handle_max: begin.handle_max,
+            }
+            .Send(encode_performative(frame.channel, .Begin(move reply))?)
+        },
+        .End(_end) => {
+            if state.phase != .OpenReceived { fail .InvalidState }
+            if !state.sessions.contains(frame.channel) { fail .InvalidState }
+            let _ = state.sessions.remove(frame.channel)
+            .Send(encode_performative(frame.channel, .End(End {}))?)
+        },
+        .Close(_close) => {
+            if state.phase != .HeaderReceived && state.phase != .OpenReceived {
+                fail .InvalidState
+            }
+            state.sessions = Map.new<u16, SessionState>()
+            state.phase = .Closing
+            .CloseWith(encode_performative(0, .Close(Close {}))?)
+        },
+        .Other { descriptor, value, payload } => {
+            if state.phase != .OpenReceived { fail .InvalidState }
+            .UnhandledPerformative {
+                channel: frame.channel,
+                performative: .Other { descriptor, value: move value, payload: move payload },
+            }
+        },
+    }
+}
+
+/// Marks the connection closed and drops any active sessions.
+pub fn ConnectionState.mark_closed(mut state: ConnectionState) {
+    state.sessions = Map.new<u16, SessionState>()
+    state.phase = .Closed
+}
+
+// =============================================================================
+// Loopback-only TCP Server
+// =============================================================================
+
+/// Configuration for the loopback-only AMQP TCP listener.
+pub struct ServerConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 0,
+    pub max_frame_size: u32 = DEFAULT_MAX_FRAME_SIZE,
+    pub channel_max: u16 = DEFAULT_CHANNEL_MAX,
+    pub container_id: str = "servicebus-blood",
+    pub hostname: Option<str> = .None,
+    pub idle_time_out: Option<u32> = .None,
+    pub max_connections: u64 = 64,
+    pub recv_chunk_size: u64 = 4096,
+}
+
+/// Validates that `config` binds strictly to a loopback address and uses safe limits.
+pub fn validate_server_config(config: ServerConfig) -> std.sys.SocketAddr fails { FrameError } {
+    if config.max_frame_size < MIN_MAX_FRAME_SIZE { fail .InvalidConfig }
+    if config.max_connections == 0 { fail .InvalidConfig }
+    if config.recv_chunk_size == 0 { fail .InvalidConfig }
+    if config.host == "127.0.0.1" || config.host == "localhost" {
+        std.sys.SocketAddr.localhost(config.port)
+    } else if config.host == "::1" || config.host == "[::1]" {
+        std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: config.port, scope_id: 0 }
+    } else {
+        fail .InvalidConfig
+    }
+}
+
+/// Atomic counters tracking listener resource lifecycle.
+pub struct ServerStats {
+    pub accepted: std.sync.Atomic<u64>,
+    pub active: std.sync.Atomic<u64>,
+    pub closed: std.sync.Atomic<u64>,
+    pub errors: std.sync.Atomic<u64>,
+}
+
+pub fn ServerStats.new() -> ServerStats {
+    ServerStats {
+        accepted: std.sync.Atomic.new(0u64),
+        active: std.sync.Atomic.new(0u64),
+        closed: std.sync.Atomic.new(0u64),
+        errors: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Binds a TCP listener strictly on loopback (`port == 0` picks an ephemeral port).
+pub fn bind_loopback(
+    config: ServerConfig,
+) -> (std.os.Fd, u16) needs { std.sys.Net } fails { FrameError, std.sys.IoError } {
+    let addr = validate_server_config(config)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (move listener, port)
+}
+
+fn is_cancelled_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.ECANCELED,
+        _ => false,
+    }
+}
+
+fn connection_config_from_server(config: ServerConfig) -> ConnectionConfig {
+    ConnectionConfig {
+        container_id: config.container_id.clone(),
+        hostname: config.hostname.clone(),
+        max_frame_size: config.max_frame_size,
+        channel_max: config.channel_max,
+        idle_time_out: config.idle_time_out,
+    }
+}
+
+/// Handles a single accepted TCP connection to completion, always closing `fd`.
+/// Returns `Ok(())` on orderly `Close` or cancellation, `Err(FrameError)` on protocol error,
+/// and records disconnect/error cleanup via `stats`.
+pub fn serve_connection(
+    move fd: std.os.Fd,
+    config: ServerConfig,
+    stats: ServerStats,
+) -> () needs { std.sys.Net } {
+    let _ = stats.active.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    defer {
+        std.sys.Net.close_quiet(move fd)
+        let _ = stats.active.fetch_add(0u64.wrapping_sub(1u64), std.sync.Ordering.AcqRel)
+        let _ = stats.closed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+
+    let ok = try {
+        let state = ConnectionState.new(connection_config_from_server(config))?
+        let header_reader = ProtocolHeaderReader.new()
+        let decoder = FrameDecoder.new(config.max_frame_size)?
+        let buf = std.bytes.Bytes.with_capacity(config.recv_chunk_size)
+        let closing = false
+        while !closing {
+            buf.clear()
+            let n = std.sys.Net.recv_upto(fd, mut buf, config.recv_chunk_size)?
+            if n == 0 {
+                if decoder.is_mid_frame() || state.phase != .Closed {
+                    let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+                state.mark_closed()
+                break
+            }
+            let chunk = buf.view_of()
+            let frame_start: u64 = 0
+            if state.phase == .AwaitHeader {
+                match header_reader.feed(chunk)? {
+                    .None => { continue },
+                    .Some((proto, consumed)) => {
+                        let action = state.handle_protocol_header(proto)?
+                        match action {
+                            .Send(bytes) => std.sys.Net.send(fd, bytes)?,
+                            .CloseWith(bytes) => {
+                                std.sys.Net.send(fd, bytes)?
+                                state.mark_closed()
+                                closing = true
+                            },
+                            _ => { fail FrameError.InvalidState },
+                        }
+                        frame_start = consumed
+                    },
+                }
+            }
+            if closing || frame_start >= chunk.len() { continue }
+            let frames = decoder.feed(chunk[frame_start..])?
+            for frame in move frames {
+                let action = state.handle_frame(move frame)?
+                match action {
+                    .None => {},
+                    .Send(bytes) => {
+                        std.sys.Net.send(fd, bytes)?
+                        decoder.set_max_frame_size(state.negotiated_max_frame_size)?
+                    },
+                    .CloseWith(bytes) => {
+                        std.sys.Net.send(fd, bytes)?
+                        match try std.sys.Net.shutdown_write(fd) {
+                            .Ok(()) => {},
+                            .Err(err) => {
+                                if is_cancelled_io(err) {
+                                    fail err
+                                }
+                            },
+                        }
+                        state.mark_closed()
+                        closing = true
+                        break
+                    },
+                    .UnhandledFrame { .. } => { fail FrameError.UnknownFrameType },
+                    .UnhandledPerformative { .. } => { fail FrameError.InvalidPerformative },
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Other { code } && code == std.os.ECANCELED) {
+                let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        },
+        FrameError.InvalidProtocolHeader
+        | FrameError.FrameTooSmall
+        | FrameError.FrameTooLarge
+        | FrameError.InvalidDoff
+        | FrameError.UnknownFrameType
+        | FrameError.InvalidConfig
+        | FrameError.InvalidPerformative
+        | FrameError.InvalidState
+        | FrameError.Codec(_) => {
+            let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        },
+    }
+    let _ = ok
+}
+
+/// Accepts and serves connections on `listener` until its task scope is cancelled.
+/// Accepted sockets are dispatched through a bounded worker pool so malformed frames
+/// or abrupt disconnects stay isolated and task resources remain bounded.
+pub fn serve_listener(
+    move listener: std.os.Fd,
+    config: ServerConfig,
+    stats: ServerStats,
+) -> () needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(config.max_connections)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    let worker_count: u64 = if config.max_connections < 8 { config.max_connections } else { 8 }
+    let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        for _ in 0..worker_count {
+            let t = fork {
+                while true {
+                    match try conn_ch.recv() {
+                        .Ok(conn) => serve_connection(move conn, config, stats),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            workers.push(move t)
+        }
+        let tok = std.tasks.scope_token()
+        while !tok.is_cancelled() {
+            match try std.sys.Net.accept(listener) {
+                .Ok(conn) => {
+                    let _ = stats.accepted.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    match conn_ch.try_send(move conn) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            let _ = stats.closed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    if is_cancelled_io(err) || tok.is_cancelled() {
+                        break
+                    }
+                    let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                },
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        for t in move workers {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+// =============================================================================
+// Unit & Live Loopback Tests
+// =============================================================================
+
+fn recv_exact(
+    fd: std.os.Fd,
+    count: u64,
+) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, FrameError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let tmp = std.bytes.Bytes.with_capacity(count)
+    while out.len() < count {
+        tmp.clear()
+        let need = count - out.len()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, need)?
+        if n == 0 { fail .InvalidState }
+        out.push_bytes(tmp.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn recv_one_frame(
+    fd: std.os.Fd,
+    mut decoder: FrameDecoder,
+) -> Frame needs { std.sys.Net } fails { std.sys.IoError, FrameError } {
+    let tmp = std.bytes.Bytes.with_capacity(512)
+    while true {
+        let hdr_need = if decoder.header_buf.len() < FRAME_HEADER_LEN {
+            FRAME_HEADER_LEN - decoder.header_buf.len()
+        } else {
+            let .Some(h) = decoder.active_header else { fail .InvalidState }
+            (h.size.to_u64() - FRAME_HEADER_LEN) - decoder.body_buf.len()
+        }
+        tmp.clear()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, hdr_need)?
+        if n == 0 { fail .InvalidState }
+        let frames = decoder.feed(tmp.view_of())?
+        if !frames.is_empty() {
+            return frames[0].clone()
+        }
+    }
+    fail .InvalidState
+}
+
+fn send_fragmented(
+    fd: std.os.Fd,
+    bytes: [u8],
+    chunk_size: u64,
+) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let end = if pos + chunk_size < bytes.len() { pos + chunk_size } else { bytes.len() }
+        std.sys.Net.send(fd, bytes[pos..end])?
+        pos = end
+    }
+}
+
+fn connect_loopback(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+    )?
+}
+
+fn wait_for_closed(stats: ServerStats, target: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..200 {
+        if stats.closed.load(std.sync.Ordering.Acquire) >= target {
+            return true
+        }
+        if (try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })).is_err() {
+            return false
+        }
+    }
+    false
+}
+
+test "protocol headers parse and encode" {
+    let amqp = encode_protocol_header(.Amqp)
+    assert amqp == [0x41u8, 0x4d, 0x51, 0x50, 0x00, 0x01, 0x00, 0x00]
+    assert parse_protocol_header(amqp)? == .Amqp
+
+    let sasl = encode_protocol_header(.Sasl)
+    assert sasl == [0x41u8, 0x4d, 0x51, 0x50, 0x03, 0x01, 0x00, 0x00]
+    assert parse_protocol_header(sasl)? == .Sasl
+
+    assert (try parse_protocol_header([0x41u8, 0x4d, 0x51, 0x50, 0x02, 0x01, 0x00, 0x00])) is .Err(.InvalidProtocolHeader)
+    assert (try parse_protocol_header([0x41u8, 0x4d, 0x51, 0x50])) is .Err(.InvalidProtocolHeader)
+    assert (try parse_protocol_header([0x00u8, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])) is .Err(.InvalidProtocolHeader)
+
+    let reader = ProtocolHeaderReader.new()
+    for i in 0..7 {
+        assert (reader.feed(amqp[i..(i + 1)])?).is_none()
+    }
+    let trailing: Vec<u8> = [0x41u8, 0x4d, 0x51, 0x50, 0x00, 0x01, 0x00, 0x00, 0xaa, 0xbb]
+    let full_reader = ProtocolHeaderReader.new()
+    let got = full_reader.feed(trailing)?
+    assert got == .Some((.Amqp, 8u64))
+}
+
+test "frame decoder handles 1-byte fragments and coalesced frames" {
+    let f1 = encode_frame(FRAME_TYPE_AMQP, 1, [0x01u8, 0x02, 0x03])?
+    let f2 = encode_heartbeat(0)
+    let f3 = encode_frame(FRAME_TYPE_SASL, 7, [0xdeu8, 0xad, 0xbe, 0xef])?
+
+    // 1-byte fragmented stream
+    let dec1 = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let out1 = Vec.new<Frame>()
+    for i in 0..f1.len() {
+        let got = dec1.feed(f1[i..(i + 1)])?
+        for fr in move got { out1.push(move fr) }
+    }
+    assert out1.len() == 1
+    assert out1[0].frame_type == FRAME_TYPE_AMQP
+    assert out1[0].channel == 1
+    assert out1[0].body == [0x01u8, 0x02, 0x03]
+    assert !out1[0].is_heartbeat()
+    assert !dec1.is_mid_frame()
+
+    // Coalesced 3-frame chunk (data + heartbeat + SASL)
+    let combined = std.bytes.Bytes.new()
+    combined.push_bytes(f1)
+    combined.push_bytes(f2)
+    combined.push_bytes(f3)
+    let dec2 = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let out2 = dec2.feed(combined.view_of())?
+    assert out2.len() == 3
+    assert out2[0].channel == 1
+    assert out2[0].body == [0x01u8, 0x02, 0x03]
+    assert out2[1].is_heartbeat()
+    assert out2[1].channel == 0
+    assert out2[2].frame_type == FRAME_TYPE_SASL
+    assert out2[2].channel == 7
+    assert out2[2].body == [0xdeu8, 0xad, 0xbe, 0xef]
+    assert !dec2.is_mid_frame()
+}
+
+test "frame decoder enforces max_frame_size boundary before buffering" {
+    let max_size: u32 = 512
+    let exact_body = Vec.filled<u8>(max_size.to_u64() - FRAME_HEADER_LEN, 0x42)
+    let exact_frame = encode_frame(FRAME_TYPE_AMQP, 0, exact_body)?
+    assert exact_frame.len() == 512
+    let dec = FrameDecoder.new(max_size)?
+    let ok_frames = dec.feed(exact_frame)?
+    assert ok_frames.len() == 1
+    assert ok_frames[0].body.len() == 504
+
+    // Reject size = max_frame_size + 1 (513) right on the 8-byte header
+    let over_hdr: Vec<u8> = [0x00u8, 0x00, 0x02, 0x01, 0x02, 0x00, 0x00, 0x00]
+    let dec_over = FrameDecoder.new(max_size)?
+    let res = try dec_over.feed(over_hdr)
+    assert res is .Err(.FrameTooLarge)
+    assert dec_over.body_buf.is_empty()
+
+    // Reject absurd 1 GiB frame header without allocating body bytes
+    let huge_hdr: Vec<u8> = [0x40u8, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x99, 0x88]
+    let dec_huge = FrameDecoder.new(max_size)?
+    assert (try dec_huge.feed(huge_hdr)) is .Err(.FrameTooLarge)
+    assert dec_huge.body_buf.is_empty()
+
+    // Reject invalid max_frame_size config (< 512)
+    assert (try FrameDecoder.new(511)) is .Err(.InvalidConfig)
+}
+
+test "frame decoder rejects malformed headers" {
+    let dec = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    // size < 8
+    assert (try dec.feed([0x00u8, 0x00, 0x00, 0x07, 0x02, 0x00, 0x00, 0x00])) is .Err(.FrameTooSmall)
+    // doff < 2
+    let dec2 = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    assert (try dec2.feed([0x00u8, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x00])) is .Err(.InvalidDoff)
+    // doff * 4 > size (doff=3 -> 12 > 8)
+    let dec3 = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    assert (try dec3.feed([0x00u8, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x00])) is .Err(.InvalidDoff)
+    // unknown frame type 0x02
+    let dec4 = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    assert (try dec4.feed([0x00u8, 0x00, 0x00, 0x08, 0x02, 0x02, 0x00, 0x00])) is .Err(.UnknownFrameType)
+}
+
+test "performative encode and decode round trips" {
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    let open = Open {
+        container_id: "peer-1",
+        hostname: .Some("localhost"),
+        max_frame_size: 4096,
+        channel_max: 16,
+        idle_time_out: .Some(30000),
+    }
+    let open_wire = encode_performative(0, .Open(open.clone()))?
+    let dec_open = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let open_frames = dec_open.feed(open_wire)?
+    assert decode_performative(open_frames[0].body, limits)? == .Open(open)
+
+    let begin = Begin {
+        remote_channel: .Some(3),
+        next_outgoing_id: 7,
+        incoming_window: 1024,
+        outgoing_window: 512,
+        handle_max: 99,
+    }
+    let begin_wire = encode_performative(3, .Begin(begin))?
+    let dec_begin = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let begin_frames = dec_begin.feed(begin_wire)?
+    assert begin_frames[0].channel == 3
+    assert decode_performative(begin_frames[0].body, limits)? == .Begin(begin)
+
+    let end = End {
+        error: .Some(AmqpErrorCondition {
+            condition: "amqp:internal-error",
+            description: .Some("boom"),
+        }),
+    }
+    let end_wire = encode_performative(3, .End(end.clone()))?
+    let dec_end = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let end_frames = dec_end.feed(end_wire)?
+    assert decode_performative(end_frames[0].body, limits)? == .End(end)
+
+    let close = Close { error: .None }
+    let close_wire = encode_performative(0, .Close(close.clone()))?
+    let dec_close = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let close_frames = dec_close.feed(close_wire)?
+    assert decode_performative(close_frames[0].body, limits)? == .Close(close)
+
+    // Trailing payload preserved for Transfer frames (#8)
+    let xfer_wire = encode_amqp_performative(2, .Described(.ULong(0x14), .List([.UInt(0)])), [0xdeu8, 0xad, 0xbe, 0xef])?
+    let dec_xfer = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let xfer_frames = dec_xfer.feed(xfer_wire)?
+    let .Other { descriptor, payload, .. } = decode_performative(xfer_frames[0].body, limits)? else {
+        assert false
+        return
+    }
+    assert descriptor == 0x14
+    assert payload == [0xdeu8, 0xad, 0xbe, 0xef]
+}
+
+test "frame decoder parses extended header when doff > 2" {
+    // size=14, doff=3 (12-byte header: 8 fixed + 4 extended), type=AMQP, ch=2, body=[0xaa, 0xbb]
+    let wire: Vec<u8> = [0x00u8, 0x00, 0x00, 0x0e, 0x03, 0x00, 0x00, 0x02, 0x11, 0x22, 0x33, 0x44, 0xaa, 0xbb]
+    let dec = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let frames = dec.feed(wire)?
+    assert frames.len() == 1
+    assert frames[0].channel == 2
+    assert frames[0].extended_header == [0x11u8, 0x22, 0x33, 0x44]
+    assert frames[0].body == [0xaau8, 0xbb]
+}
+
+test "connection state machine enforces lifecycle and negotiates limits" {
+    let state = ConnectionState.new(ConnectionConfig {
+        container_id: "srv",
+        max_frame_size: 4096,
+        channel_max: 10,
+    })?
+    assert state.phase == .AwaitHeader
+
+    // Reject Open before protocol header
+    let open_frame = Frame {
+        frame_type: FRAME_TYPE_AMQP,
+        channel: 0,
+        extended_header: [],
+        body: servicebus_blood.amqp_codec.encode(encode_open(Open {
+            container_id: "cli",
+            max_frame_size: 1024,
+            channel_max: 20,
+        }))?,
+    }
+    assert (try state.handle_frame(open_frame.clone())) is .Err(.InvalidState)
+
+    // Accept AMQP header and echo it
+    let hdr_action = state.handle_protocol_header(.Amqp)?
+    assert hdr_action == .Send(encode_protocol_header(.Amqp))
+    assert state.phase == .HeaderReceived
+
+    // Negotiate min(local, remote)
+    let _ = state.handle_frame(move open_frame)?
+    assert state.phase == .OpenReceived
+    assert state.negotiated_max_frame_size == 1024
+    assert state.negotiated_channel_max == 10
+
+    // Heartbeat ignored
+    let hb = Frame { frame_type: FRAME_TYPE_AMQP, channel: 0, extended_header: [], body: [] }
+    assert state.handle_frame(move hb)? == .None
+
+    // Reject End on unopened channel
+    let end_frame = Frame {
+        frame_type: FRAME_TYPE_AMQP,
+        channel: 3,
+        extended_header: [],
+        body: servicebus_blood.amqp_codec.encode(encode_end(End {}))?,
+    }
+    assert (try state.handle_frame(end_frame.clone())) is .Err(.InvalidState)
+
+    // Begin -> duplicate Begin rejected -> End -> Close
+    let begin_frame = Frame {
+        frame_type: FRAME_TYPE_AMQP,
+        channel: 3,
+        extended_header: [],
+        body: servicebus_blood.amqp_codec.encode(encode_begin(Begin {}))?,
+    }
+    let _ = state.handle_frame(begin_frame.clone())?
+    assert state.sessions.contains(3)
+    assert (try state.handle_frame(move begin_frame)) is .Err(.InvalidState)
+    let _ = state.handle_frame(move end_frame)?
+    assert !state.sessions.contains(3)
+    let close_frame = Frame {
+        frame_type: FRAME_TYPE_AMQP,
+        channel: 0,
+        extended_header: [],
+        body: servicebus_blood.amqp_codec.encode(encode_close(Close {}))?,
+    }
+    assert state.handle_frame(move close_frame)? is .CloseWith(_)
+    assert state.phase == .Closing
+}
+
+test "server config rejects non-loopback hosts and invalid limits" {
+    assert (try validate_server_config(ServerConfig { host: "127.0.0.1", port: 0 })).is_ok()
+    assert (try validate_server_config(ServerConfig { host: "localhost", port: 0 })).is_ok()
+    assert (try validate_server_config(ServerConfig { host: "::1", port: 0 })).is_ok()
+    assert (try validate_server_config(ServerConfig { host: "0.0.0.0", port: 0 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "::", port: 0 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "192.168.1.10", port: 0 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "example.com", port: 0 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "", port: 0 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "127.0.0.1", max_frame_size: 256 })) is .Err(.InvalidConfig)
+    assert (try validate_server_config(ServerConfig { host: "127.0.0.1", max_connections: 0 })) is .Err(.InvalidConfig)
+}
+
+test "loopback handshake with fragmented and coalesced sends" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let cfg = ServerConfig {
+            host: "127.0.0.1",
+            port: 0,
+            max_frame_size: 4096,
+            channel_max: 32,
+            container_id: "broker-test",
+        }
+        let (listener, port) = bind_loopback(cfg)?
+        assert port > 0
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match listener_ch.try_send(move listener) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(listener_ch)
+        let stats = ServerStats.new()
+        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+        scope {
+            let server_task = fork {
+                match try listener_ch.recv() {
+                    .Ok(lfd) => serve_listener(move lfd, cfg, stats),
+                    .Err(_) => {},
+                }
+            }
+            defer std.tasks.Task.cancel(move server_task)
+
+            // 1. Fragmented write handshake: 1-byte protocol header, 3-byte frames, heartbeat
+            let c1 = connect_loopback(port)?
+            defer std.sys.Net.close_quiet(move c1)
+            send_fragmented(c1, encode_protocol_header(.Amqp), 1)?
+            let hdr_reply = recv_exact(c1, PROTOCOL_HEADER_LEN)?
+            assert parse_protocol_header(hdr_reply)? == .Amqp
+
+            let dec1 = FrameDecoder.new(4096)?
+            let open_bytes = encode_performative(0, .Open(Open {
+                container_id: "client-frag",
+                max_frame_size: 2048,
+                channel_max: 8,
+            }))?
+            send_fragmented(c1, open_bytes, 3)?
+            let open_reply_frame = recv_one_frame(c1, mut dec1)?
+            let .Open(open_reply) = decode_performative(open_reply_frame.body, limits)? else {
+                assert false
+                return
+            }
+            assert open_reply.container_id == "broker-test"
+            assert open_reply.max_frame_size == 2048
+            assert open_reply.channel_max == 8
+
+            // Heartbeat ignored without error
+            std.sys.Net.send(c1, encode_heartbeat(0))?
+
+            let begin_bytes = encode_performative(5, .Begin(Begin {
+                next_outgoing_id: 1,
+                incoming_window: 100,
+                outgoing_window: 100,
+                handle_max: 64,
+            }))?
+            send_fragmented(c1, begin_bytes, 4)?
+            let begin_reply_frame = recv_one_frame(c1, mut dec1)?
+            assert begin_reply_frame.channel == 5
+            let .Begin(begin_reply) = decode_performative(begin_reply_frame.body, limits)? else {
+                assert false
+                return
+            }
+            assert begin_reply.remote_channel == .Some(5u16)
+
+            std.sys.Net.send(c1, encode_performative(5, .End(End {}))?)?
+            let end_reply_frame = recv_one_frame(c1, mut dec1)?
+            assert end_reply_frame.channel == 5
+            assert decode_performative(end_reply_frame.body, limits)? is .End(_)
+
+            std.sys.Net.send(c1, encode_performative(0, .Close(Close {}))?)?
+            let close_reply_frame = recv_one_frame(c1, mut dec1)?
+            assert close_reply_frame.channel == 0
+            assert decode_performative(close_reply_frame.body, limits)? is .Close(_)
+
+            // 2. Coalesced header + Open + Begin in a single send
+            let c2 = connect_loopback(port)?
+            defer std.sys.Net.close_quiet(move c2)
+            let burst = std.bytes.Bytes.new()
+            burst.push_bytes(encode_protocol_header(.Amqp))
+            burst.push_bytes(encode_performative(0, .Open(Open {
+                container_id: "client-burst",
+                max_frame_size: 8192,
+            }))?)
+            burst.push_bytes(encode_performative(2, .Begin(Begin {
+                next_outgoing_id: 0,
+                incoming_window: 256,
+                outgoing_window: 256,
+            }))?)
+            std.sys.Net.send(c2, burst.view_of())?
+
+            assert parse_protocol_header(recv_exact(c2, PROTOCOL_HEADER_LEN)?)? == .Amqp
+            let dec2 = FrameDecoder.new(4096)?
+            let burst_open_frame = recv_one_frame(c2, mut dec2)?
+            let .Open(burst_open) = decode_performative(burst_open_frame.body, limits)? else {
+                assert false
+                return
+            }
+            assert burst_open.max_frame_size == 4096
+            let burst_begin_frame = recv_one_frame(c2, mut dec2)?
+            assert burst_begin_frame.channel == 2
+            let .Begin(burst_begin) = decode_performative(burst_begin_frame.body, limits)? else {
+                assert false
+                return
+            }
+            assert burst_begin.remote_channel == .Some(2u16)
+
+            std.sys.Net.send(c2, encode_performative(2, .End(End {}))?)?
+            let _ = recv_one_frame(c2, mut dec2)?
+            std.sys.Net.send(c2, encode_performative(0, .Close(Close {}))?)?
+            let _ = recv_one_frame(c2, mut dec2)?
+
+            assert wait_for_closed(stats, 2)
+            assert stats.active.load(std.sync.Ordering.Acquire) == 0
+        }
+    }
+}
+
+test "malformed frames and disconnects do not disrupt other connections" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let cfg = ServerConfig {
+            host: "127.0.0.1",
+            port: 0,
+            max_frame_size: 1024,
+            channel_max: 16,
+            container_id: "broker-isolation",
+        }
+        let (listener, port) = bind_loopback(cfg)?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match listener_ch.try_send(move listener) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(listener_ch)
+        let stats = ServerStats.new()
+        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+        scope {
+            let server_task = fork {
+                match try listener_ch.recv() {
+                    .Ok(lfd) => serve_listener(move lfd, cfg, stats),
+                    .Err(_) => {},
+                }
+            }
+            defer std.tasks.Task.cancel(move server_task)
+
+            // Open Connection B and leave it mid-session
+            let conn_b = connect_loopback(port)?
+            defer std.sys.Net.close_quiet(move conn_b)
+            std.sys.Net.send(conn_b, encode_protocol_header(.Amqp))?
+            assert parse_protocol_header(recv_exact(conn_b, PROTOCOL_HEADER_LEN)?)? == .Amqp
+            let dec_b = FrameDecoder.new(1024)?
+            std.sys.Net.send(conn_b, encode_performative(0, .Open(Open { container_id: "conn-b" }))?)?
+            let _ = recv_one_frame(conn_b, mut dec_b)?
+            std.sys.Net.send(conn_b, encode_performative(1, .Begin(Begin {}))?)?
+            let b_begin = recv_one_frame(conn_b, mut dec_b)?
+            assert b_begin.channel == 1
+
+            // Connection A sends an oversized frame header (> 1024)
+            {
+                let conn_a = connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move conn_a)
+                std.sys.Net.send(conn_a, encode_protocol_header(.Amqp))?
+                assert parse_protocol_header(recv_exact(conn_a, PROTOCOL_HEADER_LEN)?)? == .Amqp
+                std.sys.Net.send(conn_a, [0x00u8, 0x01, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00])?
+            }
+
+            // Connection C disconnects abruptly mid-frame
+            {
+                let conn_c = connect_loopback(port)?
+                defer std.sys.Net.close_quiet(move conn_c)
+                std.sys.Net.send(conn_c, encode_protocol_header(.Amqp))?
+                assert parse_protocol_header(recv_exact(conn_c, PROTOCOL_HEADER_LEN)?)? == .Amqp
+                std.sys.Net.send(conn_c, [0x00u8, 0x00, 0x00, 0x40, 0x02])?
+            }
+
+            // Wait for server to clean up A and C
+            assert wait_for_closed(stats, 2)
+            assert stats.active.load(std.sync.Ordering.Acquire) == 1
+            assert stats.errors.load(std.sync.Ordering.Acquire) >= 2
+
+            // Connection B completes cleanly
+            std.sys.Net.send(conn_b, encode_performative(1, .End(End {}))?)?
+            let b_end = recv_one_frame(conn_b, mut dec_b)?
+            assert b_end.channel == 1
+            assert decode_performative(b_end.body, limits)? is .End(_)
+            std.sys.Net.send(conn_b, encode_performative(0, .Close(Close {}))?)?
+            let b_close = recv_one_frame(conn_b, mut dec_b)?
+            assert decode_performative(b_close.body, limits)? is .Close(_)
+
+            // Subsequent Connection D also succeeds cleanly on the same listener
+            let conn_d = connect_loopback(port)?
+            defer std.sys.Net.close_quiet(move conn_d)
+            std.sys.Net.send(conn_d, encode_protocol_header(.Amqp))?
+            assert parse_protocol_header(recv_exact(conn_d, PROTOCOL_HEADER_LEN)?)? == .Amqp
+            let dec_d = FrameDecoder.new(1024)?
+            std.sys.Net.send(conn_d, encode_performative(0, .Open(Open { container_id: "conn-d" }))?)?
+            let _ = recv_one_frame(conn_d, mut dec_d)?
+            std.sys.Net.send(conn_d, encode_performative(0, .Close(Close {}))?)?
+            let d_close = recv_one_frame(conn_d, mut dec_d)?
+            assert decode_performative(d_close.body, limits)? is .Close(_)
+
+            assert wait_for_closed(stats, 4)
+            assert stats.active.load(std.sync.Ordering.Acquire) == 0
+        }
+    }
+}
