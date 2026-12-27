@@ -1,0 +1,1837 @@
+namespace servicebus_blood.filters
+
+/// Default maximum nesting depth for SQL filter and rule action expressions.
+pub const DEFAULT_MAX_DEPTH: u64 = 32
+
+/// Default maximum token count for SQL filter and rule action expressions.
+pub const DEFAULT_MAX_TOKENS: u64 = 1024
+
+/// Resource limits for untrusted SQL filter and rule action text.
+@derive(Copy, Eq)
+pub struct FilterLimits {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+    pub max_tokens: u64 = DEFAULT_MAX_TOKENS
+}
+
+/// Typed errors returned while parsing or evaluating filters and rule actions.
+@derive(Copy, Eq, Show)
+pub enum FilterError {
+    EmptyExpression,
+    UnclosedString,
+    UnclosedBracket,
+    EmptyIdentifier,
+    InvalidToken,
+    InvalidNumber,
+    InvalidEscape,
+    InvalidPattern,
+    TokenLimitExceeded,
+    DepthLimitExceeded,
+    UnexpectedToken,
+    UnexpectedEof,
+    ExpectedIdentifier,
+    ExpectedSetKeyword,
+    ExpectedEquals,
+    ReadOnlyProperty,
+    UnknownSystemProperty,
+    DivisionByZero,
+    ArithmeticOverflow,
+}
+
+/// A typed property value carried on Service Bus messages and filters.
+@derive(Eq)
+pub enum PropertyValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    String(str),
+}
+
+pub fn PropertyValue.duplicate(value: PropertyValue) -> PropertyValue {
+    match value {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .String(s) => .String(s.clone()),
+    }
+}
+
+fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .None => .None,
+        .Some(s) => .Some(s.clone()),
+    }
+}
+
+fn clone_prop_map(src: Map<str, PropertyValue>) -> Map<str, PropertyValue> {
+    let dst = Map.with_capacity<str, PropertyValue>(src.len())
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        if src.get_view_str(key) is .Some(val) {
+            dst.insert(move key, val.duplicate())
+        }
+    }
+    dst
+}
+
+/// Standalone view of a Service Bus message for subscription filter evaluation
+/// and SQL rule action application.
+pub struct MessageContext {
+    pub message_id: Option<str>
+    pub correlation_id: Option<str>
+    pub content_type: Option<str>
+    pub subject: Option<str>
+    pub to: Option<str>
+    pub reply_to: Option<str>
+    pub session_id: Option<str>
+    pub reply_to_session_id: Option<str>
+    pub partition_key: Option<str>
+    pub sequence_number: i64
+    pub delivery_count: i64
+    pub enqueued_time_ms: i64
+    pub user_properties: Map<str, PropertyValue>
+}
+
+pub fn MessageContext.new() -> MessageContext {
+    MessageContext {
+        message_id: .None,
+        correlation_id: .None,
+        content_type: .None,
+        subject: .None,
+        to: .None,
+        reply_to: .None,
+        session_id: .None,
+        reply_to_session_id: .None,
+        partition_key: .None,
+        sequence_number: 0,
+        delivery_count: 0,
+        enqueued_time_ms: 0,
+        user_properties: Map.new<str, PropertyValue>(),
+    }
+}
+
+pub fn MessageContext.duplicate(msg: MessageContext) -> MessageContext {
+    MessageContext {
+        message_id: clone_opt_str(msg.message_id),
+        correlation_id: clone_opt_str(msg.correlation_id),
+        content_type: clone_opt_str(msg.content_type),
+        subject: clone_opt_str(msg.subject),
+        to: clone_opt_str(msg.to),
+        reply_to: clone_opt_str(msg.reply_to),
+        session_id: clone_opt_str(msg.session_id),
+        reply_to_session_id: clone_opt_str(msg.reply_to_session_id),
+        partition_key: clone_opt_str(msg.partition_key),
+        sequence_number: msg.sequence_number,
+        delivery_count: msg.delivery_count,
+        enqueued_time_ms: msg.enqueued_time_ms,
+        user_properties: clone_prop_map(msg.user_properties),
+    }
+}
+
+pub fn MessageContext.label(msg: MessageContext) -> Option<str> {
+    clone_opt_str(msg.subject)
+}
+
+pub fn MessageContext.set_label(mut msg: MessageContext, move value: Option<str>) {
+    msg.subject = move value
+}
+
+pub fn MessageContext.set_user_property(mut msg: MessageContext, move key: str, move value: PropertyValue) {
+    msg.user_properties.insert(move key, move value)
+}
+
+pub fn MessageContext.get_user_property(msg: MessageContext, key: str) -> Option<PropertyValue> {
+    match msg.user_properties.get_view_str(key) {
+        .Some(v) => .Some(v.duplicate()),
+        .None => .None,
+    }
+}
+
+pub fn MessageContext.remove_user_property(mut msg: MessageContext, key: str) {
+    let _ = msg.user_properties.remove(key)
+}
+
+// =============================================================================
+// True, False, and Correlation Filters
+// =============================================================================
+
+/// Subscription filter that matches every message.
+@derive(Copy, Eq)
+pub struct TrueFilter {}
+
+pub fn TrueFilter.matches(_filter: TrueFilter, _msg: MessageContext) -> bool {
+    true
+}
+
+/// Subscription filter that matches no messages.
+@derive(Copy, Eq)
+pub struct FalseFilter {}
+
+pub fn FalseFilter.matches(_filter: FalseFilter, _msg: MessageContext) -> bool {
+    false
+}
+
+/// Subscription filter matching exact case-sensitive equality across all
+/// specified system fields and custom properties (AND semantics).
+pub struct CorrelationFilter {
+    pub content_type: Option<str>
+    pub correlation_id: Option<str>
+    pub label: Option<str>
+    pub subject: Option<str>
+    pub message_id: Option<str>
+    pub reply_to: Option<str>
+    pub reply_to_session_id: Option<str>
+    pub session_id: Option<str>
+    pub to: Option<str>
+    pub properties: Vec<(str, PropertyValue)>
+}
+
+pub fn CorrelationFilter.new() -> CorrelationFilter {
+    CorrelationFilter {
+        content_type: .None,
+        correlation_id: .None,
+        label: .None,
+        subject: .None,
+        message_id: .None,
+        reply_to: .None,
+        reply_to_session_id: .None,
+        session_id: .None,
+        to: .None,
+        properties: Vec.new<(str, PropertyValue)>(),
+    }
+}
+
+pub fn CorrelationFilter.with_property(mut filter: CorrelationFilter, move key: str, move value: PropertyValue) {
+    filter.properties.push((move key, move value))
+}
+
+fn opt_str_matches(expected: Option<str>, actual: Option<str>) -> bool {
+    match expected {
+        .None => true,
+        .Some(want) => match actual {
+            .Some(got) => got == want,
+            .None => false,
+        },
+    }
+}
+
+fn prop_value_exact_eq(a: PropertyValue, b: PropertyValue) -> bool {
+    match a {
+        .Null => b is .Null,
+        .Bool(x) => match b {
+            .Bool(y) => x == y,
+            _ => false,
+        },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            _ => false,
+        },
+        .Float(x) => match b {
+            .Float(y) => !std.f64.is_nan(x) && !std.f64.is_nan(y) && x == y,
+            _ => false,
+        },
+        .String(x) => match b {
+            .String(y) => x == y,
+            _ => false,
+        },
+    }
+}
+
+pub fn CorrelationFilter.matches(filter: CorrelationFilter, msg: MessageContext) -> bool {
+    if !opt_str_matches(filter.content_type, msg.content_type) { return false }
+    if !opt_str_matches(filter.correlation_id, msg.correlation_id) { return false }
+    if !opt_str_matches(filter.label, msg.subject) { return false }
+    if !opt_str_matches(filter.subject, msg.subject) { return false }
+    if !opt_str_matches(filter.message_id, msg.message_id) { return false }
+    if !opt_str_matches(filter.reply_to, msg.reply_to) { return false }
+    if !opt_str_matches(filter.reply_to_session_id, msg.reply_to_session_id) { return false }
+    if !opt_str_matches(filter.session_id, msg.session_id) { return false }
+    if !opt_str_matches(filter.to, msg.to) { return false }
+
+    for i in 0..filter.properties.len() {
+        let key = filter.properties[i].0
+        let want = filter.properties[i].1
+        match msg.user_properties.get_view_str(key) {
+            .None => return false,
+            .Some(got) => {
+                if !prop_value_exact_eq(got, want) { return false }
+            },
+        }
+    }
+    true
+}
+
+// =============================================================================
+// Case-insensitive ASCII helpers
+// =============================================================================
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 0x41 && b <= 0x5a { b + 32 } else { b }
+}
+
+fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    let alen = std.text.len(a)
+    let blen = std.text.len(b)
+    if alen != blen { return false }
+    for i in 0..alen {
+        if ascii_lower(std.text.byte(a, i)) != ascii_lower(std.text.byte(b, i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_ascii_whitespace(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0d || b == 0x0a
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30 && b <= 0x39
+}
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a) || b == 0x5f
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+fn slice_str_utf8(src: str, start: u64, end: u64) -> str fails { FilterError } {
+    if end < start || end > std.text.len(src) { fail .InvalidToken }
+    let bytes = Vec.with_capacity<u8>(end - start)
+    for i in start..end {
+        bytes.push(std.text.byte(src, i))
+    }
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => { fail .InvalidToken } }
+}
+
+// =============================================================================
+// Lexer
+// =============================================================================
+
+@derive(Copy, Eq)
+enum Keyword {
+    And,
+    Or,
+    Not,
+    Is,
+    Null,
+    In,
+    Like,
+    Escape,
+    Exists,
+    True,
+    False,
+    Set,
+}
+
+@derive(Eq)
+enum TokenKind {
+    Kw(Keyword),
+    Ident(str),
+    BracketIdent(str),
+    StringLit(str),
+    IntLit(i64),
+    FloatLit(f64),
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Semicolon,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Eof,
+}
+
+fn classify_keyword(word: str) -> Option<Keyword> {
+    if eq_ignore_ascii_case(word, "and") { return .Some(.And) }
+    if eq_ignore_ascii_case(word, "or") { return .Some(.Or) }
+    if eq_ignore_ascii_case(word, "not") { return .Some(.Not) }
+    if eq_ignore_ascii_case(word, "is") { return .Some(.Is) }
+    if eq_ignore_ascii_case(word, "null") { return .Some(.Null) }
+    if eq_ignore_ascii_case(word, "in") { return .Some(.In) }
+    if eq_ignore_ascii_case(word, "like") { return .Some(.Like) }
+    if eq_ignore_ascii_case(word, "escape") { return .Some(.Escape) }
+    if eq_ignore_ascii_case(word, "exists") { return .Some(.Exists) }
+    if eq_ignore_ascii_case(word, "true") { return .Some(.True) }
+    if eq_ignore_ascii_case(word, "false") { return .Some(.False) }
+    if eq_ignore_ascii_case(word, "set") { return .Some(.Set) }
+    .None
+}
+
+fn token_as_raw_name(tok: TokenKind) -> Option<str> {
+    match tok {
+        .Ident(s) => .Some(s.clone()),
+        .BracketIdent(s) => .Some(s.clone()),
+        .Kw(kw) => match kw {
+            .And => .Some("and"),
+            .Or => .Some("or"),
+            .Not => .Some("not"),
+            .Is => .Some("is"),
+            .Null => .Some("null"),
+            .In => .Some("in"),
+            .Like => .Some("like"),
+            .Escape => .Some("escape"),
+            .Exists => .Some("exists"),
+            .True => .Some("true"),
+            .False => .Some("false"),
+            .Set => .Some("set"),
+        },
+        _ => .None,
+    }
+}
+
+fn push_token(mut tokens: Vec<TokenKind>, move tok: TokenKind, limits: FilterLimits) -> () fails { FilterError } {
+    if tokens.len() >= limits.max_tokens { fail .TokenLimitExceeded }
+    tokens.push(move tok)
+}
+
+fn parse_uint64_digits(text: str) -> Result<u64, FilterError> {
+    try {
+        .Ok(std.text.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidNumber),
+        std.Overflow { .. } => .Err(.InvalidNumber),
+    }
+}
+
+fn tokenize(input: str, limits: FilterLimits) -> Vec<TokenKind> fails { FilterError } {
+    let tokens = Vec.new<TokenKind>()
+    let len = std.text.len(input)
+    let pos: u64 = 0
+
+    while pos < len {
+        let b = std.text.byte(input, pos)
+        if is_ascii_whitespace(b) {
+            pos = pos + 1
+            continue
+        }
+
+        if b == 0x28 { // '('
+            push_token(mut tokens, .LParen, limits)?
+            pos = pos + 1
+        } else if b == 0x29 { // ')'
+            push_token(mut tokens, .RParen, limits)?
+            pos = pos + 1
+        } else if b == 0x2c { // ','
+            push_token(mut tokens, .Comma, limits)?
+            pos = pos + 1
+        } else if b == 0x2e { // '.'
+            push_token(mut tokens, .Dot, limits)?
+            pos = pos + 1
+        } else if b == 0x3b { // ';'
+            push_token(mut tokens, .Semicolon, limits)?
+            pos = pos + 1
+        } else if b == 0x2b { // '+'
+            push_token(mut tokens, .Plus, limits)?
+            pos = pos + 1
+        } else if b == 0x2d { // '-'
+            push_token(mut tokens, .Minus, limits)?
+            pos = pos + 1
+        } else if b == 0x2a { // '*'
+            push_token(mut tokens, .Star, limits)?
+            pos = pos + 1
+        } else if b == 0x2f { // '/'
+            push_token(mut tokens, .Slash, limits)?
+            pos = pos + 1
+        } else if b == 0x3d { // '='
+            push_token(mut tokens, .Eq, limits)?
+            pos = pos + 1
+        } else if b == 0x21 { // '!='
+            if pos + 1 < len && std.text.byte(input, pos + 1) == 0x3d {
+                push_token(mut tokens, .NotEq, limits)?
+                pos = pos + 2
+            } else {
+                fail .InvalidToken
+            }
+        } else if b == 0x3c { // '<', '<=', '<>'
+            if pos + 1 < len {
+                let next = std.text.byte(input, pos + 1)
+                if next == 0x3d {
+                    push_token(mut tokens, .LtEq, limits)?
+                    pos = pos + 2
+                } else if next == 0x3e {
+                    push_token(mut tokens, .NotEq, limits)?
+                    pos = pos + 2
+                } else {
+                    push_token(mut tokens, .Lt, limits)?
+                    pos = pos + 1
+                }
+            } else {
+                push_token(mut tokens, .Lt, limits)?
+                pos = pos + 1
+            }
+        } else if b == 0x3e { // '>', '>='
+            if pos + 1 < len && std.text.byte(input, pos + 1) == 0x3d {
+                push_token(mut tokens, .GtEq, limits)?
+                pos = pos + 2
+            } else {
+                push_token(mut tokens, .Gt, limits)?
+                pos = pos + 1
+            }
+        } else if b == 0x27 { // single-quoted string literal with '' escape
+            pos = pos + 1
+            let out = Vec.new<u8>()
+            let closed = false
+            while pos < len {
+                let ch = std.text.byte(input, pos)
+                if ch == 0x27 {
+                    if pos + 1 < len && std.text.byte(input, pos + 1) == 0x27 {
+                        out.push(0x27)
+                        pos = pos + 2
+                    } else {
+                        pos = pos + 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    out.push(ch)
+                    pos = pos + 1
+                }
+            }
+            if !closed { fail .UnclosedString }
+            let text = try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => { fail .InvalidToken } }
+            push_token(mut tokens, .StringLit(move text), limits)?
+        } else if b == 0x5b { // [bracketed identifier] with ]] escape
+            pos = pos + 1
+            let out = Vec.new<u8>()
+            let closed = false
+            while pos < len {
+                let ch = std.text.byte(input, pos)
+                if ch == 0x5d {
+                    if pos + 1 < len && std.text.byte(input, pos + 1) == 0x5d {
+                        out.push(0x5d)
+                        pos = pos + 2
+                    } else {
+                        pos = pos + 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    out.push(ch)
+                    pos = pos + 1
+                }
+            }
+            if !closed { fail .UnclosedBracket }
+            if out.is_empty() { fail .EmptyIdentifier }
+            let text = try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => { fail .InvalidToken } }
+            push_token(mut tokens, .BracketIdent(move text), limits)?
+        } else if is_ascii_digit(b) {
+            let start = pos
+            while pos < len && is_ascii_digit(std.text.byte(input, pos)) {
+                pos = pos + 1
+            }
+            let is_float = false
+            if pos + 1 < len && std.text.byte(input, pos) == 0x2e && is_ascii_digit(std.text.byte(input, pos + 1)) {
+                is_float = true
+                pos = pos + 1
+                while pos < len && is_ascii_digit(std.text.byte(input, pos)) {
+                    pos = pos + 1
+                }
+            }
+            let slice = slice_str_utf8(input, start, pos)?
+            if is_float {
+                let f = try { std.num.parse_f64(slice)? } catch { std.Malformed { .. } => { fail .InvalidNumber } }
+                if !std.f64.is_finite(f) { fail .InvalidNumber }
+                push_token(mut tokens, .FloatLit(f), limits)?
+            } else {
+                // Allow 9223372036854775808 only if immediately negated later by parser;
+                // store standard i64 range here.
+                let parsed_i64: Option<i64> = try { std.text.parse_i64(slice)? }
+                match parsed_i64 {
+                    .Some(n) => push_token(mut tokens, .IntLit(n), limits)?,
+                    .None => {
+                        match parse_uint64_digits(slice) {
+                            .Ok(u) => {
+                                if u == 9223372036854775808u64 {
+                                    let is_unary_minus = if tokens.len() == 1 {
+                                        tokens[0] is .Minus
+                                    } else if tokens.len() >= 2 && tokens[tokens.len() - 1] is .Minus {
+                                        match tokens[tokens.len() - 2] {
+                                            .IntLit(_) | .FloatLit(_) | .StringLit(_) | .Ident(_) | .BracketIdent(_) | .RParen | .Kw(.True) | .Kw(.False) | .Kw(.Null) => false,
+                                            _ => true,
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if is_unary_minus {
+                                        try { let _ = tokens.pop()? } catch { std.NotFound { .. } => { fail .InvalidNumber } }
+                                        push_token(mut tokens, .IntLit(-9223372036854775807 - 1), limits)?
+                                    } else {
+                                        fail .InvalidNumber
+                                    }
+                                } else {
+                                    fail .InvalidNumber
+                                }
+                            },
+                            .Err(err) => { fail err },
+                        }
+                    },
+                }
+            }
+        } else if is_ident_start(b) {
+            let start = pos
+            pos = pos + 1
+            while pos < len && is_ident_continue(std.text.byte(input, pos)) {
+                pos = pos + 1
+            }
+            let word = slice_str_utf8(input, start, pos)?
+            match classify_keyword(word) {
+                .Some(kw) => push_token(mut tokens, .Kw(kw), limits)?,
+                .None => push_token(mut tokens, .Ident(move word), limits)?,
+            }
+        } else {
+            fail .InvalidToken
+        }
+    }
+
+    tokens.push(.Eof)
+    tokens
+}
+
+// =============================================================================
+// AST & Recursive-Descent Parser
+// =============================================================================
+
+@derive(Copy, Eq)
+enum BinOp {
+    And,
+    Or,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+@derive(Copy, Eq)
+enum UnaryOp {
+    Not,
+    Neg,
+}
+
+@derive(Eq)
+enum PropRef {
+    Sys(str),
+    User(str),
+}
+
+@derive(Copy, Eq)
+enum LikeAtom {
+    Any,
+    One,
+    Lit(u32),
+}
+
+@derive(Eq)
+enum ExprNode {
+    Lit(PropertyValue),
+    Prop(PropRef),
+    Exists(PropRef),
+    Unary { op: UnaryOp, operand: u64 },
+    Binary { op: BinOp, left: u64, right: u64 },
+    IsNull { operand: u64, negated: bool },
+    InList { operand: u64, items: Vec<u64>, negated: bool },
+    Like { operand: u64, pattern: u64, escape: Option<u32>, negated: bool },
+}
+
+fn parse_single_escape_char(s: str) -> u32 fails { FilterError } {
+    let len = std.text.len(s)
+    if len == 0 { fail .InvalidEscape }
+    let decoded = std.text.decode_char_bounded(s, 0, len)
+    if decoded.len == 0 || decoded.len != len { fail .InvalidEscape }
+    let ch: u32 = decoded.c
+    ch
+}
+
+fn compile_like_pattern(pattern: str, escape: Option<u32>) -> Vec<LikeAtom> fails { FilterError } {
+    let atoms = Vec.new<LikeAtom>()
+    let len = std.text.len(pattern)
+    let pos: u64 = 0
+    while pos < len {
+        let d = std.text.decode_char_bounded(pattern, pos, len)
+        if d.len == 0 { fail .InvalidPattern }
+        let cp: u32 = d.c
+        pos = pos + d.len
+
+        if escape is .Some(esc) && cp == esc {
+            if pos >= len { fail .InvalidPattern }
+            let next = std.text.decode_char_bounded(pattern, pos, len)
+            if next.len == 0 { fail .InvalidPattern }
+            atoms.push(.Lit(next.c))
+            pos = pos + next.len
+        } else if cp == 37u32 { // '%'
+            if atoms.is_empty() || !(atoms[atoms.len() - 1] is .Any) {
+                atoms.push(.Any)
+            }
+        } else if cp == 95u32 { // '_'
+            atoms.push(.One)
+        } else {
+            atoms.push(.Lit(cp))
+        }
+    }
+    atoms
+}
+
+fn decode_codepoints(s: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let len = std.text.len(s)
+    let pos: u64 = 0
+    while pos < len {
+        let d = std.text.decode_char_bounded(s, pos, len)
+        if d.len == 0 { break }
+        let cp: u32 = d.c
+        out.push(cp)
+        pos = pos + d.len
+    }
+    out
+}
+
+/// Iterative two-pointer backtracking LIKE matcher (no recursion, O(n*m) worst-case).
+fn match_like(text: str, pattern: str, escape: Option<u32>) -> bool fails { FilterError } {
+    let atoms = compile_like_pattern(pattern, escape)?
+    let chars = decode_codepoints(text)
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < chars.len() {
+        if pi < atoms.len() {
+            match atoms[pi] {
+                .Any => {
+                    star_pi = .Some(pi)
+                    star_ti = ti
+                    pi = pi + 1
+                    continue
+                },
+                .One => {
+                    ti = ti + 1
+                    pi = pi + 1
+                    continue
+                },
+                .Lit(cp) => {
+                    if chars[ti] == cp {
+                        ti = ti + 1
+                        pi = pi + 1
+                        continue
+                    }
+                },
+            }
+        }
+        match star_pi {
+            .Some(sp) => {
+                star_ti = star_ti + 1
+                ti = star_ti
+                pi = sp + 1
+            },
+            .None => return false,
+        }
+    }
+
+    while pi < atoms.len() && atoms[pi] is .Any {
+        pi = pi + 1
+    }
+    pi == atoms.len()
+}
+
+struct Parser {
+    tokens: Vec<TokenKind>,
+    pos: u64,
+    nodes: Vec<ExprNode>,
+    limits: FilterLimits,
+}
+
+fn Parser.peek(p: Parser) -> TokenKind {
+    if p.pos >= p.tokens.len() {
+        .Eof
+    } else {
+        p.tokens[p.pos].clone()
+    }
+}
+
+fn Parser.advance(mut p: Parser) -> TokenKind {
+    let tok = p.peek()
+    if p.pos < p.tokens.len() {
+        p.pos = p.pos + 1
+    }
+    tok
+}
+
+fn Parser.check_depth(p: Parser, depth: u64) -> () fails { FilterError } {
+    if depth > p.limits.max_depth { fail .DepthLimitExceeded }
+}
+
+fn Parser.push_node(mut p: Parser, move node: ExprNode) -> u64 {
+    let id = p.nodes.len()
+    p.nodes.push(move node)
+    id
+}
+
+fn Parser.expect_kw(mut p: Parser, kw: Keyword, err: FilterError) -> () fails { FilterError } {
+    match p.peek() {
+        .Kw(got) => {
+            if got == kw {
+                let _ = p.advance()
+            } else {
+                fail err
+            }
+        },
+        _ => { fail err },
+    }
+}
+
+fn Parser.parse_prop_ref(mut p: Parser) -> PropRef fails { FilterError } {
+    let first = p.peek()
+    match first {
+        .BracketIdent(name) => {
+            let owned = name.clone()
+            let _ = p.advance()
+            .User(move owned)
+        },
+        .Ident(scope) => {
+            let scope_owned = scope.clone()
+            let _ = p.advance()
+            if p.peek() is .Dot {
+                let _ = p.advance()
+                let field_tok = p.advance()
+                let field_name = match token_as_raw_name(field_tok) {
+                    .Some(n) => n,
+                    .None => { fail .ExpectedIdentifier },
+                }
+                if eq_ignore_ascii_case(scope_owned, "sys") {
+                    .Sys(move field_name)
+                } else if eq_ignore_ascii_case(scope_owned, "user") {
+                    .User(move field_name)
+                } else {
+                    fail .UnexpectedToken
+                }
+            } else {
+                .User(move scope_owned)
+            }
+        },
+        _ => { fail .ExpectedIdentifier },
+    }
+}
+
+fn Parser.parse_or(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    let left = p.parse_and(depth)?
+    while p.peek() is .Kw(.Or) {
+        let _ = p.advance()
+        let right = p.parse_and(depth)?
+        left = p.push_node(.Binary { op: .Or, left, right })
+    }
+    left
+}
+
+fn Parser.parse_and(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    let left = p.parse_not(depth)?
+    while p.peek() is .Kw(.And) {
+        let _ = p.advance()
+        let right = p.parse_not(depth)?
+        left = p.push_node(.Binary { op: .And, left, right })
+    }
+    left
+}
+
+fn Parser.parse_not(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    if p.peek() is .Kw(.Not) {
+        let _ = p.advance()
+        let operand = p.parse_not(depth + 1)?
+        p.push_node(.Unary { op: .Not, operand })
+    } else {
+        p.parse_comparison(depth)?
+    }
+}
+
+fn Parser.parse_comparison(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    let left = p.parse_add(depth)?
+
+    match p.peek() {
+        .Kw(.Is) => {
+            let _ = p.advance()
+            let negated = false
+            if p.peek() is .Kw(.Not) {
+                let _ = p.advance()
+                negated = true
+            }
+            p.expect_kw(.Null, .UnexpectedToken)?
+            p.push_node(.IsNull { operand: left, negated })
+        },
+        .Kw(.Not) => {
+            let _ = p.advance()
+            match p.peek() {
+                .Kw(.In) => {
+                    let _ = p.advance()
+                    p.parse_in_tail(left, true, depth)?
+                },
+                .Kw(.Like) => {
+                    let _ = p.advance()
+                    p.parse_like_tail(left, true, depth)?
+                },
+                _ => { fail .UnexpectedToken },
+            }
+        },
+        .Kw(.In) => {
+            let _ = p.advance()
+            p.parse_in_tail(left, false, depth)?
+        },
+        .Kw(.Like) => {
+            let _ = p.advance()
+            p.parse_like_tail(left, false, depth)?
+        },
+        .Eq => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .Eq, left, right })
+        },
+        .NotEq => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .NotEq, left, right })
+        },
+        .Lt => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .Lt, left, right })
+        },
+        .LtEq => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .LtEq, left, right })
+        },
+        .Gt => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .Gt, left, right })
+        },
+        .GtEq => {
+            let _ = p.advance()
+            let right = p.parse_add(depth)?
+            p.push_node(.Binary { op: .GtEq, left, right })
+        },
+        _ => left,
+    }
+}
+
+fn Parser.parse_in_tail(mut p: Parser, operand: u64, negated: bool, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth + 1)?
+    if !(p.peek() is .LParen) { fail .UnexpectedToken }
+    let _ = p.advance()
+    let items = Vec.new<u64>()
+    let first = p.parse_add(depth + 1)?
+    items.push(first)
+    while p.peek() is .Comma {
+        let _ = p.advance()
+        let next = p.parse_add(depth + 1)?
+        items.push(next)
+    }
+    if !(p.peek() is .RParen) { fail .UnexpectedToken }
+    let _ = p.advance()
+    p.push_node(.InList { operand, items: move items, negated })
+}
+
+fn Parser.parse_like_tail(mut p: Parser, operand: u64, negated: bool, depth: u64) -> u64 fails { FilterError } {
+    let pattern = p.parse_add(depth)?
+    let escape: Option<u32> = .None
+    if p.peek() is .Kw(.Escape) {
+        let _ = p.advance()
+        match p.advance() {
+            .StringLit(esc_str) => {
+                escape = .Some(parse_single_escape_char(esc_str)?)
+            },
+            _ => { fail .InvalidEscape },
+        }
+    }
+    // Eagerly validate literal LIKE pattern at parse time.
+    if p.nodes[pattern] is .Lit(.String(pat_str)) {
+        let _ = compile_like_pattern(pat_str, escape)?
+    }
+    p.push_node(.Like { operand, pattern, escape, negated })
+}
+
+fn Parser.parse_add(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    let left = p.parse_mul(depth)?
+    while true {
+        match p.peek() {
+            .Plus => {
+                let _ = p.advance()
+                let right = p.parse_mul(depth)?
+                left = p.push_node(.Binary { op: .Add, left, right })
+            },
+            .Minus => {
+                let _ = p.advance()
+                let right = p.parse_mul(depth)?
+                left = p.push_node(.Binary { op: .Sub, left, right })
+            },
+            _ => break,
+        }
+    }
+    left
+}
+
+fn Parser.parse_mul(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    let left = p.parse_unary(depth)?
+    while true {
+        match p.peek() {
+            .Star => {
+                let _ = p.advance()
+                let right = p.parse_unary(depth)?
+                left = p.push_node(.Binary { op: .Mul, left, right })
+            },
+            .Slash => {
+                let _ = p.advance()
+                let right = p.parse_unary(depth)?
+                left = p.push_node(.Binary { op: .Div, left, right })
+            },
+            _ => break,
+        }
+    }
+    left
+}
+
+fn Parser.parse_unary(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    match p.peek() {
+        .Minus => {
+            let _ = p.advance()
+            let operand = p.parse_unary(depth + 1)?
+            p.push_node(.Unary { op: .Neg, operand })
+        },
+        .Plus => {
+            let _ = p.advance()
+            p.parse_unary(depth + 1)?
+        },
+        _ => p.parse_primary(depth)?,
+    }
+}
+
+fn Parser.parse_primary(mut p: Parser, depth: u64) -> u64 fails { FilterError } {
+    p.check_depth(depth)?
+    match p.peek() {
+        .LParen => {
+            let _ = p.advance()
+            let inner = p.parse_or(depth + 1)?
+            if !(p.peek() is .RParen) { fail .UnexpectedToken }
+            let _ = p.advance()
+            inner
+        },
+        .Kw(.True) => {
+            let _ = p.advance()
+            p.push_node(.Lit(.Bool(true)))
+        },
+        .Kw(.False) => {
+            let _ = p.advance()
+            p.push_node(.Lit(.Bool(false)))
+        },
+        .Kw(.Null) => {
+            let _ = p.advance()
+            p.push_node(.Lit(.Null))
+        },
+        .Kw(.Exists) => {
+            let _ = p.advance()
+            if !(p.peek() is .LParen) { fail .UnexpectedToken }
+            let _ = p.advance()
+            let prop = p.parse_prop_ref()?
+            if !(p.peek() is .RParen) { fail .UnexpectedToken }
+            let _ = p.advance()
+            p.push_node(.Exists(move prop))
+        },
+        .IntLit(n) => {
+            let _ = p.advance()
+            p.push_node(.Lit(.Int(n)))
+        },
+        .FloatLit(f) => {
+            let _ = p.advance()
+            p.push_node(.Lit(.Float(f)))
+        },
+        .StringLit(s) => {
+            let owned = s.clone()
+            let _ = p.advance()
+            p.push_node(.Lit(.String(move owned)))
+        },
+        .Ident(_) | .BracketIdent(_) => {
+            let prop = p.parse_prop_ref()?
+            p.push_node(.Prop(move prop))
+        },
+        .Eof => { fail .UnexpectedEof },
+        _ => { fail .UnexpectedToken },
+    }
+}
+
+// =============================================================================
+// SQL 3-Valued Logic & Evaluator
+// =============================================================================
+
+@derive(Copy, Eq)
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+fn tri_and(a: TriBool, b: TriBool) -> TriBool {
+    match a {
+        .False => .False,
+        .True => b,
+        .Unknown => match b {
+            .False => .False,
+            _ => .Unknown,
+        },
+    }
+}
+
+fn tri_or(a: TriBool, b: TriBool) -> TriBool {
+    match a {
+        .True => .True,
+        .False => b,
+        .Unknown => match b {
+            .True => .True,
+            _ => .Unknown,
+        },
+    }
+}
+
+fn tri_not(a: TriBool) -> TriBool {
+    match a {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+enum EvalValue {
+    Val(PropertyValue),
+    UnknownBool,
+}
+
+fn eval_value_to_tri(v: EvalValue) -> TriBool {
+    match v {
+        .UnknownBool => .Unknown,
+        .Val(.Bool(true)) => .True,
+        .Val(.Bool(false)) => .False,
+        .Val(.Null) => .Unknown,
+        _ => .False,
+    }
+}
+
+fn tri_to_eval_value(t: TriBool) -> EvalValue {
+    match t {
+        .True => .Val(.Bool(true)),
+        .False => .Val(.Bool(false)),
+        .Unknown => .UnknownBool,
+    }
+}
+
+fn eval_value_to_prop(v: EvalValue) -> PropertyValue {
+    match v {
+        .Val(pv) => pv.duplicate(),
+        .UnknownBool => .Null,
+    }
+}
+
+fn opt_str_to_prop(opt: Option<str>) -> PropertyValue {
+    match opt {
+        .Some(s) => .String(s.clone()),
+        .None => .Null,
+    }
+}
+
+fn resolve_sys_property(msg: MessageContext, name: str) -> PropertyValue {
+    if eq_ignore_ascii_case(name, "messageid") { return opt_str_to_prop(msg.message_id) }
+    if eq_ignore_ascii_case(name, "correlationid") { return opt_str_to_prop(msg.correlation_id) }
+    if eq_ignore_ascii_case(name, "contenttype") { return opt_str_to_prop(msg.content_type) }
+    if eq_ignore_ascii_case(name, "label") || eq_ignore_ascii_case(name, "subject") {
+        return opt_str_to_prop(msg.subject)
+    }
+    if eq_ignore_ascii_case(name, "to") { return opt_str_to_prop(msg.to) }
+    if eq_ignore_ascii_case(name, "replyto") { return opt_str_to_prop(msg.reply_to) }
+    if eq_ignore_ascii_case(name, "sessionid") { return opt_str_to_prop(msg.session_id) }
+    if eq_ignore_ascii_case(name, "replytosessionid") { return opt_str_to_prop(msg.reply_to_session_id) }
+    if eq_ignore_ascii_case(name, "partitionkey") { return opt_str_to_prop(msg.partition_key) }
+    if eq_ignore_ascii_case(name, "sequencenumber") { return .Int(msg.sequence_number) }
+    if eq_ignore_ascii_case(name, "deliverycount") { return .Int(msg.delivery_count) }
+    if eq_ignore_ascii_case(name, "enqueuedtimems") || eq_ignore_ascii_case(name, "enqueuedtimeutc") {
+        return .Int(msg.enqueued_time_ms)
+    }
+    .Null
+}
+
+fn resolve_prop(msg: MessageContext, prop: PropRef) -> PropertyValue {
+    match prop {
+        .Sys(name) => resolve_sys_property(msg, name),
+        .User(name) => match msg.user_properties.get_view_str(name) {
+            .Some(v) => v.duplicate(),
+            .None => .Null,
+        },
+    }
+}
+
+fn set_sys_property(mut msg: MessageContext, name: str, move value: PropertyValue) -> () fails { FilterError } {
+    let opt_val: Option<str> = match value {
+        .Null => .None,
+        .String(s) => .Some(s.clone()),
+        .Bool(true) => .Some("true"),
+        .Bool(false) => .Some("false"),
+        .Int(n) => .Some("$n"),
+        .Float(f) => .Some("$f"),
+    }
+    if eq_ignore_ascii_case(name, "messageid") { msg.message_id = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "correlationid") { msg.correlation_id = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "contenttype") { msg.content_type = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "label") || eq_ignore_ascii_case(name, "subject") {
+        msg.subject = move opt_val
+        return ()
+    }
+    if eq_ignore_ascii_case(name, "to") { msg.to = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "replyto") { msg.reply_to = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "sessionid") { msg.session_id = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "replytosessionid") { msg.reply_to_session_id = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "partitionkey") { msg.partition_key = move opt_val; return () }
+    if eq_ignore_ascii_case(name, "sequencenumber")
+        || eq_ignore_ascii_case(name, "deliverycount")
+        || eq_ignore_ascii_case(name, "enqueuedtimems")
+        || eq_ignore_ascii_case(name, "enqueuedtimeutc") {
+        fail .ReadOnlyProperty
+    }
+    fail .UnknownSystemProperty
+}
+
+fn compare_int_float(i: i64, f: f64) -> Option<Ordering> {
+    if std.f64.is_nan(f) { return .None }
+    if f >= 9223372036854775808.0 { return .Some(.Less) }
+    if f < -9223372036854775808.0 { return .Some(.Greater) }
+    let fi = std.i64.to_f64(i)
+    if fi < f {
+        .Some(.Less)
+    } else if fi > f {
+        .Some(.Greater)
+    } else {
+        .Some(.Equal)
+    }
+}
+
+fn compare_values(a: PropertyValue, b: PropertyValue) -> Option<Ordering> {
+    match a {
+        .Null => .None,
+        .Int(x) => match b {
+            .Int(y) => {
+                if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else { .Some(.Equal) }
+            },
+            .Float(y) => compare_int_float(x, y),
+            _ => .None,
+        },
+        .Float(x) => match b {
+            .Float(y) => {
+                if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                    .None
+                } else if x < y {
+                    .Some(.Less)
+                } else if x > y {
+                    .Some(.Greater)
+                } else {
+                    .Some(.Equal)
+                }
+            },
+            .Int(y) => match compare_int_float(y, x) {
+                .Some(.Less) => .Some(.Greater),
+                .Some(.Greater) => .Some(.Less),
+                .Some(.Equal) => .Some(.Equal),
+                .None => .None,
+            },
+            _ => .None,
+        },
+        .String(x) => match b {
+            .String(y) => .Some(std.text.cmp(x, y)),
+            _ => .None,
+        },
+        .Bool(_) => .None,
+    }
+}
+
+fn eval_cmp(op: BinOp, a: PropertyValue, b: PropertyValue) -> TriBool {
+    match a {
+        .Null => return .Unknown,
+        _ => {},
+    }
+    match b {
+        .Null => return .Unknown,
+        _ => {},
+    }
+    // Boolean equality/inequality is definitive; ordering comparisons on bool are Unknown.
+    match a {
+        .Bool(x) => match b {
+            .Bool(y) => match op {
+                .Eq => return if x == y { .True } else { .False },
+                .NotEq => return if x != y { .True } else { .False },
+                _ => return .Unknown,
+            },
+            _ => return .Unknown,
+        },
+        _ => {},
+    }
+    match op {
+        .Eq => match compare_values(a, b) {
+            .Some(.Equal) => .True,
+            .Some(_) => .False,
+            .None => .Unknown,
+        },
+        .NotEq => match compare_values(a, b) {
+            .Some(.Equal) => .False,
+            .Some(_) => .True,
+            .None => .Unknown,
+        },
+        .Lt => match compare_values(a, b) {
+            .Some(.Less) => .True,
+            .Some(_) => .False,
+            .None => .Unknown,
+        },
+        .LtEq => match compare_values(a, b) {
+            .Some(.Less) | .Some(.Equal) => .True,
+            .Some(_) => .False,
+            .None => .Unknown,
+        },
+        .Gt => match compare_values(a, b) {
+            .Some(.Greater) => .True,
+            .Some(_) => .False,
+            .None => .Unknown,
+        },
+        .GtEq => match compare_values(a, b) {
+            .Some(.Greater) | .Some(.Equal) => .True,
+            .Some(_) => .False,
+            .None => .Unknown,
+        },
+        _ => .Unknown,
+    }
+}
+
+fn eval_arith(op: BinOp, a: PropertyValue, b: PropertyValue) -> PropertyValue fails { FilterError } {
+    if a is .Null || b is .Null { return .Null }
+    match a {
+        .Int(x) => match b {
+            .Int(y) => {
+                let res = match op {
+                    .Add => try { std.i64.checked_add(x, y)? } catch { std.Overflow { .. } => { fail .ArithmeticOverflow } },
+                    .Sub => try { std.i64.checked_sub(x, y)? } catch { std.Overflow { .. } => { fail .ArithmeticOverflow } },
+                    .Mul => try { std.i64.checked_mul(x, y)? } catch { std.Overflow { .. } => { fail .ArithmeticOverflow } },
+                    .Div => try { std.i64.checked_div(x, y)? } catch {
+                        std.DivByZero { .. } => { fail .DivisionByZero },
+                        std.Overflow { .. } => { fail .ArithmeticOverflow },
+                    },
+                    _ => return .Null,
+                }
+                .Int(res)
+            },
+            .Float(y) => eval_float_arith(op, std.i64.to_f64(x), y)?,
+            _ => .Null,
+        },
+        .Float(x) => match b {
+            .Float(y) => eval_float_arith(op, x, y)?,
+            .Int(y) => eval_float_arith(op, x, std.i64.to_f64(y))?,
+            _ => .Null,
+        },
+        _ => .Null,
+    }
+}
+
+fn eval_float_arith(op: BinOp, x: f64, y: f64) -> PropertyValue fails { FilterError } {
+    let r = match op {
+        .Add => x + y,
+        .Sub => x - y,
+        .Mul => x * y,
+        .Div => {
+            if y == 0.0 { fail .DivisionByZero }
+            x / y
+        },
+        _ => return .Null,
+    }
+    .Float(r)
+}
+
+fn eval_node(nodes: [ExprNode], id: u64, msg: MessageContext) -> EvalValue fails { FilterError } {
+    match nodes[id] {
+        .Lit(v) => .Val(v.duplicate()),
+        .Prop(p) => .Val(resolve_prop(msg, p)),
+        .Exists(p) => {
+            let v = resolve_prop(msg, p)
+            if v is .Null { .Val(.Bool(false)) } else { .Val(.Bool(true)) }
+        },
+        .Unary { op, operand } => {
+            let val = eval_node(nodes, operand, msg)?
+            match op {
+                .Not => tri_to_eval_value(tri_not(eval_value_to_tri(val))),
+                .Neg => match eval_value_to_prop(val) {
+                    .Int(n) => {
+                        let r = try { std.i64.checked_neg(n)? } catch { std.Overflow { .. } => { fail .ArithmeticOverflow } }
+                        .Val(.Int(r))
+                    },
+                    .Float(f) => .Val(.Float(-f)),
+                    _ => .Val(.Null),
+                },
+            }
+        },
+        .Binary { op, left, right } => match op {
+            .And => {
+                let lv = eval_value_to_tri(eval_node(nodes, left, msg)?)
+                if lv is .False { return .Val(.Bool(false)) }
+                let rv = eval_value_to_tri(eval_node(nodes, right, msg)?)
+                tri_to_eval_value(tri_and(lv, rv))
+            },
+            .Or => {
+                let lv = eval_value_to_tri(eval_node(nodes, left, msg)?)
+                if lv is .True { return .Val(.Bool(true)) }
+                let rv = eval_value_to_tri(eval_node(nodes, right, msg)?)
+                tri_to_eval_value(tri_or(lv, rv))
+            },
+            .Add | .Sub | .Mul | .Div => {
+                let lv = eval_value_to_prop(eval_node(nodes, left, msg)?)
+                let rv = eval_value_to_prop(eval_node(nodes, right, msg)?)
+                .Val(eval_arith(op, lv, rv)?)
+            },
+            .Eq | .NotEq | .Lt | .LtEq | .Gt | .GtEq => {
+                let lv = eval_value_to_prop(eval_node(nodes, left, msg)?)
+                let rv = eval_value_to_prop(eval_node(nodes, right, msg)?)
+                tri_to_eval_value(eval_cmp(op, lv, rv))
+            },
+        },
+        .IsNull { operand, negated } => {
+            let v = eval_value_to_prop(eval_node(nodes, operand, msg)?)
+            let is_null = v is .Null
+            let result = if negated { !is_null } else { is_null }
+            .Val(.Bool(result))
+        },
+        .InList { operand, items, negated } => {
+            let lv = eval_value_to_prop(eval_node(nodes, operand, msg)?)
+            if lv is .Null { return .UnknownBool }
+            let found = false
+            let saw_unknown = false
+            for i in 0..items.len() {
+                let rv = eval_value_to_prop(eval_node(nodes, items[i], msg)?)
+                let eq = eval_cmp(.Eq, lv.duplicate(), rv)
+                match eq {
+                    .True => {
+                        found = true
+                        break
+                    },
+                    .Unknown => { saw_unknown = true },
+                    .False => {},
+                }
+            }
+            let raw: TriBool = if found {
+                .True
+            } else if saw_unknown {
+                .Unknown
+            } else {
+                .False
+            }
+            tri_to_eval_value(if negated { tri_not(raw) } else { raw })
+        },
+        .Like { operand, pattern, escape, negated } => {
+            let lv = eval_value_to_prop(eval_node(nodes, operand, msg)?)
+            let pv = eval_value_to_prop(eval_node(nodes, pattern, msg)?)
+            match lv {
+                .String(text) => match pv {
+                    .String(pat) => {
+                        let matched = match_like(text, pat, escape)?
+                        let raw: TriBool = if matched { .True } else { .False }
+                        tri_to_eval_value(if negated { tri_not(raw) } else { raw })
+                    },
+                    _ => .UnknownBool,
+                },
+                _ => .UnknownBool,
+            }
+        },
+    }
+}
+
+// =============================================================================
+// Public SqlFilter, Filter, and SqlRuleAction
+// =============================================================================
+
+/// Compiled Azure Service Bus SQL filter expression.
+pub struct SqlFilter {
+    priv nodes: Vec<ExprNode>
+    priv root: u64
+}
+
+pub fn SqlFilter.parse(expr: str) -> SqlFilter fails { FilterError } {
+    SqlFilter.parse_with_limits(expr, FilterLimits {})?
+}
+
+pub fn SqlFilter.parse_with_limits(expr: str, limits: FilterLimits) -> SqlFilter fails { FilterError } {
+    let tokens = tokenize(expr, limits)?
+    if tokens.len() == 1 && tokens[0] is .Eof { fail .EmptyExpression }
+    let parser = Parser {
+        tokens: move tokens,
+        pos: 0,
+        nodes: Vec.new<ExprNode>(),
+        limits,
+    }
+    let root = parser.parse_or(0)?
+    if !(parser.peek() is .Eof) { fail .UnexpectedToken }
+    SqlFilter { nodes: move parser.nodes, root }
+}
+
+pub fn SqlFilter.matches(filter: SqlFilter, msg: MessageContext) -> bool fails { FilterError } {
+    let val = eval_node(filter.nodes, filter.root, msg)?
+    eval_value_to_tri(val) is .True
+}
+
+/// Unified subscription filter supporting True, False, Correlation, and SQL filters.
+pub enum Filter {
+    True(TrueFilter),
+    False(FalseFilter),
+    Correlation(CorrelationFilter),
+    Sql(SqlFilter),
+}
+
+pub fn Filter.matches(filter: Filter, msg: MessageContext) -> bool fails { FilterError } {
+    match filter {
+        .True(f) => f.matches(msg),
+        .False(f) => f.matches(msg),
+        .Correlation(f) => f.matches(msg),
+        .Sql(f) => f.matches(msg)?,
+    }
+}
+
+struct SetAssignment {
+    target: PropRef
+    root: u64
+}
+
+/// Compiled SQL rule action supporting semicolon-separated `SET <prop> = <expr>` statements.
+pub struct SqlRuleAction {
+    priv nodes: Vec<ExprNode>
+    priv assignments: Vec<SetAssignment>
+}
+
+pub fn SqlRuleAction.parse(expr: str) -> SqlRuleAction fails { FilterError } {
+    SqlRuleAction.parse_with_limits(expr, FilterLimits {})?
+}
+
+pub fn SqlRuleAction.parse_with_limits(expr: str, limits: FilterLimits) -> SqlRuleAction fails { FilterError } {
+    let tokens = tokenize(expr, limits)?
+    if tokens.len() == 1 && tokens[0] is .Eof { fail .EmptyExpression }
+    let parser = Parser {
+        tokens: move tokens,
+        pos: 0,
+        nodes: Vec.new<ExprNode>(),
+        limits,
+    }
+    let assignments = Vec.new<SetAssignment>()
+
+    while !(parser.peek() is .Eof) {
+        parser.expect_kw(.Set, .ExpectedSetKeyword)?
+        let target = parser.parse_prop_ref()?
+        if !(parser.peek() is .Eq) { fail .ExpectedEquals }
+        let _ = parser.advance()
+        let root = parser.parse_or(0)?
+        assignments.push(SetAssignment { target: move target, root })
+
+        if parser.peek() is .Semicolon {
+            let _ = parser.advance()
+            // Allow trailing semicolon, or next SET statement.
+        } else if !(parser.peek() is .Eof) {
+            fail .UnexpectedToken
+        }
+    }
+
+    if assignments.is_empty() { fail .EmptyExpression }
+    SqlRuleAction { nodes: move parser.nodes, assignments: move assignments }
+}
+
+/// Applies all `SET` assignments in order to a cloned copy of `msg`.
+pub fn SqlRuleAction.apply(action: SqlRuleAction, msg: MessageContext) -> MessageContext fails { FilterError } {
+    let out = msg.duplicate()
+    for i in 0..action.assignments.len() {
+        let a = action.assignments[i]
+        let value = eval_value_to_prop(eval_node(action.nodes, a.root, out)?)
+        match a.target {
+            .User(name) => out.set_user_property(name.clone(), move value),
+            .Sys(name) => set_sys_property(mut out, name, move value)?,
+        }
+    }
+    out
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+fn sample_order_message() -> MessageContext {
+    let msg = MessageContext.new()
+    msg.message_id = .Some("msg-001")
+    msg.correlation_id = .Some("corr-42")
+    msg.content_type = .Some("application/json")
+    msg.subject = .Some("order-created")
+    msg.to = .Some("orders")
+    msg.reply_to = .Some("replies")
+    msg.session_id = .Some("sess-7")
+    msg.reply_to_session_id = .Some("reply-sess-9")
+    msg.partition_key = .Some("pk-west")
+    msg.sequence_number = 101
+    msg.delivery_count = 2
+    msg.enqueued_time_ms = 1700000000000
+    msg.set_user_property("region", .String("west"))
+    msg.set_user_property("priority", .Int(3))
+    msg.set_user_property("amount", .Float(49.5))
+    msg.set_user_property("vip", .Bool(true))
+    msg.set_user_property("empty_tag", .Null)
+    msg.set_user_property("my-prop", .String("hyphen-ok"))
+    msg.set_user_property("my.dotted", .String("dot-ok"))
+    msg.set_user_property("quote", .String("it's"))
+    msg
+}
+
+test "true and false filters" {
+    let msg = sample_order_message()
+    let tf = TrueFilter {}
+    let ff = FalseFilter {}
+    assert tf.matches(msg)
+    assert !ff.matches(msg)
+    assert Filter.True(tf).matches(msg)?
+    assert !Filter.False(ff).matches(msg)?
+}
+
+test "correlation filter empty, system fields, custom properties, and mismatches" {
+    let msg = sample_order_message()
+
+    let empty = CorrelationFilter.new()
+    assert empty.matches(msg)
+
+    let f = CorrelationFilter.new()
+    f.content_type = .Some("application/json")
+    f.correlation_id = .Some("corr-42")
+    f.label = .Some("order-created")
+    f.subject = .Some("order-created")
+    f.message_id = .Some("msg-001")
+    f.reply_to = .Some("replies")
+    f.reply_to_session_id = .Some("reply-sess-9")
+    f.session_id = .Some("sess-7")
+    f.to = .Some("orders")
+    f.with_property("region", .String("west"))
+    f.with_property("priority", .Int(3))
+    f.with_property("vip", .Bool(true))
+    f.with_property("empty_tag", .Null)
+    assert f.matches(msg)
+    assert Filter.Correlation(f).matches(msg)?
+
+    // Case-sensitive exact equality mismatch on system field
+    let wrong_case = CorrelationFilter.new()
+    wrong_case.label = .Some("ORDER-CREATED")
+    assert !wrong_case.matches(msg)
+
+    // Case-sensitive mismatch on custom property key and value
+    let wrong_prop_val = CorrelationFilter.new()
+    wrong_prop_val.with_property("region", .String("WEST"))
+    assert !wrong_prop_val.matches(msg)
+
+    let missing_prop = CorrelationFilter.new()
+    missing_prop.with_property("nonexistent", .String("x"))
+    assert !missing_prop.matches(msg)
+
+    // Partial mismatch fails AND semantics
+    let partial = CorrelationFilter.new()
+    partial.label = .Some("order-created")
+    partial.with_property("priority", .Int(99))
+    assert !partial.matches(msg)
+
+    // Exact type distinction (Int 3 != Float 3.0)
+    let wrong_type = CorrelationFilter.new()
+    wrong_type.with_property("priority", .Float(3.0))
+    assert !wrong_type.matches(msg)
+}
+
+test "sql filter basics, 1=1, 1=0, sys/user/bracketed properties" {
+    let msg = sample_order_message()
+
+    assert SqlFilter.parse("1=1")?.matches(msg)?
+    assert !SqlFilter.parse("1=0")?.matches(msg)?
+    assert SqlFilter.parse("TRUE")?.matches(msg)?
+    assert !SqlFilter.parse("FALSE")?.matches(msg)?
+
+    let combined = SqlFilter.parse("sys.Label = 'order-created' AND region IN ('west', 'east') AND priority >= 2")?
+    assert combined.matches(msg)?
+    assert Filter.Sql(combined).matches(msg)?
+
+    assert SqlFilter.parse("sys.Subject = 'order-created'")?.matches(msg)?
+    assert SqlFilter.parse("SYS.MESSAGEID = 'msg-001'")?.matches(msg)?
+    assert SqlFilter.parse("sys.CorrelationId = 'corr-42'")?.matches(msg)?
+    assert SqlFilter.parse("sys.ContentType = 'application/json'")?.matches(msg)?
+    assert SqlFilter.parse("sys.To = 'orders'")?.matches(msg)?
+    assert SqlFilter.parse("sys.ReplyTo = 'replies'")?.matches(msg)?
+    assert SqlFilter.parse("sys.SessionId = 'sess-7'")?.matches(msg)?
+    assert SqlFilter.parse("sys.ReplyToSessionId = 'reply-sess-9'")?.matches(msg)?
+    assert SqlFilter.parse("sys.PartitionKey = 'pk-west'")?.matches(msg)?
+    assert SqlFilter.parse("sys.SequenceNumber = 101")?.matches(msg)?
+    assert SqlFilter.parse("sys.DeliveryCount = 2")?.matches(msg)?
+    assert SqlFilter.parse("user.region = 'west'")?.matches(msg)?
+    assert SqlFilter.parse("[my-prop] = 'hyphen-ok'")?.matches(msg)?
+    assert SqlFilter.parse("user.[my.dotted] = 'dot-ok'")?.matches(msg)?
+    assert SqlFilter.parse("quote = 'it''s'")?.matches(msg)?
+}
+
+test "sql filter operator precedence and comparisons" {
+    let msg = sample_order_message()
+
+    // AND binds tighter than OR: true OR (false AND false) == true
+    assert SqlFilter.parse("1=1 OR 1=0 AND 1=0")?.matches(msg)?
+    // Parentheses override precedence: (true OR false) AND false == false
+    assert !SqlFilter.parse("(1=1 OR 1=0) AND 1=0")?.matches(msg)?
+
+    // NOT precedence
+    assert SqlFilter.parse("NOT 1=0 AND 1=1")?.matches(msg)?
+    assert !SqlFilter.parse("NOT (1=0 OR 1=1)")?.matches(msg)?
+    assert SqlFilter.parse("NOT vip = false")?.matches(msg)?
+
+    // Numeric, float, string, bool, and unary minus comparisons
+    assert SqlFilter.parse("priority = 3")?.matches(msg)?
+    assert SqlFilter.parse("priority != 4")?.matches(msg)?
+    assert SqlFilter.parse("priority <> 5")?.matches(msg)?
+    assert SqlFilter.parse("priority < 4 AND priority <= 3 AND priority > 2 AND priority >= 3")?.matches(msg)?
+    assert SqlFilter.parse("amount > 49.0 AND amount < 50.0")?.matches(msg)?
+    assert SqlFilter.parse("vip = true AND vip != false")?.matches(msg)?
+    assert !SqlFilter.parse("vip = false")?.matches(msg)?
+    assert !SqlFilter.parse("vip < true")?.matches(msg)?
+    assert SqlFilter.parse("-5 < -2 AND -priority = -3")?.matches(msg)?
+    assert SqlFilter.parse("-9223372036854775808 < 0")?.matches(msg)?
+    assert SqlFilter.parse("priority + 2 * 3 = 9")?.matches(msg)?
+    assert SqlFilter.parse("(priority + 2) * 3 = 15")?.matches(msg)?
+    assert SqlFilter.parse("10 / 2 - 1 = 4")?.matches(msg)?
+    assert SqlFilter.parse("region < 'z' AND region > 'a'")?.matches(msg)?
+}
+
+test "sql filter NULL three-valued logic" {
+    let msg = sample_order_message()
+
+    assert !SqlFilter.parse("missing = 'x'")?.matches(msg)?
+    assert !SqlFilter.parse("missing != 'x'")?.matches(msg)?
+    assert !SqlFilter.parse("missing <> 'x'")?.matches(msg)?
+    assert !SqlFilter.parse("missing < 10")?.matches(msg)?
+    assert !SqlFilter.parse("NOT (missing = 'x')")?.matches(msg)?
+    assert SqlFilter.parse("missing IS NULL")?.matches(msg)?
+    assert !SqlFilter.parse("missing IS NOT NULL")?.matches(msg)?
+    assert SqlFilter.parse("empty_tag IS NULL")?.matches(msg)?
+    assert !SqlFilter.parse("empty_tag IS NOT NULL")?.matches(msg)?
+    assert SqlFilter.parse("region IS NOT NULL")?.matches(msg)?
+    assert !SqlFilter.parse("region IS NULL")?.matches(msg)?
+    // Unknown OR True == True; Unknown AND False == False; Unknown OR False == False at top-level
+    assert SqlFilter.parse("missing = 'x' OR priority = 3")?.matches(msg)?
+    assert !SqlFilter.parse("missing = 'x' AND priority = 3")?.matches(msg)?
+    assert !SqlFilter.parse("missing = 'x' OR 1=0")?.matches(msg)?
+}
+
+test "sql filter IN, NOT IN, LIKE, NOT LIKE, ESCAPE, EXISTS" {
+    let msg = sample_order_message()
+    msg.set_user_property("code", .String("100%_done"))
+
+    assert SqlFilter.parse("region IN ('north', 'west', 'south')")?.matches(msg)?
+    assert !SqlFilter.parse("region IN ('north', 'south')")?.matches(msg)?
+    assert SqlFilter.parse("region NOT IN ('north', 'south')")?.matches(msg)?
+    assert !SqlFilter.parse("region NOT IN ('west', 'south')")?.matches(msg)?
+    assert !SqlFilter.parse("missing IN ('west', 'east')")?.matches(msg)?
+    assert !SqlFilter.parse("missing NOT IN ('west', 'east')")?.matches(msg)?
+    assert SqlFilter.parse("region IN ('west', NULL)")?.matches(msg)?
+    assert !SqlFilter.parse("region NOT IN ('north', NULL)")?.matches(msg)?
+
+    assert SqlFilter.parse("sys.Label LIKE 'order-%'")?.matches(msg)?
+    assert SqlFilter.parse("sys.Label LIKE 'order-_______'")?.matches(msg)?
+    assert !SqlFilter.parse("sys.Label LIKE 'order-___'")?.matches(msg)?
+    assert SqlFilter.parse("sys.Label LIKE '%created'")?.matches(msg)?
+    assert SqlFilter.parse("sys.Label NOT LIKE 'invoice-%'")?.matches(msg)?
+    assert !SqlFilter.parse("sys.Label NOT LIKE 'order-%'")?.matches(msg)?
+    assert !SqlFilter.parse("missing LIKE '%'")?.matches(msg)?
+    assert SqlFilter.parse("code LIKE '100!%!_done' ESCAPE '!'")?.matches(msg)?
+    assert !SqlFilter.parse("code LIKE '100!%Xdone' ESCAPE '!'")?.matches(msg)?
+    msg.set_user_property("drink", .String("café"))
+    assert SqlFilter.parse("drink LIKE 'caf_'")?.matches(msg)?
+    assert !SqlFilter.parse("drink LIKE 'caf__'")?.matches(msg)?
+
+    assert SqlFilter.parse("EXISTS(region)")?.matches(msg)?
+    assert SqlFilter.parse("EXISTS(user.[my.dotted])")?.matches(msg)?
+    assert SqlFilter.parse("EXISTS(sys.Label)")?.matches(msg)?
+    assert !SqlFilter.parse("EXISTS(missing)")?.matches(msg)?
+    assert !SqlFilter.parse("EXISTS(empty_tag)")?.matches(msg)?
+    assert SqlFilter.parse("NOT EXISTS(missing)")?.matches(msg)?
+}
+
+test "sql rule action SET new, arithmetic update, sys properties, multiple statements" {
+    let msg = sample_order_message()
+    let action = SqlRuleAction.parse(
+        "SET routed = 'yes'; SET priority = priority + 1; SET sys.Label = 'processed'; SET sys.ContentType = 'application/vnd.sb+json'; SET doubled = priority * 2;"
+    )?
+    let updated = action.apply(msg)?
+
+    // Original message must remain unchanged.
+    assert msg.get_user_property("routed") is .None
+    assert msg.get_user_property("priority") is .Some(.Int(3))
+    assert msg.subject is .Some("order-created")
+
+    // Updated clone reflects sequential assignments.
+    assert updated.get_user_property("routed") is .Some(.String("yes"))
+    assert updated.get_user_property("priority") is .Some(.Int(4))
+    assert updated.get_user_property("doubled") is .Some(.Int(8))
+    assert updated.subject is .Some("processed")
+    assert updated.content_type is .Some("application/vnd.sb+json")
+}
+
+test "sql parser and evaluator negative and bounded tests" {
+    assert (try SqlFilter.parse("")) is .Err(.EmptyExpression)
+    assert (try SqlFilter.parse("   ")) is .Err(.EmptyExpression)
+    assert (try SqlFilter.parse("region = 'unclosed")) is .Err(.UnclosedString)
+    assert (try SqlFilter.parse("[unclosed = 1")) is .Err(.UnclosedBracket)
+    assert (try SqlFilter.parse("[] = 1")) is .Err(.EmptyIdentifier)
+    assert (try SqlFilter.parse("region = @bad")) is .Err(.InvalidToken)
+    assert (try SqlFilter.parse("1 = 1 AND")) is .Err(.UnexpectedEof)
+    assert (try SqlFilter.parse("1 = 1 2")) is .Err(.UnexpectedToken)
+    assert (try SqlFilter.parse("a LIKE '100%' ESCAPE 'ab'")) is .Err(.InvalidEscape)
+    assert (try SqlFilter.parse("a LIKE 'abc!' ESCAPE '!'")) is .Err(.InvalidPattern)
+
+    // Deeply nested parentheses exceeding max_depth (32) are rejected cleanly.
+    let deep = ""
+    for _ in 0..35 { deep.push("(") }
+    deep.push("1=1")
+    for _ in 0..35 { deep.push(")") }
+    assert (try SqlFilter.parse(deep)) is .Err(.DepthLimitExceeded)
+
+    // Exceeding token limit is rejected cleanly.
+    let many_tokens = "1=1"
+    for _ in 0..20 { many_tokens.push(" AND 1=1") }
+    let tight = FilterLimits { max_depth: 32, max_tokens: 16 }
+    assert (try SqlFilter.parse_with_limits(many_tokens, tight)) is .Err(.TokenLimitExceeded)
+
+    // Division by zero and read-only system properties fail cleanly.
+    let msg = sample_order_message()
+    assert (try SqlFilter.parse("1 / 0 = 0")?.matches(msg)) is .Err(.DivisionByZero)
+    assert (try SqlRuleAction.parse("SET sys.SequenceNumber = 5")?.apply(msg)) is .Err(.ReadOnlyProperty)
+    assert (try SqlRuleAction.parse("SET sys.EnqueuedTimeMs = 5")?.apply(msg)) is .Err(.ReadOnlyProperty)
+    assert (try SqlRuleAction.parse("SET sys.UnknownField = 'x'")?.apply(msg)) is .Err(.UnknownSystemProperty)
+    assert (try SqlRuleAction.parse("region = 'x'")) is .Err(.ExpectedSetKeyword)
+    assert (try SqlFilter.parse("1 - 9223372036854775808")) is .Err(.InvalidNumber)
+    assert SqlRuleAction.parse("SET sys.Label = NULL")?.apply(msg)?.subject is .None
+    let bracket_msg = MessageContext.new()
+    bracket_msg.set_user_property("a]b", .String("ok"))
+    assert SqlFilter.parse("[a]]b] = 'ok'")?.matches(bracket_msg)?
+}
