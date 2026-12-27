@@ -118,9 +118,7 @@ pub fn ProtocolHeaderReader.feed(
 ) -> Option<(ProtocolHeader, u64)> fails { FrameError } {
     let need = PROTOCOL_HEADER_LEN - reader.buf.len()
     let take = if chunk.len() < need { chunk.len() } else { need }
-    for i in 0..take {
-        reader.buf.push(chunk[i])
-    }
+    reader.buf.push_bytes(chunk[0..take])
     if reader.buf.len() < PROTOCOL_HEADER_LEN {
         return .None
     }
@@ -206,6 +204,12 @@ pub fn FrameDecoder.buffered_len(decoder: FrameDecoder) -> u64 {
     decoder.header_buf.len() + decoder.body_buf.len()
 }
 
+fn copy_slice_to_vec(bytes: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(bytes.len())
+    out.push_bytes(bytes)
+    out
+}
+
 /// Feeds an arbitrary chunk (1-byte fragment, split header, or coalesced frames)
 /// and returns every complete frame decoded from it.
 pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> fails { FrameError } {
@@ -215,12 +219,56 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> f
     while pos < total {
         match decoder.active_header {
             .None => {
+                // Fast path: full header (and possibly full frame) available directly in `chunk`.
+                if decoder.header_buf.is_empty() && total - pos >= FRAME_HEADER_LEN {
+                    let header = parse_frame_header(chunk[pos..(pos + FRAME_HEADER_LEN)], decoder.max_frame_size)?
+                    let remaining = header.size.to_u64() - FRAME_HEADER_LEN
+                    let body_start = pos + FRAME_HEADER_LEN
+                    if remaining == 0 {
+                        pos = body_start
+                        frames.push(Frame {
+                            frame_type: header.frame_type,
+                            channel: header.channel,
+                            extended_header: Vec.new<u8>(),
+                            body: Vec.new<u8>(),
+                        })
+                        continue
+                    }
+                    let avail_after = total - body_start
+                    if avail_after >= remaining {
+                        let ext_len = header.doff.to_u64() * 4 - FRAME_HEADER_LEN
+                        let ext = if ext_len > 0 {
+                            copy_slice_to_vec(chunk[body_start..(body_start + ext_len)])
+                        } else {
+                            Vec.new<u8>()
+                        }
+                        let body = if ext_len < remaining {
+                            copy_slice_to_vec(chunk[(body_start + ext_len)..(body_start + remaining)])
+                        } else {
+                            Vec.new<u8>()
+                        }
+                        pos = body_start + remaining
+                        frames.push(Frame {
+                            frame_type: header.frame_type,
+                            channel: header.channel,
+                            extended_header: move ext,
+                            body: move body,
+                        })
+                        continue
+                    }
+                    decoder.header_buf.push_bytes(chunk[pos..body_start])
+                    decoder.body_buf.reserve_u8(remaining)
+                    if avail_after > 0 {
+                        decoder.body_buf.push_bytes(chunk[body_start..total])
+                    }
+                    pos = total
+                    decoder.active_header = .Some(header)
+                    continue
+                }
                 let need = FRAME_HEADER_LEN - decoder.header_buf.len()
                 let avail = total - pos
                 let take = if avail < need { avail } else { need }
-                for i in 0..take {
-                    decoder.header_buf.push(chunk[pos + i])
-                }
+                decoder.header_buf.push_bytes(chunk[pos..(pos + take)])
                 pos = pos + take
                 if decoder.header_buf.len() == FRAME_HEADER_LEN {
                     let header = parse_frame_header(decoder.header_buf, decoder.max_frame_size)?
@@ -233,7 +281,33 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> f
                             extended_header: Vec.new<u8>(),
                             body: Vec.new<u8>(),
                         })
+                    } else if total - pos >= remaining {
+                        let ext_len = header.doff.to_u64() * 4 - FRAME_HEADER_LEN
+                        let ext = if ext_len > 0 {
+                            copy_slice_to_vec(chunk[pos..(pos + ext_len)])
+                        } else {
+                            Vec.new<u8>()
+                        }
+                        let body = if ext_len < remaining {
+                            copy_slice_to_vec(chunk[(pos + ext_len)..(pos + remaining)])
+                        } else {
+                            Vec.new<u8>()
+                        }
+                        pos = pos + remaining
+                        decoder.header_buf.clear()
+                        frames.push(Frame {
+                            frame_type: header.frame_type,
+                            channel: header.channel,
+                            extended_header: move ext,
+                            body: move body,
+                        })
                     } else {
+                        let avail_after = total - pos
+                        decoder.body_buf.reserve_u8(remaining)
+                        if avail_after > 0 {
+                            decoder.body_buf.push_bytes(chunk[pos..total])
+                            pos = total
+                        }
                         decoder.active_header = .Some(header)
                     }
                 }
@@ -243,19 +317,17 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> f
                 let need = remaining_frame - decoder.body_buf.len()
                 let avail = total - pos
                 let take = if avail < need { avail } else { need }
-                for i in 0..take {
-                    decoder.body_buf.push(chunk[pos + i])
-                }
+                decoder.body_buf.push_bytes(chunk[pos..(pos + take)])
                 pos = pos + take
                 if decoder.body_buf.len() == remaining_frame {
                     let ext_len = header.doff.to_u64() * 4 - FRAME_HEADER_LEN
                     let ext = if ext_len > 0 {
-                        decoder.body_buf.slice(0, ext_len)
+                        copy_slice_to_vec(decoder.body_buf[0..ext_len])
                     } else {
                         Vec.new<u8>()
                     }
                     let body = if ext_len < remaining_frame {
-                        decoder.body_buf.slice(ext_len, remaining_frame)
+                        copy_slice_to_vec(decoder.body_buf[ext_len..remaining_frame])
                     } else {
                         Vec.new<u8>()
                     }
@@ -275,18 +347,30 @@ pub fn FrameDecoder.feed(mut decoder: FrameDecoder, chunk: [u8]) -> Vec<Frame> f
     frames
 }
 
-/// Encodes a single AMQP 1.0 or SASL frame with a standard 8-byte header (`doff = 2`).
-pub fn encode_frame(frame_type: u8, channel: u16, body: [u8]) -> Vec<u8> fails { FrameError } {
+/// Encodes a single AMQP 1.0 or SASL frame with a standard 8-byte header (`doff = 2`)
+/// directly into a caller-supplied reusable `Bytes` buffer.
+pub fn encode_frame_into(
+    mut out: std.bytes.Bytes,
+    frame_type: u8,
+    channel: u16,
+    body: [u8],
+) -> () fails { FrameError } {
     validate_frame_type(frame_type)?
     let max_body: u64 = 4294967295 - FRAME_HEADER_LEN
     if body.len() > max_body { fail .FrameTooLarge }
     let frame_size = (FRAME_HEADER_LEN + body.len()).to_u32()
-    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + body.len())
+    out.reserve(FRAME_HEADER_LEN + body.len())
     out.push_u32_be(frame_size)
     out.push_byte(2)
     out.push_byte(frame_type)
     out.push_u16_be(channel)
     out.push_bytes(body)
+}
+
+/// Encodes a single AMQP 1.0 or SASL frame with a standard 8-byte header (`doff = 2`).
+pub fn encode_frame(frame_type: u8, channel: u16, body: [u8]) -> Vec<u8> fails { FrameError } {
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + body.len())
+    encode_frame_into(mut out, frame_type, channel, body)?
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -300,6 +384,39 @@ pub fn encode_heartbeat(channel: u16) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Encodes an AMQP performative frame with optional trailing payload bytes directly
+/// into a caller-supplied reusable `Bytes` buffer, backpatching the 4-byte frame length
+/// in place. On error, bytes appended by this call are truncated away.
+pub fn encode_amqp_performative_into(
+    mut out: std.bytes.Bytes,
+    channel: u16,
+    performative: servicebus_blood.amqp_codec.AmqpValue,
+    payload: [u8],
+) -> () fails { FrameError } {
+    let frame_start = out.len()
+    out.reserve(FRAME_HEADER_LEN + payload.len())
+    out.push_u32_be(0)
+    out.push_byte(2)
+    out.push_byte(FRAME_TYPE_AMQP)
+    out.push_u16_be(channel)
+    try {
+        servicebus_blood.amqp_codec.encode_value_into(mut out, performative)?
+    } catch {
+        err => {
+            out.truncate(frame_start)
+            fail .Codec(err)
+        },
+    }
+    out.push_bytes(payload)
+    let frame_len = out.len() - frame_start
+    let max_frame: u64 = 4294967295
+    if frame_len > max_frame {
+        out.truncate(frame_start)
+        fail .FrameTooLarge
+    }
+    out.put_u32_be(frame_start, frame_len.to_u32())
+}
+
 /// Encodes an AMQP performative frame with optional trailing payload bytes
 /// (used by `Transfer` frames in downstream issue #8).
 pub fn encode_amqp_performative(
@@ -307,15 +424,9 @@ pub fn encode_amqp_performative(
     performative: servicebus_blood.amqp_codec.AmqpValue,
     payload: [u8],
 ) -> Vec<u8> fails { FrameError } {
-    let encoded_perf = try {
-        servicebus_blood.amqp_codec.encode(performative)?
-    } catch {
-        err => { fail .Codec(err) },
-    }
-    let body = std.bytes.Bytes.with_capacity(encoded_perf.len() + payload.len())
-    body.push_bytes(encoded_perf)
-    body.push_bytes(payload)
-    encode_frame(FRAME_TYPE_AMQP, channel, body.view_of())?
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_LEN + 32 + payload.len())
+    encode_amqp_performative_into(mut out, channel, performative, payload)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Decodes an AMQP performative and separates any trailing payload bytes from the frame body.
@@ -323,21 +434,13 @@ pub fn decode_amqp_performative(
     body: [u8],
     limits: servicebus_blood.amqp_codec.DecodeLimits,
 ) -> (servicebus_blood.amqp_codec.AmqpValue, Vec<u8>) fails { FrameError } {
-    let input = Vec.with_capacity<u8>(body.len())
-    for b in body { input.push(b) }
     let (value, offset) = try {
-        let decoder = servicebus_blood.amqp_codec.Decoder.new(move input, limits)?
-        let v = servicebus_blood.amqp_codec.decode_inner(mut decoder, 0)?
-        (move v, decoder.offset)
+        servicebus_blood.amqp_codec.decode_value_slice(body, limits)?
     } catch {
         err => { fail .Codec(err) },
     }
     let payload = if offset < body.len() {
-        let rest = Vec.with_capacity<u8>(body.len() - offset)
-        for i in offset..body.len() {
-            rest.push(body[i])
-        }
-        rest
+        copy_slice_to_vec(body[offset..])
     } else {
         Vec.new<u8>()
     }
@@ -854,7 +957,7 @@ pub struct ServerConfig {
     pub hostname: Option<str> = .None,
     pub idle_time_out: Option<u32> = .None,
     pub max_connections: u64 = 64,
-    pub recv_chunk_size: u64 = 4096,
+    pub recv_chunk_size: u64 = 65536,
 }
 
 /// Validates that `config` binds strictly to a loopback address and uses safe limits.
@@ -1612,4 +1715,89 @@ test "malformed frames and disconnects do not disrupt other connections" {
             assert stats.active.load(std.sync.Ordering.Acquire) == 0
         }
     }
+}
+
+test "recv_chunk_size defaults to 65536 and into encoders coalesce with zero extra allocs" {
+    assert ServerConfig {}.recv_chunk_size == 65536
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    let raw_body: Vec<u8> = [0x01u8, 0x02, 0x03]
+    let perf_val = servicebus_blood.amqp_codec.AmqpValue.Described(
+        .ULong(0x14),
+        .List([.UInt(0), .String("tag")]),
+    )
+    let trail: Vec<u8> = [0xdeu8, 0xad, 0xbe, 0xef]
+    let f1 = encode_frame(FRAME_TYPE_AMQP, 1, raw_body)?
+    let f2 = encode_amqp_performative(2, perf_val, trail)?
+
+    // Warm-up then measure zero heap allocations when reusing `out`.
+    encode_frame_into(mut out, FRAME_TYPE_AMQP, 1, raw_body)?
+    encode_amqp_performative_into(mut out, 2, perf_val, trail)?
+    out.clear()
+
+    let allocs_before = std.perf.heap_allocs()
+    encode_frame_into(mut out, FRAME_TYPE_AMQP, 1, raw_body)?
+    encode_amqp_performative_into(mut out, 2, perf_val, trail)?
+    let allocs_after = std.perf.heap_allocs()
+    assert allocs_after == allocs_before
+
+    assert out.view_range(0, f1.len()) == f1
+    assert out.view_range(f1.len(), out.len()) == f2
+
+    // Error truncation leaves reusable buffer untouched.
+    let saved_len = out.len()
+    assert (try encode_amqp_performative_into(
+        mut out,
+        0,
+        .Map([.String("odd")]),
+        [0xaa],
+    )) is .Err(.Codec(.OddMapCount))
+    assert out.len() == saved_len
+
+    // Fast path skips body_buf allocation for complete frames.
+    let dec = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+    let frames = dec.feed(out.view_of())?
+    assert frames.len() == 2
+    assert dec.body_buf.cap() == 0
+    assert frames[0].channel == 1
+    assert frames[0].body == [0x01u8, 0x02, 0x03]
+    let (perf, payload) = decode_amqp_performative(frames[1].body, servicebus_blood.amqp_codec.DecodeLimits {})?
+    assert perf == .Described(.ULong(0x14), .List([.UInt(0), .String("tag")]))
+    assert payload == [0xdeu8, 0xad, 0xbe, 0xef]
+}
+
+test "1000-frame encode/decode round trip into reusable buffer" {
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    let batch = std.bytes.Bytes.with_capacity(65536)
+    let payload: Vec<u8> = [0x00u8, 0x53, 0x75, 0xa0, 4, 0xca, 0xfe, 0xba, 0xbe]
+    let dec = FrameDecoder.new(DEFAULT_MAX_FRAME_SIZE)?
+
+    for i in 0..1000 {
+        let ch = (i % 64).to_u16()
+        encode_amqp_performative_into(
+            mut batch,
+            ch,
+            .Described(.ULong(0x14), .List([.UInt(0), .UInt(i.to_u32())])),
+            payload,
+        )?
+    }
+
+    // Feed in 64 KB chunks matching default recv_chunk_size.
+    let total = batch.len()
+    let pos: u64 = 0
+    let decoded_count: u64 = 0
+    while pos < total {
+        let end = if pos + 65536 < total { pos + 65536 } else { total }
+        let frames = dec.feed(batch.view_range(pos, end))?
+        for fr in move frames {
+            assert fr.channel == (decoded_count % 64).to_u16()
+            let (perf, rest) = decode_amqp_performative(fr.body, limits)?
+            assert perf == .Described(.ULong(0x14), .List([.UInt(0), .UInt(decoded_count.to_u32())]))
+            assert rest == payload
+            decoded_count = decoded_count + 1
+        }
+        pos = end
+    }
+    assert decoded_count == 1000
+    assert !dec.is_mid_frame()
 }

@@ -259,6 +259,14 @@ fn is_window_expired(seen_at_ns: u64, window_ns: u64, now: u64) -> bool {
     now >= seen_at_ns && (now - seen_at_ns) >= window_ns
 }
 
+fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
 /// An in-memory FIFO queue supporting destructive receive, PeekLock, deferral,
 /// lock renewal, scheduled messages, TTL expiration, dead-lettering, and duplicate detection.
 ///
@@ -304,6 +312,20 @@ fn is_window_expired(seen_at_ns: u64, window_ns: u64, now: u64) -> bool {
 pub struct Queue {
     priv entries: Map<u64, QueueEntry>,
     priv locks: Map<u64, u64>,
+    /// Strictly ascending sequence numbers of unlocked `EntryKind.Active` entries.
+    priv active_seqs: Vec<u64>,
+    priv active_head: u64,
+    /// Unlocked `EntryKind.Deferred` sequence numbers (value is unused marker).
+    priv deferred_seqs: Map<u64, bool>,
+    /// `EntryKind.Scheduled` sequence numbers mapped to `scheduled_enqueue_at_ns`.
+    priv scheduled_seqs: Map<u64, u64>,
+    /// Sound lower bound on `scheduled_enqueue_at_ns` across `scheduled_seqs` (0 when empty).
+    priv next_scheduled_at_ns: u64,
+    /// Unlocked `Active`/`Deferred` sequence numbers with `effective_ttl_ns > 0`,
+    /// mapped to their saturating expiration timestamp (`visible_at_ns + effective_ttl_ns`).
+    priv ttl_seqs: Map<u64, u64>,
+    /// Sound lower bound on expiration timestamps across `ttl_seqs` (0 when empty).
+    priv next_ttl_at_ns: u64,
     priv dlq_entries: Map<u64, DeadLetterMessage>,
     priv dlq_order: Map<u64, u64>,
     priv dlq_front_index: u64,
@@ -314,7 +336,6 @@ pub struct Queue {
     priv dedup_next_index: u64,
     priv next_sequence: u64,
     priv next_lock_token: u64,
-    priv front_sequence: u64,
     priv lock_duration_ns: u64,
     priv max_delivery_count: u64,
     priv default_message_ttl_ns: u64,
@@ -354,6 +375,13 @@ pub fn Queue.with_options(options: QueueOptions) -> Queue {
     Queue {
         entries: Map.new<u64, QueueEntry>(),
         locks: Map.new<u64, u64>(),
+        active_seqs: Vec.new<u64>(),
+        active_head: 0,
+        deferred_seqs: Map.new<u64, bool>(),
+        scheduled_seqs: Map.new<u64, u64>(),
+        next_scheduled_at_ns: 0,
+        ttl_seqs: Map.new<u64, u64>(),
+        next_ttl_at_ns: 0,
         dlq_entries: Map.new<u64, DeadLetterMessage>(),
         dlq_order: Map.new<u64, u64>(),
         dlq_front_index: 1,
@@ -364,7 +392,6 @@ pub fn Queue.with_options(options: QueueOptions) -> Queue {
         dedup_next_index: 1,
         next_sequence: 1,
         next_lock_token: 1,
-        front_sequence: 1,
         lock_duration_ns: options.lock_duration_ns,
         max_delivery_count: limit,
         default_message_ttl_ns: options.default_message_ttl_ns,
@@ -429,38 +456,192 @@ pub fn Queue.total_len(q: Queue) -> u64 {
     q.entries.len() + q.dlq_entries.len()
 }
 
+fn Queue.track_ttl(mut q: Queue, seq: u64, visible_at_ns: u64, ttl_ns: u64) {
+    if ttl_ns == 0 {
+        return
+    }
+    let expire_at_ns = saturating_add_u64(visible_at_ns, ttl_ns)
+    q.ttl_seqs.insert(seq, expire_at_ns)
+    if q.ttl_seqs.len() == 1 || expire_at_ns < q.next_ttl_at_ns {
+        q.next_ttl_at_ns = expire_at_ns
+    }
+}
+
+fn Queue.untrack_ttl(mut q: Queue, seq: u64) {
+    if q.ttl_seqs.len() == 0 {
+        return
+    }
+    let _ = q.ttl_seqs.remove(seq)
+    if q.ttl_seqs.is_empty() {
+        q.next_ttl_at_ns = 0
+    }
+}
+
+fn Queue.track_scheduled(mut q: Queue, seq: u64, enqueue_at_ns: u64) {
+    q.scheduled_seqs.insert(seq, enqueue_at_ns)
+    if q.scheduled_seqs.len() == 1 || enqueue_at_ns < q.next_scheduled_at_ns {
+        q.next_scheduled_at_ns = enqueue_at_ns
+    }
+}
+
+fn Queue.lower_bound_active(q: Queue, target: u64) -> u64 {
+    let lo = q.active_head
+    let hi = q.active_seqs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if q.active_seqs[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn Queue.compact_active_seqs(mut q: Queue) {
+    let len = q.active_seqs.len()
+    if q.active_head >= len {
+        q.active_seqs.clear()
+        q.active_head = 0
+    } else if q.active_head >= 64 && q.active_head * 2 >= len {
+        q.active_seqs.drop_front(q.active_head)
+        q.active_head = 0
+    }
+}
+
+fn Queue.insert_active_seq(mut q: Queue, seq: u64) {
+    let len = q.active_seqs.len()
+    if q.active_head >= len {
+        q.active_seqs.clear()
+        q.active_head = 0
+        q.active_seqs.push(seq)
+        return
+    }
+    if seq > q.active_seqs[len - 1] {
+        q.active_seqs.push(seq)
+        return
+    }
+    if q.active_head > 0 && seq < q.active_seqs[q.active_head] {
+        q.active_head = q.active_head - 1
+        let updated = try {
+            q.active_seqs.set(q.active_head, seq)?
+            true
+        } catch {
+            std.NotFound { .. } => false,
+        }
+        assert updated
+        return
+    }
+    let pos = q.lower_bound_active(seq)
+    if pos < len && q.active_seqs[pos] == seq {
+        return
+    }
+    let inserted = try {
+        q.active_seqs.insert_copy(pos, seq)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    assert inserted
+}
+
+fn Queue.remove_active_seq(mut q: Queue, seq: u64) {
+    let len = q.active_seqs.len()
+    if q.active_head >= len {
+        return
+    }
+    if q.active_seqs[q.active_head] == seq {
+        q.active_head = q.active_head + 1
+        q.compact_active_seqs()
+        return
+    }
+    let pos = q.lower_bound_active(seq)
+    if pos < len && q.active_seqs[pos] == seq {
+        let removed = q.active_seqs.try_remove(pos)
+        assert removed.is_some()
+        q.compact_active_seqs()
+    }
+}
+
 /// Number of messages currently available for delivery (active, unlocked or expired and not exhausted/TTL-expired).
 pub fn Queue.active_len(q: Queue) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let count = 0u64
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
-        if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .Active {
-                count = count + 1
+    let count = q.active_seqs.len() - q.active_head
+    if q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns {
+        let ttl_keys = q.ttl_seqs.keys_view()
+        let i = 0u64
+        while i < ttl_keys.len() {
+            let seq = ttl_keys[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                if entry.kind is .Active && entry.lock_token == 0
+                    && is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now)
+                {
+                    count = count - 1
+                }
             }
+            i = i + 1
         }
-        seq = seq + 1
+    }
+    if q.locks.len() > 0 {
+        let lock_seqs = q.locks.values_view()
+        let i = 0u64
+        while i < lock_seqs.len() {
+            let seq = lock_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                let st = q.classify_fields(
+                    entry.lock_token,
+                    entry.locked_until_ns,
+                    entry.delivery_count,
+                    entry.kind,
+                    entry.visible_at_ns,
+                    entry.scheduled_enqueue_at_ns,
+                    entry.effective_ttl_ns,
+                    now,
+                )
+                if st is .Active {
+                    count = count + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    if q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns {
+        let sched_seqs = q.scheduled_seqs.keys_view()
+        let i = 0u64
+        while i < sched_seqs.len() {
+            let seq = sched_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                let st = q.classify_fields(
+                    entry.lock_token,
+                    entry.locked_until_ns,
+                    entry.delivery_count,
+                    entry.kind,
+                    entry.visible_at_ns,
+                    entry.scheduled_enqueue_at_ns,
+                    entry.effective_ttl_ns,
+                    now,
+                )
+                if st is .Active {
+                    count = count + 1
+                }
+            }
+            i = i + 1
+        }
     }
     count
 }
 
 /// Number of messages currently holding an active lock (`now < locked_until_ns`).
 pub fn Queue.locked_len(q: Queue) -> u64 needs { std.sys.Clock } {
+    if q.locks.len() == 0 {
+        return 0
+    }
     let now = std.sys.Clock.now()
     let count = 0u64
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
+    let lock_seqs = q.locks.values_view()
+    let i = 0u64
+    while i < lock_seqs.len() {
+        let seq = lock_seqs[i]
         if q.entries.get_view(seq) is .Some(entry) {
             let st = q.classify_fields(
                 entry.lock_token,
@@ -476,7 +657,7 @@ pub fn Queue.locked_len(q: Queue) -> u64 needs { std.sys.Clock } {
                 count = count + 1
             }
         }
-        seq = seq + 1
+        i = i + 1
     }
     count
 }
@@ -484,51 +665,66 @@ pub fn Queue.locked_len(q: Queue) -> u64 needs { std.sys.Clock } {
 /// Number of messages currently in the deferred state (excluding actively locked deferred deliveries).
 pub fn Queue.deferred_len(q: Queue) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let count = 0u64
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
-        if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .Deferred {
-                count = count + 1
+    let count = q.deferred_seqs.len()
+    if q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns {
+        let ttl_keys = q.ttl_seqs.keys_view()
+        let i = 0u64
+        while i < ttl_keys.len() {
+            let seq = ttl_keys[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                if entry.kind is .Deferred && entry.lock_token == 0
+                    && is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now)
+                {
+                    count = count - 1
+                }
             }
+            i = i + 1
         }
-        seq = seq + 1
+    }
+    if q.locks.len() > 0 {
+        let lock_seqs = q.locks.values_view()
+        let i = 0u64
+        while i < lock_seqs.len() {
+            let seq = lock_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                let st = q.classify_fields(
+                    entry.lock_token,
+                    entry.locked_until_ns,
+                    entry.delivery_count,
+                    entry.kind,
+                    entry.visible_at_ns,
+                    entry.scheduled_enqueue_at_ns,
+                    entry.effective_ttl_ns,
+                    now,
+                )
+                if st is .Deferred {
+                    count = count + 1
+                }
+            }
+            i = i + 1
+        }
     }
     count
 }
 
 /// Number of messages currently waiting in the scheduled state (`now < scheduled_enqueue_at_ns`).
 pub fn Queue.scheduled_len(q: Queue) -> u64 needs { std.sys.Clock } {
+    let len = q.scheduled_seqs.len()
+    if len == 0 {
+        return 0
+    }
     let now = std.sys.Clock.now()
+    if now < q.next_scheduled_at_ns {
+        return len
+    }
     let count = 0u64
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
-        if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .Scheduled {
-                count = count + 1
-            }
+    let sched_times = q.scheduled_seqs.values_view()
+    let i = 0u64
+    while i < sched_times.len() {
+        if now < sched_times[i] {
+            count = count + 1
         }
-        seq = seq + 1
+        i = i + 1
     }
     count
 }
@@ -537,24 +733,76 @@ pub fn Queue.scheduled_len(q: Queue) -> u64 needs { std.sys.Clock } {
 pub fn Queue.dead_letter_len(q: Queue) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let count = q.dlq_entries.len()
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
-        if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .DeadLettered {
-                count = count + 1
+    if q.locks.len() > 0 {
+        let lock_seqs = q.locks.values_view()
+        let i = 0u64
+        while i < lock_seqs.len() {
+            let seq = lock_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                let st = q.classify_fields(
+                    entry.lock_token,
+                    entry.locked_until_ns,
+                    entry.delivery_count,
+                    entry.kind,
+                    entry.visible_at_ns,
+                    entry.scheduled_enqueue_at_ns,
+                    entry.effective_ttl_ns,
+                    now,
+                )
+                if st is .DeadLettered {
+                    count = count + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    if q.dead_lettering_on_message_expiration {
+        if q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns {
+            let ttl_keys = q.ttl_seqs.keys_view()
+            let i = 0u64
+            while i < ttl_keys.len() {
+                let seq = ttl_keys[i]
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .DeadLettered {
+                        count = count + 1
+                    }
+                }
+                i = i + 1
             }
         }
-        seq = seq + 1
+        if q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns {
+            let sched_seqs = q.scheduled_seqs.keys_view()
+            let i = 0u64
+            while i < sched_seqs.len() {
+                let seq = sched_seqs[i]
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .DeadLettered {
+                        count = count + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
     }
     count
 }
@@ -574,12 +822,6 @@ fn Queue.push_dead_letter(mut q: Queue, move entry: QueueEntry, reason: str, dea
         reason: reason.clone(),
         dead_lettered_at_ns,
     })
-}
-
-fn Queue.advance_front(mut q: Queue) {
-    while q.front_sequence < q.next_sequence && q.entries.get_view(q.front_sequence).is_none() {
-        q.front_sequence = q.front_sequence + 1
-    }
 }
 
 fn Queue.prune_dedup_history(mut q: Queue, now: u64) {
@@ -620,14 +862,88 @@ fn Queue.reclaim_expired(mut q: Queue, now: u64) {
     if q.requires_duplicate_detection {
         q.prune_dedup_history(now)
     }
-    q.advance_front()
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
+
+    let check_sched = q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns
+    let check_locks = q.locks.len() > 0
+    let check_ttl = q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns
+    if !check_sched && !check_locks && !check_ttl {
+        return
+    }
+
+    let to_process = Vec.new<u64>()
+
+    if check_sched {
+        let has_remaining = false
+        let min_remaining = 0u64
+        let sched_seqs = q.scheduled_seqs.keys_view()
+        let i = 0u64
+        while i < sched_seqs.len() {
+            let seq = sched_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                if now >= entry.scheduled_enqueue_at_ns {
+                    to_process.push(seq)
+                } else if !has_remaining || entry.scheduled_enqueue_at_ns < min_remaining {
+                    min_remaining = entry.scheduled_enqueue_at_ns
+                    has_remaining = true
+                }
+            }
+            i = i + 1
+        }
+        q.next_scheduled_at_ns = if has_remaining { min_remaining } else { 0 }
+    }
+
+    if check_locks {
+        let lock_seqs = q.locks.values_view()
+        let i = 0u64
+        while i < lock_seqs.len() {
+            let seq = lock_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                if entry.lock_token != 0 && now >= entry.locked_until_ns {
+                    to_process.push(seq)
+                }
+            }
+            i = i + 1
+        }
+    }
+
+    if check_ttl {
+        let has_remaining = false
+        let min_remaining = 0u64
+        let ttl_keys = q.ttl_seqs.keys_view()
+        let i = 0u64
+        while i < ttl_keys.len() {
+            let seq = ttl_keys[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                if is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now) {
+                    to_process.push(seq)
+                } else {
+                    let expire_at = saturating_add_u64(entry.visible_at_ns, entry.effective_ttl_ns)
+                    if !has_remaining || expire_at < min_remaining {
+                        min_remaining = expire_at
+                        has_remaining = true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        q.next_ttl_at_ns = if has_remaining { min_remaining } else { 0 }
+    }
+
+    if to_process.is_empty() {
+        return
+    }
+    if to_process.len() > 1 {
+        to_process.sort()
+    }
+
+    let ti = 0u64
+    while ti < to_process.len() {
+        let seq = to_process[ti]
         // Determine action without holding a view across mutations.
         // 0 = no action
         // 1 = promote due scheduled entry
         // 2 = reclaim expired lock
-        // 3 = expire unlocked entry via TTL (dead-letter or drop)
+        // 3 = expire unlocked or due scheduled entry via TTL (dead-letter or drop)
         let (action, expired_token) = match q.entries.get_view(seq) {
             .Some(entry) => {
                 if entry.kind is .Scheduled {
@@ -656,17 +972,24 @@ fn Queue.reclaim_expired(mut q: Queue, now: u64) {
         }
 
         if action == 1 {
+            let _ = q.scheduled_seqs.remove(seq)
             if q.entries.remove(seq) is .Some(entry) {
+                let vis = entry.scheduled_enqueue_at_ns
+                let eff_ttl = entry.effective_ttl_ns
                 q.entries.insert(seq, QueueEntry {
                     message: entry.message,
                     delivery_count: entry.delivery_count,
                     lock_token: 0,
                     locked_until_ns: 0,
                     kind: .Active,
-                    visible_at_ns: entry.scheduled_enqueue_at_ns,
-                    scheduled_enqueue_at_ns: entry.scheduled_enqueue_at_ns,
-                    effective_ttl_ns: entry.effective_ttl_ns,
+                    visible_at_ns: vis,
+                    scheduled_enqueue_at_ns: vis,
+                    effective_ttl_ns: eff_ttl,
                 })
+                q.insert_active_seq(seq)
+                if eff_ttl > 0 {
+                    q.track_ttl(seq, vis, eff_ttl)
+                }
             }
         } else if action == 2 {
             if q.entries.remove(seq) is .Some(entry) {
@@ -679,52 +1002,136 @@ fn Queue.reclaim_expired(mut q: Queue, now: u64) {
                     }
                     // else dropped permanently
                 } else {
+                    let kind = entry.kind
+                    let vis = entry.visible_at_ns
+                    let eff_ttl = entry.effective_ttl_ns
                     q.entries.insert(seq, QueueEntry {
                         message: entry.message,
                         delivery_count: entry.delivery_count,
                         lock_token: 0,
                         locked_until_ns: 0,
-                        kind: entry.kind,
-                        visible_at_ns: entry.visible_at_ns,
+                        kind,
+                        visible_at_ns: vis,
                         scheduled_enqueue_at_ns: entry.scheduled_enqueue_at_ns,
-                        effective_ttl_ns: entry.effective_ttl_ns,
+                        effective_ttl_ns: eff_ttl,
                     })
+                    if kind is .Deferred {
+                        q.deferred_seqs.insert(seq, true)
+                    } else {
+                        q.insert_active_seq(seq)
+                    }
+                    if eff_ttl > 0 {
+                        q.track_ttl(seq, vis, eff_ttl)
+                    }
                 }
             }
         } else if action == 3 {
             if q.entries.remove(seq) is .Some(entry) {
+                if entry.kind is .Scheduled {
+                    let _ = q.scheduled_seqs.remove(seq)
+                } else if entry.kind is .Deferred {
+                    let _ = q.deferred_seqs.remove(seq)
+                    q.untrack_ttl(seq)
+                } else {
+                    q.remove_active_seq(seq)
+                    q.untrack_ttl(seq)
+                }
                 if q.dead_lettering_on_message_expiration {
                     q.push_dead_letter(move entry, TTL_EXPIRED_REASON, now)
                 }
                 // else dropped permanently
             }
         }
-        seq = seq + 1
+        ti = ti + 1
     }
-    q.advance_front()
 }
 
 fn Queue.next_available_sequence(q: Queue, now: u64) -> Option<u64> {
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
+    let has_best = false
+    let best_seq = 0u64
+
+    let active_len = q.active_seqs.len()
+    let has_ttl_check = q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns
+    let i = q.active_head
+    while i < active_len {
+        let seq = q.active_seqs[i]
         if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .Active {
-                return .Some(seq)
+            let is_active = if has_ttl_check {
+                !is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now)
+            } else {
+                true
             }
+            if is_active {
+                best_seq = seq
+                has_best = true
+                i = active_len
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
         }
-        seq = seq + 1
     }
-    .None
+
+    if q.locks.len() > 0 {
+        let lock_seqs = q.locks.values_view()
+        let li = 0u64
+        while li < lock_seqs.len() {
+            let seq = lock_seqs[li]
+            if !has_best || seq < best_seq {
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .Active {
+                        best_seq = seq
+                        has_best = true
+                    }
+                }
+            }
+            li = li + 1
+        }
+    }
+
+    if q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns {
+        let sched_seqs = q.scheduled_seqs.keys_view()
+        let si = 0u64
+        while si < sched_seqs.len() {
+            let seq = sched_seqs[si]
+            if !has_best || seq < best_seq {
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .Active {
+                        best_seq = seq
+                        has_best = true
+                    }
+                }
+            }
+            si = si + 1
+        }
+    }
+
+    if has_best {
+        .Some(best_seq)
+    } else {
+        .None
+    }
 }
 
 pub fn Queue.enqueue(mut q: Queue, body: [u8]) -> u64 needs { std.sys.Clock } {
@@ -790,6 +1197,10 @@ pub fn Queue.enqueue_message(
         scheduled_enqueue_at_ns: 0,
         effective_ttl_ns,
     })
+    q.insert_active_seq(sequence_number)
+    if effective_ttl_ns > 0 {
+        q.track_ttl(sequence_number, now, effective_ttl_ns)
+    }
 
     if q.requires_duplicate_detection {
         if message_id is .Some(id) {
@@ -849,6 +1260,14 @@ pub fn Queue.schedule_message(
         scheduled_enqueue_at_ns: enqueue_at_ns,
         effective_ttl_ns,
     })
+    if is_future {
+        q.track_scheduled(sequence_number, enqueue_at_ns)
+    } else {
+        q.insert_active_seq(sequence_number)
+        if effective_ttl_ns > 0 {
+            q.track_ttl(sequence_number, visible_at_ns, effective_ttl_ns)
+        }
+    }
 
     sequence_number
 }
@@ -868,7 +1287,10 @@ pub fn Queue.cancel_scheduled(mut q: Queue, sequence_number: u64) -> bool needs 
         return false
     }
     q.entries.remove(sequence_number)
-    q.advance_front()
+    let _ = q.scheduled_seqs.remove(sequence_number)
+    if q.scheduled_seqs.is_empty() {
+        q.next_scheduled_at_ns = 0
+    }
     true
 }
 
@@ -891,28 +1313,110 @@ pub fn Queue.peek_from(q: Queue, from_sequence_number: u64, max_count: u64) -> V
         return out
     }
     let now = std.sys.Clock.now()
-    let seq = if from_sequence_number > q.front_sequence {
-        from_sequence_number
-    } else {
-        q.front_sequence
+    let active_start = q.lower_bound_active(from_sequence_number)
+    let active_len = q.active_seqs.len()
+    let has_ttl_check = q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns
+    let has_lock_candidates = q.locks.len() > 0
+    let has_sched_candidates = q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns
+
+    if !has_lock_candidates && !has_sched_candidates {
+        let i = active_start
+        while i < active_len && out.len() < max_count {
+            let seq = q.active_seqs[i]
+            if q.entries.get_view(seq) is .Some(entry) {
+                let is_active = if has_ttl_check {
+                    !is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now)
+                } else {
+                    true
+                }
+                if is_active {
+                    out.push(clone_queued_message(entry.message))
+                }
+            }
+            i = i + 1
+        }
+        return out
     }
-    while seq < q.next_sequence && out.len() < max_count {
+
+    let candidates = Vec.new<u64>()
+    let i = active_start
+    while i < active_len && candidates.len() < max_count {
+        let seq = q.active_seqs[i]
         if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .Active {
-                out.push(clone_queued_message(entry.message))
+            let is_active = if has_ttl_check {
+                !is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now)
+            } else {
+                true
+            }
+            if is_active {
+                candidates.push(seq)
             }
         }
-        seq = seq + 1
+        i = i + 1
+    }
+
+    if has_lock_candidates {
+        let lock_seqs = q.locks.values_view()
+        let li = 0u64
+        while li < lock_seqs.len() {
+            let seq = lock_seqs[li]
+            if seq >= from_sequence_number {
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .Active {
+                        candidates.push(seq)
+                    }
+                }
+            }
+            li = li + 1
+        }
+    }
+
+    if has_sched_candidates {
+        let sched_seqs = q.scheduled_seqs.keys_view()
+        let si = 0u64
+        while si < sched_seqs.len() {
+            let seq = sched_seqs[si]
+            if seq >= from_sequence_number {
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .Active {
+                        candidates.push(seq)
+                    }
+                }
+            }
+            si = si + 1
+        }
+    }
+
+    if candidates.len() > 1 {
+        candidates.sort()
+    }
+    let ci = 0u64
+    while ci < candidates.len() && out.len() < max_count {
+        let seq = candidates[ci]
+        if q.entries.get_view(seq) is .Some(entry) {
+            out.push(clone_queued_message(entry.message))
+        }
+        ci = ci + 1
     }
     out
 }
@@ -924,7 +1428,10 @@ pub fn Queue.receive(mut q: Queue) -> Option<QueuedMessage> needs { std.sys.Cloc
     q.reclaim_expired(now)
     let .Some(seq) = q.next_available_sequence(now) else { return .None }
     let .Some(entry) = q.entries.remove(seq) else { return .None }
-    q.advance_front()
+    q.remove_active_seq(seq)
+    if entry.effective_ttl_ns > 0 {
+        q.untrack_ttl(seq)
+    }
     .Some(entry.message)
 }
 
@@ -939,6 +1446,10 @@ pub fn Queue.receive_peek_lock(mut q: Queue) -> Option<LockedDelivery> needs { s
     q.reclaim_expired(now)
     let .Some(seq) = q.next_available_sequence(now) else { return .None }
     let .Some(entry) = q.entries.remove(seq) else { return .None }
+    q.remove_active_seq(seq)
+    if entry.effective_ttl_ns > 0 {
+        q.untrack_ttl(seq)
+    }
 
     let token = q.next_lock_token
     q.next_lock_token = token + 1
@@ -1022,16 +1533,22 @@ pub fn Queue.defer_message(mut q: Queue, lock_token: u64) -> Result<u64, Settlem
     }
     q.locks.remove(lock_token)
     if q.entries.remove(seq) is .Some(entry) {
+        let vis = entry.visible_at_ns
+        let eff_ttl = entry.effective_ttl_ns
         q.entries.insert(seq, QueueEntry {
             message: entry.message,
             delivery_count: entry.delivery_count,
             lock_token: 0,
             locked_until_ns: 0,
             kind: .Deferred,
-            visible_at_ns: entry.visible_at_ns,
+            visible_at_ns: vis,
             scheduled_enqueue_at_ns: entry.scheduled_enqueue_at_ns,
-            effective_ttl_ns: entry.effective_ttl_ns,
+            effective_ttl_ns: eff_ttl,
         })
+        q.deferred_seqs.insert(seq, true)
+        if eff_ttl > 0 {
+            q.track_ttl(seq, vis, eff_ttl)
+        }
     }
     .Ok(seq)
 }
@@ -1052,6 +1569,10 @@ pub fn Queue.receive_deferred(mut q: Queue, sequence_number: u64) -> Option<Lock
         return .None
     }
     let .Some(entry) = q.entries.remove(sequence_number) else { return .None }
+    let _ = q.deferred_seqs.remove(sequence_number)
+    if entry.effective_ttl_ns > 0 {
+        q.untrack_ttl(sequence_number)
+    }
     let token = q.next_lock_token
     q.next_lock_token = token + 1
     let locked_until_ns = now + q.lock_duration_ns
@@ -1090,7 +1611,10 @@ pub fn Queue.receive_deferred_destructive(mut q: Queue, sequence_number: u64) ->
         return .None
     }
     let .Some(entry) = q.entries.remove(sequence_number) else { return .None }
-    q.advance_front()
+    let _ = q.deferred_seqs.remove(sequence_number)
+    if entry.effective_ttl_ns > 0 {
+        q.untrack_ttl(sequence_number)
+    }
     .Some(entry.message)
 }
 
@@ -1115,7 +1639,6 @@ pub fn Queue.complete(mut q: Queue, lock_token: u64) -> Result<(), SettlementErr
     }
     q.locks.remove(lock_token)
     q.entries.remove(seq)
-    q.advance_front()
     .Ok(())
 }
 
@@ -1147,23 +1670,32 @@ pub fn Queue.abandon(mut q: Queue, lock_token: u64) -> Result<(), SettlementErro
     if q.entries.remove(seq) is .Some(entry) {
         if entry.delivery_count >= q.max_delivery_count {
             q.push_dead_letter(move entry, MAX_DELIVERY_COUNT_EXCEEDED_REASON, now)
-            q.advance_front()
         } else if is_ttl_expired(entry.visible_at_ns, entry.effective_ttl_ns, now) {
             if q.dead_lettering_on_message_expiration {
                 q.push_dead_letter(move entry, TTL_EXPIRED_REASON, now)
             }
-            q.advance_front()
         } else {
+            let kind = entry.kind
+            let vis = entry.visible_at_ns
+            let eff_ttl = entry.effective_ttl_ns
             q.entries.insert(seq, QueueEntry {
                 message: entry.message,
                 delivery_count: entry.delivery_count,
                 lock_token: 0,
                 locked_until_ns: 0,
-                kind: entry.kind,
-                visible_at_ns: entry.visible_at_ns,
+                kind,
+                visible_at_ns: vis,
                 scheduled_enqueue_at_ns: entry.scheduled_enqueue_at_ns,
-                effective_ttl_ns: entry.effective_ttl_ns,
+                effective_ttl_ns: eff_ttl,
             })
+            if kind is .Deferred {
+                q.deferred_seqs.insert(seq, true)
+            } else {
+                q.insert_active_seq(seq)
+            }
+            if eff_ttl > 0 {
+                q.track_ttl(seq, vis, eff_ttl)
+            }
         }
     }
     .Ok(())
@@ -1193,7 +1725,6 @@ pub fn Queue.dead_letter(mut q: Queue, lock_token: u64, reason: str) -> Result<(
     q.locks.remove(lock_token)
     if q.entries.remove(seq) is .Some(entry) {
         q.push_dead_letter(move entry, reason, now)
-        q.advance_front()
     }
     .Ok(())
 }
@@ -1218,37 +1749,108 @@ pub fn Queue.peek_dead_letter(q: Queue) -> Option<DeadLetterMessage> needs { std
             }
         }
     }
-    let seq = q.front_sequence
-    while seq < q.next_sequence {
-        if q.entries.get_view(seq) is .Some(entry) {
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            if st is .DeadLettered {
-                let reason = if entry.lock_token != 0
-                    && now >= entry.locked_until_ns
-                    && entry.delivery_count >= q.max_delivery_count
-                {
-                    MAX_DELIVERY_COUNT_EXCEEDED_REASON
-                } else {
-                    TTL_EXPIRED_REASON
+    let has_best = false
+    let best_seq = 0u64
+
+    if q.locks.len() > 0 {
+        let lock_seqs = q.locks.values_view()
+        let i = 0u64
+        while i < lock_seqs.len() {
+            let seq = lock_seqs[i]
+            if !has_best || seq < best_seq {
+                if q.entries.get_view(seq) is .Some(entry) {
+                    let st = q.classify_fields(
+                        entry.lock_token,
+                        entry.locked_until_ns,
+                        entry.delivery_count,
+                        entry.kind,
+                        entry.visible_at_ns,
+                        entry.scheduled_enqueue_at_ns,
+                        entry.effective_ttl_ns,
+                        now,
+                    )
+                    if st is .DeadLettered {
+                        best_seq = seq
+                        has_best = true
+                    }
                 }
-                return .Some(DeadLetterMessage {
-                    message: clone_queued_message(entry.message),
-                    delivery_count: entry.delivery_count,
-                    reason,
-                    dead_lettered_at_ns: now,
-                })
+            }
+            i = i + 1
+        }
+    }
+
+    if q.dead_lettering_on_message_expiration {
+        if q.ttl_seqs.len() > 0 && now >= q.next_ttl_at_ns {
+            let ttl_keys = q.ttl_seqs.keys_view()
+            let i = 0u64
+            while i < ttl_keys.len() {
+                let seq = ttl_keys[i]
+                if !has_best || seq < best_seq {
+                    if q.entries.get_view(seq) is .Some(entry) {
+                        let st = q.classify_fields(
+                            entry.lock_token,
+                            entry.locked_until_ns,
+                            entry.delivery_count,
+                            entry.kind,
+                            entry.visible_at_ns,
+                            entry.scheduled_enqueue_at_ns,
+                            entry.effective_ttl_ns,
+                            now,
+                        )
+                        if st is .DeadLettered {
+                            best_seq = seq
+                            has_best = true
+                        }
+                    }
+                }
+                i = i + 1
             }
         }
-        seq = seq + 1
+        if q.scheduled_seqs.len() > 0 && now >= q.next_scheduled_at_ns {
+            let sched_seqs = q.scheduled_seqs.keys_view()
+            let i = 0u64
+            while i < sched_seqs.len() {
+                let seq = sched_seqs[i]
+                if !has_best || seq < best_seq {
+                    if q.entries.get_view(seq) is .Some(entry) {
+                        let st = q.classify_fields(
+                            entry.lock_token,
+                            entry.locked_until_ns,
+                            entry.delivery_count,
+                            entry.kind,
+                            entry.visible_at_ns,
+                            entry.scheduled_enqueue_at_ns,
+                            entry.effective_ttl_ns,
+                            now,
+                        )
+                        if st is .DeadLettered {
+                            best_seq = seq
+                            has_best = true
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    if has_best {
+        if q.entries.get_view(best_seq) is .Some(entry) {
+            let reason = if entry.lock_token != 0
+                && now >= entry.locked_until_ns
+                && entry.delivery_count >= q.max_delivery_count
+            {
+                MAX_DELIVERY_COUNT_EXCEEDED_REASON
+            } else {
+                TTL_EXPIRED_REASON
+            }
+            return .Some(DeadLetterMessage {
+                message: clone_queued_message(entry.message),
+                delivery_count: entry.delivery_count,
+                reason,
+                dead_lettered_at_ns: now,
+            })
+        }
     }
     .None
 }
@@ -1301,16 +1903,16 @@ pub fn Queue.message_state(q: Queue, seq: u64) -> MessageState needs { std.sys.C
 }
 
 /// Verifies structural and exclusive-membership invariants for the queue:
-/// - `max_delivery_count >= 1`, `front_sequence <= next_sequence`, `dlq_front_index <= dlq_next_index`, `dedup_front_index <= dedup_next_index`
+/// - `max_delivery_count >= 1`, `active_head <= active_seqs.len()`, `dlq_front_index <= dlq_next_index`, `dedup_front_index <= dedup_next_index`
 /// - Every unsettled message belongs to strictly one of `Active`, `Locked`, `Deferred`, `Scheduled`, or `DeadLettered`
-/// - The lock table matches locked entries in `entries` 1:1
+/// - Live indices (`active_seqs`, `deferred_seqs`, `scheduled_seqs`, `locks`, `ttl_seqs`) match `entries` 1:1
 /// - Dead-letter storage matches `dlq_order` 1:1
 /// - Read-only counts match classified entries and sum (plus any unreclaimed expired-dropped entries) to `total_len()`
 pub fn Queue.check_invariants(q: Queue) -> bool needs { std.sys.Clock } {
     if q.max_delivery_count == 0 {
         return false
     }
-    if q.front_sequence > q.next_sequence {
+    if q.active_head > q.active_seqs.len() {
         return false
     }
     if q.dlq_front_index > q.dlq_next_index {
@@ -1328,65 +1930,218 @@ pub fn Queue.check_invariants(q: Queue) -> bool needs { std.sys.Clock } {
     let dlq_count = 0u64
     let expired_absent_count = 0u64
     let dlq_stored_count = 0u64
-    let entry_lock_count = 0u64
+    let ttl_expected_count = 0u64
 
-    let seq = 1u64
-    while seq < q.next_sequence {
-        let in_entries = q.entries.get_view(seq).is_some()
-        let in_dlq = q.dlq_entries.get_view(seq).is_some()
-        if in_entries && in_dlq {
+    // 1. Validate active_seqs (strictly ascending, unlocked Active entries).
+    let active_live_count = q.active_seqs.len() - q.active_head
+    let prev_seq = 0u64
+    let ai = q.active_head
+    while ai < q.active_seqs.len() {
+        let seq = q.active_seqs[ai]
+        if seq == 0 || seq <= prev_seq || seq >= q.next_sequence {
             return false
         }
-        if q.entries.get_view(seq) is .Some(entry) {
-            if entry.message.sequence_number != seq {
-                return false
-            }
-            if entry.kind is .Scheduled && entry.lock_token != 0 {
-                return false
-            }
-            if entry.lock_token != 0 {
-                match q.locks.get_cloned(entry.lock_token) {
-                    .Some(locked_seq) => {
-                        if locked_seq != seq {
-                            return false
-                        }
-                    }
-                    .None => return false,
-                }
-                entry_lock_count = entry_lock_count + 1
-            }
-            let st = q.classify_fields(
-                entry.lock_token,
-                entry.locked_until_ns,
-                entry.delivery_count,
-                entry.kind,
-                entry.visible_at_ns,
-                entry.scheduled_enqueue_at_ns,
-                entry.effective_ttl_ns,
-                now,
-            )
-            match st {
-                .Active => active_count = active_count + 1,
-                .Locked => locked_count = locked_count + 1,
-                .Deferred => deferred_count = deferred_count + 1,
-                .Scheduled => scheduled_count = scheduled_count + 1,
-                .DeadLettered => dlq_count = dlq_count + 1,
-                .Absent => expired_absent_count = expired_absent_count + 1,
-            }
+        prev_seq = seq
+        if q.dlq_entries.get_view(seq).is_some() {
+            return false
         }
-        if q.dlq_entries.get_view(seq) is .Some(dlq_msg) {
-            if dlq_msg.message.sequence_number != seq {
+        if q.deferred_seqs.get_view(seq).is_some() || q.scheduled_seqs.get_view(seq).is_some() {
+            return false
+        }
+        let .Some(entry) = q.entries.get_view(seq) else { return false }
+        if entry.message.sequence_number != seq || !(entry.kind is .Active) || entry.lock_token != 0 {
+            return false
+        }
+        if entry.effective_ttl_ns > 0 {
+            let .Some(expire_at) = q.ttl_seqs.get_view(seq) else { return false }
+            if expire_at != saturating_add_u64(entry.visible_at_ns, entry.effective_ttl_ns) {
                 return false
             }
-            dlq_count = dlq_count + 1
-            dlq_stored_count = dlq_stored_count + 1
+            if expire_at < q.next_ttl_at_ns {
+                return false
+            }
+            ttl_expected_count = ttl_expected_count + 1
+        } else if q.ttl_seqs.get_view(seq).is_some() {
+            return false
         }
-        seq = seq + 1
+        let st = q.classify_fields(
+            entry.lock_token,
+            entry.locked_until_ns,
+            entry.delivery_count,
+            entry.kind,
+            entry.visible_at_ns,
+            entry.scheduled_enqueue_at_ns,
+            entry.effective_ttl_ns,
+            now,
+        )
+        match st {
+            .Active => active_count = active_count + 1,
+            .Locked => locked_count = locked_count + 1,
+            .Deferred => deferred_count = deferred_count + 1,
+            .Scheduled => scheduled_count = scheduled_count + 1,
+            .DeadLettered => dlq_count = dlq_count + 1,
+            .Absent => expired_absent_count = expired_absent_count + 1,
+        }
+        ai = ai + 1
     }
 
-    if entry_lock_count != q.locks.len() {
+    // 2. Validate deferred_seqs (unlocked Deferred entries).
+    let def_keys = q.deferred_seqs.keys_view()
+    let di = 0u64
+    while di < def_keys.len() {
+        let seq = def_keys[di]
+        if seq == 0 || seq >= q.next_sequence {
+            return false
+        }
+        if q.dlq_entries.get_view(seq).is_some() || q.scheduled_seqs.get_view(seq).is_some() {
+            return false
+        }
+        let .Some(entry) = q.entries.get_view(seq) else { return false }
+        if entry.message.sequence_number != seq || !(entry.kind is .Deferred) || entry.lock_token != 0 {
+            return false
+        }
+        if entry.effective_ttl_ns > 0 {
+            let .Some(expire_at) = q.ttl_seqs.get_view(seq) else { return false }
+            if expire_at != saturating_add_u64(entry.visible_at_ns, entry.effective_ttl_ns) {
+                return false
+            }
+            if expire_at < q.next_ttl_at_ns {
+                return false
+            }
+            ttl_expected_count = ttl_expected_count + 1
+        } else if q.ttl_seqs.get_view(seq).is_some() {
+            return false
+        }
+        let st = q.classify_fields(
+            entry.lock_token,
+            entry.locked_until_ns,
+            entry.delivery_count,
+            entry.kind,
+            entry.visible_at_ns,
+            entry.scheduled_enqueue_at_ns,
+            entry.effective_ttl_ns,
+            now,
+        )
+        match st {
+            .Active => active_count = active_count + 1,
+            .Locked => locked_count = locked_count + 1,
+            .Deferred => deferred_count = deferred_count + 1,
+            .Scheduled => scheduled_count = scheduled_count + 1,
+            .DeadLettered => dlq_count = dlq_count + 1,
+            .Absent => expired_absent_count = expired_absent_count + 1,
+        }
+        di = di + 1
+    }
+
+    // 3. Validate scheduled_seqs (unlocked Scheduled entries).
+    let sched_keys = q.scheduled_seqs.keys_view()
+    let si = 0u64
+    while si < sched_keys.len() {
+        let seq = sched_keys[si]
+        if seq == 0 || seq >= q.next_sequence {
+            return false
+        }
+        if q.dlq_entries.get_view(seq).is_some() || q.ttl_seqs.get_view(seq).is_some() {
+            return false
+        }
+        let .Some(sched_at) = q.scheduled_seqs.get_view(seq) else { return false }
+        let .Some(entry) = q.entries.get_view(seq) else { return false }
+        if entry.message.sequence_number != seq || !(entry.kind is .Scheduled) || entry.lock_token != 0 {
+            return false
+        }
+        if sched_at != entry.scheduled_enqueue_at_ns || sched_at < q.next_scheduled_at_ns {
+            return false
+        }
+        let st = q.classify_fields(
+            entry.lock_token,
+            entry.locked_until_ns,
+            entry.delivery_count,
+            entry.kind,
+            entry.visible_at_ns,
+            entry.scheduled_enqueue_at_ns,
+            entry.effective_ttl_ns,
+            now,
+        )
+        match st {
+            .Active => active_count = active_count + 1,
+            .Locked => locked_count = locked_count + 1,
+            .Deferred => deferred_count = deferred_count + 1,
+            .Scheduled => scheduled_count = scheduled_count + 1,
+            .DeadLettered => dlq_count = dlq_count + 1,
+            .Absent => expired_absent_count = expired_absent_count + 1,
+        }
+        si = si + 1
+    }
+
+    // 4. Validate locks (locked Active/Deferred entries match locks 1:1).
+    let lock_keys = q.locks.keys_view()
+    let li = 0u64
+    while li < lock_keys.len() {
+        let token = lock_keys[li]
+        let .Some(seq) = q.locks.get_cloned(token) else { return false }
+        if seq == 0 || seq >= q.next_sequence {
+            return false
+        }
+        if q.dlq_entries.get_view(seq).is_some()
+            || q.deferred_seqs.get_view(seq).is_some()
+            || q.scheduled_seqs.get_view(seq).is_some()
+            || q.ttl_seqs.get_view(seq).is_some()
+        {
+            return false
+        }
+        let .Some(entry) = q.entries.get_view(seq) else { return false }
+        if entry.message.sequence_number != seq || entry.lock_token != token || entry.kind is .Scheduled {
+            return false
+        }
+        let st = q.classify_fields(
+            entry.lock_token,
+            entry.locked_until_ns,
+            entry.delivery_count,
+            entry.kind,
+            entry.visible_at_ns,
+            entry.scheduled_enqueue_at_ns,
+            entry.effective_ttl_ns,
+            now,
+        )
+        match st {
+            .Active => active_count = active_count + 1,
+            .Locked => locked_count = locked_count + 1,
+            .Deferred => deferred_count = deferred_count + 1,
+            .Scheduled => scheduled_count = scheduled_count + 1,
+            .DeadLettered => dlq_count = dlq_count + 1,
+            .Absent => expired_absent_count = expired_absent_count + 1,
+        }
+        li = li + 1
+    }
+
+    // Verify partition sizes match entries and ttl_seqs exactly.
+    if active_live_count + q.deferred_seqs.len() + q.scheduled_seqs.len() + q.locks.len() != q.entries.len() {
         return false
     }
+    if ttl_expected_count != q.ttl_seqs.len() {
+        return false
+    }
+
+    // 5. Validate live dlq_entries.
+    let dlq_keys = q.dlq_entries.keys_view()
+    let qi = 0u64
+    while qi < dlq_keys.len() {
+        let seq = dlq_keys[qi]
+        if seq == 0 || seq >= q.next_sequence {
+            return false
+        }
+        if q.entries.get_view(seq).is_some() {
+            return false
+        }
+        let .Some(dlq_msg) = q.dlq_entries.get_view(seq) else { return false }
+        if dlq_msg.message.sequence_number != seq {
+            return false
+        }
+        dlq_count = dlq_count + 1
+        dlq_stored_count = dlq_stored_count + 1
+        qi = qi + 1
+    }
+
     if dlq_stored_count != q.dlq_entries.len() {
         return false
     }
@@ -2573,6 +3328,49 @@ test "peek_from skips locked, deferred, and scheduled entries in ascending seque
         assert from_four[0].sequence_number == 5
 
         assert q.peek_from(1, 0).len() == 0
+        assert q.check_invariants()
+    }
+}
+
+test "deferred and scheduled pins do not cause gap scanning over 10000 messages" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+
+        // Pin seq #1 permanently in Deferred.
+        assert q.enqueue([0x41u8]) == 1
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.message.sequence_number == 1
+        assert q.defer_message(d1.lock_token) is .Ok(1)
+
+        // Pin seq #2 far in the future in Scheduled.
+        assert q.schedule_message([0x42u8], .None, MessageMetadata.empty(), 1_000_000_000_000) == 2
+
+        // Enqueue, receive_peek_lock, and complete 10,000 messages behind seq #1 and #2.
+        let i = 0u64
+        while i < 10_000 {
+            let expected_seq = i + 3
+            let seq = q.enqueue([(i % 256).to_u8()])
+            assert seq == expected_seq
+            let .Some(d) = q.receive_peek_lock() else { assert false; return }
+            assert d.message.sequence_number == expected_seq
+            assert q.complete(d.lock_token) is .Ok(())
+            i = i + 1
+        }
+
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.deferred_len() == 1
+        assert q.scheduled_len() == 1
+        assert q.dead_letter_len() == 0
+        assert q.check_invariants()
+
+        // Deferred seq #1 is still cleanly retrievable.
+        let .Some(def1) = q.receive_deferred(1) else { assert false; return }
+        assert def1.message.sequence_number == 1
+        assert def1.message.body[0] == 0x41
+        assert q.complete(def1.lock_token) is .Ok(())
+        assert q.deferred_len() == 0
+        assert q.scheduled_len() == 1
         assert q.check_invariants()
     }
 }
