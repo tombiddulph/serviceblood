@@ -29,7 +29,7 @@ For an existing process use `dotnet run --project bench/BrokerBench.csproj -- --
 
 Side-by-side benchmark run using the official `Azure.Messaging.ServiceBus` **7.21.0** `.NET` SDK driver (`bench/run-compare.sh`):
 
-- **Hardware**: MacBook Pro (`MacBookPro18,4`), Apple M1 Max, 10 cores, 64 GiB RAM, macOS 27.4
+- **Machine**: MacBook Pro (`MacBookPro18,4`), Apple M1 Max (10 cores), 64 GiB RAM, macOS 27.4 (ARM64), `.NET SDK 11.0.101`, `blood 0.0.25`
 - **Workload**: 5 startup runs, 50 warmups, 500 measured send/PeekLock receive/complete operations, 256-byte payloads, queue `orders`, 0 errors on both brokers
 - **Revisions**: ServiceBlood `--opt=3 --lto=full` (commit `188b52d`) vs ServiceBus Lite Native AOT (commit `e77a7c0`)
 
@@ -48,17 +48,43 @@ Side-by-side benchmark run using the official `Azure.Messaging.ServiceBus` **7.2
 
 \*Excludes the accompanying `libe_sqlite3.dylib`.
 
-## Raw AMQP 1.0 smoke measurements (Linux x64, separate from `.NET` SDK benchmark)
+## Verified Homelab LXC measurements (Linux x86-64, native binary)
 
-The following measurements are raw cross-connection AMQP 1.0 peer smoke tests on a Homelab Linux x64 host. They exclude the `.NET` SDK client overhead and are **not** directly comparable to the official `.NET` SDK benchmark above:
+Native Linux x86-64 benchmark on Proxmox LXC (no `.NET` SDK installed on this host, so throughput uses a raw Python AMQP 1.0 peer over loopback with `TCP_NODELAY`, excluding `.NET` SDK overhead):
 
-- PeekLock + Complete RTT (p50): `36.6 µs`
-- PeekLock + Complete throughput: `71,640 msg/s`
-- ReceiveAndDelete throughput: `249,078 msg/s`
+- **Machine**: Proxmox LXC (`Debian GNU/Linux 13 trixie`, kernel `7.0.14-30-pve x86_64`), AMD Ryzen 7 H 255 w/ Radeon 780M Graphics (6 online vCPUs of 16 host threads), 32 GiB RAM (`memory.max=max`), `blood 0.0.25`
+- **Binary**: ServiceBlood `--opt=3 --lto=full` (commit `01911f9`), `1,550,744` B (`1.48 MB`), linked only against `libc.so.6`
+- **Cold startup to `READY`** (5 runs, `/proc/<pid>/status` `VmRSS`):
+  - Startup median: **`0.820 ms`** (range `0.660–1.158 ms`)
+  - Idle `VmRSS` median: **`3,008 KiB` (`2.94 MiB`)** (range `2,880–3,052 KiB`)
+- **Raw AMQP 1.0 single-connection throughput** (SASL `ANONYMOUS`, queue `orders`, 50 warmups + 500 measured, 256-byte payloads, 0 errors; **not** directly comparable to the `.NET` SDK numbers):
 
-## Verified Windows baseline
+| Mode | Concurrency | Throughput | p50 / p95 / p99 | Peak `VmRSS` | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `PeekLock + Complete` | `1` | `29,487.8 msg/s` | `0.031 / 0.044 / 0.054 ms` | `3,456 KiB` (`3.38 MiB`) | `0` |
+| `ReceiveAndDelete` | `1` | `35,906.4 msg/s` | `0.026 / 0.033 / 0.043 ms` | `3,504 KiB` (`3.42 MiB`) | `0` |
 
-The checked-in [JSON report](../bench/lite-baseline.json) and [complete output](../bench/lite-baseline.md) are a Windows ServiceBus Lite-only observation on the recorded machine, from revision `1ad76bf567b25825790ba744ba364af850272250`. It used the existing Release published `ServiceBusLite.Tool.exe`; its AOT status was not verified, so this is **not** a Native AOT comparison. Five readiness samples were 599.853, 557.130, 549.481, 549.733 and 555.855 ms; idle working sets were 60064, 59036, 58964, 59316 and 59264 KiB. The measured results were:
+## Verified Windows measurements (Windows 11 x86-64)
+
+- **Machine**: Windows 11 Pro (`Build 26300`, x86-64), 13th Gen Intel Core i7-13700KF (16 cores / 24 threads), 64 GiB RAM, `.NET SDK 11.0.101`, Docker Desktop `29.10.2` (WSL2 backend)
+- **Workload**: Official `Azure.Messaging.ServiceBus` **7.21.0** driver (`bench/BrokerBench.csproj`), 50 warmups, 500 measured send/PeekLock receive/complete operations, 256-byte payloads, queue `orders`, 0 errors
+
+### ServiceBlood (`Dockerfile` distroless Linux x86-64 container over Docker Desktop WSL2)
+
+Blood `v0.0.25` Windows native builds are experimental, so ServiceBlood was measured on Windows using the repo's `gcr.io/distroless/base-debian13:nonroot` container (`40.5 MB` image) with host-to-WSL2 TCP port forwarding (`127.0.0.1:25673 -> container:5672`), which adds ~0.6–0.8 ms per-roundtrip proxy latency compared to native localhost:
+
+| Metric | Value |
+| --- | ---: |
+| Container image size | `40.5 MB` (`gcr.io/distroless/base-debian13:nonroot`) |
+| Container memory (`docker stats` idle / loaded) | `3.379 MiB` / `3.371 MiB` |
+| `/health` endpoint (`127.0.0.1:5300/health`) | `{"status":"healthy"}` |
+| `c=1` throughput | `999.936 msg/s` (`0.956 / 1.255 / 1.492 ms` p50/p95/p99) |
+| `c=4` throughput | `3,385.735 msg/s` (`1.112 / 1.542 / 2.130 ms` p50/p95/p99) |
+| Errors | `0` |
+
+### ServiceBus Lite native Windows baseline
+
+The checked-in [JSON report](../bench/lite-baseline.json) and [complete output](../bench/lite-baseline.md) are a native Windows ServiceBus Lite observation on the same machine from revision `1ad76bf567b25825790ba744ba364af850272250`. It used the existing Release published `ServiceBusLite.Tool.exe`; its AOT status was not verified, so this is **not** a Native AOT comparison. Five readiness samples were 599.853, 557.130, 549.481, 549.733 and 555.855 ms (median `555.855 ms`); idle working sets were 60064, 59036, 58964, 59316 and 59264 KiB (`~57.9 MiB` median). The measured results were:
 
 | Concurrency | Completed | Errors | msg/s | p50 ms | p95 ms | p99 ms | Peak KiB |
 |---:|---:|---:|---:|---:|---:|---:|---:|
