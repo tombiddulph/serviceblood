@@ -1,0 +1,227 @@
+{
+  "schema_version": 1,
+  "broker": "servicebus-lite",
+  "cases": [
+    {
+      "case_name": "completion",
+      "steps": [
+        {
+          "step": "send",
+          "message_id": "M1",
+          "body_hex": "00017f80ff01"
+        },
+        {
+          "step": "receive_1",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T1",
+          "body_hex": "00017f80ff01",
+          "delivery_count": 1,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "complete",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "after_lock_expiry",
+          "received": false
+        }
+      ]
+    },
+    {
+      "case_name": "abandonment",
+      "steps": [
+        {
+          "step": "send",
+          "message_id": "M1",
+          "body_hex": "00017f80ff02"
+        },
+        {
+          "step": "receive_1",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T1",
+          "body_hex": "00017f80ff02",
+          "delivery_count": 1,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "abandon",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "receive_2",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T2",
+          "body_hex": "00017f80ff02",
+          "delivery_count": 2,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "complete",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "after_complete",
+          "received": false
+        }
+      ]
+    },
+    {
+      "case_name": "lock_expiry",
+      "steps": [
+        {
+          "step": "send",
+          "message_id": "M1",
+          "body_hex": "00017f80ff03"
+        },
+        {
+          "step": "receive_1",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T1",
+          "body_hex": "00017f80ff03",
+          "delivery_count": 1,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "late_complete",
+          "settlement_outcome": "error",
+          "error_reason": "MessageLockLost"
+        },
+        {
+          "step": "receive_2",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T2",
+          "body_hex": "00017f80ff03",
+          "delivery_count": 2,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "complete",
+          "settlement_outcome": "success"
+        }
+      ]
+    },
+    {
+      "case_name": "dead_letter_explicit",
+      "steps": [
+        {
+          "step": "send",
+          "message_id": "M1",
+          "body_hex": "00017f80ff04"
+        },
+        {
+          "step": "receive_1",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T1",
+          "body_hex": "00017f80ff04",
+          "delivery_count": 1,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "dead_letter",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "main_empty",
+          "received": false
+        },
+        {
+          "step": "dlq_receive",
+          "dlq_received": true,
+          "message_id": "M1",
+          "lock_token": "T2",
+          "body_hex": "00017f80ff04",
+          "delivery_count": 1,
+          "locked_until_in_range": false,
+          "dlq_reason": "ValidationFailed"
+        },
+        {
+          "step": "dlq_complete",
+          "settlement_outcome": "success"
+        }
+      ]
+    },
+    {
+      "case_name": "dead_letter_exhaustion",
+      "steps": [
+        {
+          "step": "send",
+          "message_id": "M1",
+          "body_hex": "00017f80ff05"
+        },
+        {
+          "step": "receive_1",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T1",
+          "body_hex": "00017f80ff05",
+          "delivery_count": 1,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "abandon_1",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "receive_2",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T2",
+          "body_hex": "00017f80ff05",
+          "delivery_count": 2,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "abandon_2",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "receive_3",
+          "received": true,
+          "message_id": "M1",
+          "lock_token": "T3",
+          "body_hex": "00017f80ff05",
+          "delivery_count": 3,
+          "locked_until_in_range": true,
+          "dlq_reason": null
+        },
+        {
+          "step": "abandon_3",
+          "settlement_outcome": "success"
+        },
+        {
+          "step": "receive_4",
+          "received": false
+        },
+        {
+          "step": "dlq_receive",
+          "dlq_received": true,
+          "message_id": "M1",
+          "lock_token": "T4",
+          "body_hex": "00017f80ff05",
+          "delivery_count": 1,
+          "locked_until_in_range": false,
+          "dlq_reason": "MaxDeliveryCountExceeded"
+        },
+        {
+          "step": "dlq_complete",
+          "settlement_outcome": "success"
+        }
+      ]
+    }
+  ]
+}
