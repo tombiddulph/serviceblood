@@ -697,7 +697,7 @@ fn decode_terminus_fields(
 
 fn decode_session_filter_from_source(source_val: servicebus_blood.amqp_codec.AmqpValue) -> SessionFilterKind {
     let .Some(fields) = decode_terminus_fields(
-        source_val.clone(),
+        source_val,
         servicebus_blood.amqp_links.DESC_SOURCE,
         "amqp:source:list",
     ) else { return .None }
@@ -749,19 +749,19 @@ fn decode_raw_attach(value: servicebus_blood.amqp_codec.AmqpValue) -> Option<Raw
     let source_value: servicebus_blood.amqp_codec.AmqpValue = if fields.len() > 5 { fields[5].clone() } else { .Null }
     let target_value: servicebus_blood.amqp_codec.AmqpValue = if fields.len() > 6 { fields[6].clone() } else { .Null }
     let source_address: Option<str> = match decode_terminus_fields(
-        source_value.clone(),
+        source_value,
         servicebus_blood.amqp_links.DESC_SOURCE,
         "amqp:source:list",
     ) {
         .Some(sf) => if !sf.is_empty() { extract_str_value(sf[0]) } else { .None },
         .None => .None,
     }
-    let is_coordinator = servicebus_blood.amqp_txn.is_coordinator_target(target_value.clone())
+    let is_coordinator = servicebus_blood.amqp_txn.is_coordinator_target(target_value)
     let target_address: Option<str> = if is_coordinator {
         .None
     } else {
         match decode_terminus_fields(
-            target_value.clone(),
+            target_value,
             servicebus_blood.amqp_links.DESC_TARGET,
             "amqp:target:list",
         ) {
@@ -769,7 +769,7 @@ fn decode_raw_attach(value: servicebus_blood.amqp_codec.AmqpValue) -> Option<Raw
             .None => .None,
         }
     }
-    let session_filter = decode_session_filter_from_source(source_value.clone())
+    let session_filter = decode_session_filter_from_source(source_value)
     let initial_delivery_count = decode_opt_u32_raw(fields, 9)
     .Some(RawAttach {
         name: name.clone(),
@@ -910,7 +910,7 @@ fn decode_raw_disposition(value: servicebus_blood.amqp_codec.AmqpValue) -> Optio
     let outcome: Option<RawOutcome> = .None
     if fields.len() > 4 && !(fields[4] is .Null) {
         let state_val = fields[4].clone()
-        match servicebus_blood.amqp_txn.decode_transactional_state(state_val.clone()) {
+        match servicebus_blood.amqp_txn.decode_transactional_state(state_val) {
             .Ok(ts) => {
                 txn_id = .Some(ts.txn_id)
                 if ts.outcome is .Some(o) {
@@ -1060,7 +1060,30 @@ fn encode_flow_frame(
     servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
 }
 
-fn encode_raw_disposition_frame(
+fn encode_drain_flow_frame(
+    channel: u16,
+    next_incoming_id: u32,
+    next_outgoing_id: u32,
+    handle: u32,
+    delivery_count: u32,
+    link_credit: u32,
+    drain: bool,
+) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+    let perf = servicebus_blood.amqp_codec.AmqpValue.Described(
+        .ULong(servicebus_blood.amqp_links.DESC_FLOW),
+        .List([
+            .UInt(next_incoming_id),
+            .UInt(servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW),
+            .UInt(next_outgoing_id),
+            .UInt(servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW),
+            .UInt(handle), .UInt(delivery_count), .UInt(link_credit),
+            .UInt(0), .Bool(drain),
+        ]),
+    )
+    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+}
+
+priv fn encode_raw_disposition_frame(
     channel: u16,
     role: bool,
     first: u32,
@@ -1303,11 +1326,11 @@ fn BrokerLinkSession.set_max_frame_size(mut ls: BrokerLinkSession, max_frame_siz
 fn BrokerLinkSession.find_mgmt_receiver_key(ls: BrokerLinkSession, channel: u16, entity_path: str) -> Option<u64> {
     let target_lower = to_ascii_lower(entity_path)
     for key in ls.receivers.keys() {
-        if ls.receivers.get_view(key) is .Some(r) {
+        if ls.receivers.get_cloned(key) is .Some(r) {
             if r.channel == channel {
                 match r.kind {
                     .Management { entity_path: ep } => {
-                        if to_ascii_lower(ep.clone()) == target_lower {
+                        if to_ascii_lower(ep) == target_lower {
                             return .Some(key)
                         }
                     },
@@ -1726,14 +1749,13 @@ fn execute_session_management(
             return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
         }
         let seqs = Vec.with_capacity<i64>(sched_req.messages.len())
-        let failed = false
-        for input in sched_req.messages {
+        let failed = for input in sched_req.messages {
             let full = match try servicebus_blood.amqp_batch.decode_full_message(input.message_bytes.clone(), limits) {
                 .Ok(f) => f,
-                .Err(_) => { failed = true; break },
+                .Err(_) => { break true },
             }
             let parsed = full_message_to_parsed(full)
-            let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else { failed = true; break }
+            let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else { break true }
             if input.session_id is .Some(sid) { parsed.metadata.session_id = .Some(sid.clone()) }
             if input.partition_key is .Some(pk) { parsed.metadata.partition_key = .Some(pk.clone()) }
             let mid: Option<str> = match input.message_id {
@@ -1743,9 +1765,9 @@ fn execute_session_management(
             let enqueue_at_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(sched_ms)
             match sq.schedule_message(parsed.body, mid, parsed.metadata, enqueue_at_ns) {
                 .Ok(seq) => seqs.push(seq.to_i64()),
-                .Err(_) => { failed = true; break },
+                .Err(_) => { break true },
             }
-        }
+        } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if failed {
             return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)
@@ -1799,21 +1821,20 @@ fn execute_session_management(
         let .Some(link_name) = req.associated_link_name else {
             return servicebus_blood.amqp_management.make_response(req, 400, "Missing associated-link-name", .Null)
         }
-        let .Some(lease) = ls.session_leases_by_link.get_cloned(link_name) else {
+        let .Some(lease) = ls.session_leases_by_link.get_view(link_name) else {
             return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
         }
         let .Some(sq) = state.session_queues.remove(skey) else {
             return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
         }
         let exps = Vec.with_capacity<i64>(renew_req.lock_tokens.len())
-        let lost = false
-        for tok_opt in renew_req.lock_tokens {
-            let .Some(tok) = tok_opt else { lost = true; break }
+        let lost = for tok_opt in renew_req.lock_tokens {
+            let .Some(tok) = tok_opt else { break true }
             match sq.renew_message_lock(lease.session_id, lease.session_lock_token, tok) {
                 .Ok(until_ns) => exps.push(servicebus_blood.amqp_management.mono_ns_to_wall_ms(until_ns)),
-                .Err(_) => { lost = true; break },
+                .Err(_) => { break true },
             }
-        }
+        } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if lost {
             return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
@@ -1841,8 +1862,7 @@ fn execute_session_management(
             return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
         }
         let items = Vec.with_capacity<servicebus_blood.amqp_management.ReceiveDeferredItem>(recv_req.sequence_numbers.len())
-        let not_found = false
-        for seq in recv_req.sequence_numbers {
+        let not_found = for seq in recv_req.sequence_numbers {
             match sq.receive_deferred(lease.session_id, lease.session_lock_token, seq) {
                 .Ok(.Some(delivery)) => {
                     let locked_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(delivery.locked_until_ns)
@@ -1852,12 +1872,12 @@ fn execute_session_management(
                             lock_token: .Some(delivery.lock_token),
                             message_bytes: move b,
                         }),
-                        .Err(_) => { not_found = true; break },
+                        .Err(_) => { break true },
                     }
                 },
-                _ => { not_found = true; break },
+                _ => { break true },
             }
-        }
+        } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if not_found {
             return servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null)
@@ -1885,17 +1905,16 @@ fn execute_session_management(
         let .Some(sq) = state.session_queues.remove(skey) else {
             return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
         }
-        let lost = false
-        for tok_opt in disp_req.lock_tokens {
-            let .Some(tok) = tok_opt else { lost = true; break }
+        let lost = for tok_opt in disp_req.lock_tokens {
+            let .Some(tok) = tok_opt else { break true }
             let ok = match disp_req.disposition_status {
                 .Completed => sq.complete(lease.session_id, lease.session_lock_token, tok).is_ok(),
                 .Abandoned => sq.abandon(lease.session_id, lease.session_lock_token, tok).is_ok(),
                 .Suspended => sq.dead_letter(lease.session_id, lease.session_lock_token, tok, reason).is_ok(),
                 .Deferred => sq.defer_message(lease.session_id, lease.session_lock_token, tok).is_ok(),
             }
-            if !ok { lost = true; break }
-        }
+            if !ok { break true }
+        } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if lost {
             return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
@@ -2622,7 +2641,9 @@ fn BrokerLinkSession.handle_transfer(
                         }
                     }
                     if staged_ok {
-                        servicebus_blood.amqp_links.encode_outcome(.Accepted)
+                        servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
+                            txn_id: tid.clone(), outcome: .Some(.Accepted),
+                        })
                     } else {
                         servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
                             condition: servicebus_blood.amqp_txn.TXN_ERROR_UNKNOWN_ID,
@@ -2680,10 +2701,19 @@ fn BrokerLinkSession.handle_disposition(
     let out = Vec.new<Vec<u8>>()
     if disp.role != servicebus_blood.amqp_links.ROLE_RECEIVER { return out }
     let .Some(outcome) = disp.outcome else { return out }
+    let wire_outcome: servicebus_blood.amqp_links.DeliveryOutcome = match outcome {
+        .Accepted => .Accepted,
+        .Released => .Released,
+        .Modified { delivery_failed, undeliverable_here } => .Modified { delivery_failed, undeliverable_here },
+        .Rejected { reason } => .Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "amqp:rejected", description: .Some(reason.clone()),
+        })),
+    }
     let last = disp.last ?? disp.first
     let did = disp.first
     while did <= last {
         let ukey = delivery_key(channel, did)
+        let ok = false
         if ls.unsettled.get_cloned(ukey) is .Some(u) {
             match disp.txn_id {
                 .Some(tid) => {
@@ -2693,15 +2723,15 @@ fn BrokerLinkSession.handle_disposition(
                         .Modified { undeliverable_here, .. } => if undeliverable_here { .Defer } else { .Abandon },
                         .Rejected { reason } => .DeadLetter(reason.clone()),
                     }
-                    let _ = state.txns.stage_settlement(tid, servicebus_blood.amqp_txn.TxnSettle {
+                    ok = state.txns.stage_settlement(tid, servicebus_blood.amqp_txn.TxnSettle {
                         entity: u.entity_path.clone(),
                         lock_token: u.lock_token,
                         outcome: txn_outcome,
-                    })
+                    }).is_ok()
                 },
                 .None => {
                     let _ = ls.unsettled.remove(ukey)
-                    let _ = apply_settlement_to_state(
+                    ok = apply_settlement_to_state(
                         mut state,
                         u.entity_path,
                         u.session_id,
@@ -2711,6 +2741,21 @@ fn BrokerLinkSession.handle_disposition(
                     )
                 },
             }
+        }
+        if !disp.settled {
+            let reply = if !ok {
+                servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                    condition: "com.microsoft:message-lock-lost", description: .None,
+                })))
+            } else {
+                match disp.txn_id {
+                    .Some(tid) => servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
+                        txn_id: tid.clone(), outcome: .Some(wire_outcome.clone()),
+                    }),
+                    .None => servicebus_blood.amqp_links.encode_outcome(.Accepted),
+                }
+            }
+            out.push(encode_raw_disposition_frame(channel, servicebus_blood.amqp_links.ROLE_SENDER, did, true, reply)?)
         }
         if did == last { break }
         did = did.wrapping_add(1)
@@ -2734,6 +2779,8 @@ fn BrokerLinkSession.handle_performative(
     }
     if descriptor == servicebus_blood.amqp_links.DESC_FLOW {
         let .List(fields) = value else { return [] }
+        let drain = decode_opt_bool_raw(fields, 8) ?? false
+        let echo = decode_opt_bool_raw(fields, 9) ?? false
         if decode_opt_u32_raw(fields, 4) is .Some(handle) {
             let key = link_key(channel, handle)
             if ls.receivers.remove(key) is .Some(r) {
@@ -2746,7 +2793,18 @@ fn BrokerLinkSession.handle_performative(
                 ls.receivers.insert(key, ReceiverLink { link_credit: credit, ..r })
             }
         }
-        return ls.pump_outgoing(mut state)?
+        let out = ls.pump_outgoing(mut state)?
+        if (drain || echo) && decode_opt_u32_raw(fields, 4) is .Some(handle) {
+            let key = link_key(channel, handle)
+            if ls.receivers.remove(key) is .Some(r) {
+                let dc = if drain { r.delivery_count.wrapping_add(r.link_credit) } else { r.delivery_count }
+                let credit = if drain { 0 } else { r.link_credit }
+                let seq = ls.ensure_session(channel)
+                out.push(encode_drain_flow_frame(channel, seq.next_incoming_id, seq.next_outgoing_id, handle, dc, credit, drain)?)
+                ls.receivers.insert(key, ReceiverLink { delivery_count: dc, link_credit: credit, ..r })
+            }
+        }
+        return out
     }
     if descriptor == servicebus_blood.amqp_links.DESC_TRANSFER {
         let .Some(xfer) = decode_raw_transfer(value) else { return [] }
@@ -2978,7 +3036,7 @@ fn run_server(
 
 fn load_broker_config() -> servicebus_blood.config.BrokerConfig
     needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
-    fails { std.Malformed, std.Overflow } {
+    fails { std.Malformed, std.Overflow, std.sys.IoError } {
     let config_path: Option<str> = match std.sys.Env.var("SB_CONFIG_PATH") {
         .Some(p) => if !p.is_empty() { .Some(p) } else { std.sys.Env.var("CONFIG_PATH") },
         .None => std.sys.Env.var("CONFIG_PATH"),
@@ -2989,7 +3047,7 @@ fn load_broker_config() -> servicebus_blood.config.BrokerConfig
                 .Ok(cfg) => cfg,
                 .Err(err) => {
                     let msg = "CONFIG ERROR: ${err.format()}\n"
-                    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))
+                    std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                     fail std.Malformed { at: 0 }
                 },
             }
@@ -3060,7 +3118,7 @@ pub fn main() fails {
             .Ok(st) => st,
             .Err(err) => {
                 let msg = "REGISTRY ERROR: ${err.format()}\n"
-                let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))
+                std.sys.Stdio.write_err_bytes(std.bytes.of_str(msg))?
                 fail std.Malformed { at: 0 }
             },
         }
@@ -3335,6 +3393,50 @@ test "broker bind validation enforces SB_CONTAINER_BIND opt-in" {
     assert validate_broker_addr("0.0.0.0", 5672, false).is_err()
     assert validate_broker_addr("0.0.0.0", 5672, true).is_ok()
     assert validate_broker_addr("10.0.0.1", 5672, true).is_err()
+}
+
+test "broker acknowledges unsettled dispositions and drain" {
+    provide { std.sys.Clock.Test } {
+        let st = test_broker_state()?
+        defer FullBrokerState.close(move st)
+        let ls = BrokerLinkSession.new(1, 65536)
+        let _ = test_attach_sender(mut ls, mut st, 0, 1, "send", test_target_addr("orders"))?
+        let _ = test_attach_receiver(mut ls, mut st, 0, 2, "recv", test_source_addr("orders"), 0)?
+        let msg = servicebus_blood.amqp_batch.FullAmqpMessage {
+            body: .Data([[1u8]]),
+            ..servicebus_blood.amqp_batch.FullAmqpMessage {}
+        }
+        let wire = servicebus_blood.amqp_batch.encode_full_message(msg)?
+        let _ = test_send_transfer(mut ls, mut st, 0, 1, 0, 0, .None, wire)?
+        let transfers = test_grant_credit(mut ls, mut st, 0, 2, 0, 1)?
+        let (did, _, _) = test_reassemble_transfers(transfers)?
+        let disposition = servicebus_blood.amqp_codec.AmqpValue.List([
+            .Bool(servicebus_blood.amqp_links.ROLE_RECEIVER), .UInt(did), .Null, .Bool(false),
+            servicebus_blood.amqp_links.encode_outcome(.Accepted),
+        ])
+        let replies = ls.handle_performative(0, servicebus_blood.amqp_links.DESC_DISPOSITION, disposition, [], mut st)?
+        assert replies.len() == 1
+        let (desc, val, _) = test_decode_frame_perf(replies[0])?
+        assert desc == servicebus_blood.amqp_links.DESC_DISPOSITION
+        let .Some(reply) = decode_raw_disposition(val) else { fail std.Malformed { at: 0 } }
+        assert reply.role == servicebus_blood.amqp_links.ROLE_SENDER && reply.settled && reply.outcome is .Some(.Accepted)
+        let stale = ls.handle_performative(0, servicebus_blood.amqp_links.DESC_DISPOSITION, disposition, [], mut st)?
+        let (_, stale_val, _) = test_decode_frame_perf(stale[0])?
+        let .Some(stale_reply) = decode_raw_disposition(stale_val) else { fail std.Malformed { at: 0 } }
+        assert stale_reply.outcome is .Some(.Rejected { .. })
+        let flow = servicebus_blood.amqp_codec.AmqpValue.List([
+            .Null, .UInt(5000), .UInt(0), .UInt(5000), .UInt(2), .UInt(1),
+            .UInt(3), .Null, .Bool(true),
+        ])
+        let drained = ls.handle_performative(0, servicebus_blood.amqp_links.DESC_FLOW, flow, [], mut st)?
+        assert drained.len() == 1
+        let (flow_desc, flow_val, _) = test_decode_frame_perf(drained[0])?
+        assert flow_desc == servicebus_blood.amqp_links.DESC_FLOW
+        let .List(fields) = flow_val else { fail std.Malformed { at: 0 } }
+        assert decode_opt_u32_raw(fields, 5) == .Some(4)
+        assert decode_opt_u32_raw(fields, 6) == .Some(0)
+        assert decode_opt_bool_raw(fields, 8) == .Some(true)
+    }
 }
 
 test "broker loads parity config and routes core properties, abandon, DLQ, and ReceiveAndDelete" {
