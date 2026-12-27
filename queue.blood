@@ -1,5 +1,8 @@
 namespace servicebus_blood
 
+/// Default PeekLock duration: 30 seconds in nanoseconds.
+pub const DEFAULT_LOCK_DURATION_NS: u64 = 30_000_000_000
+
 /// An owned snapshot of a message accepted by the queue.
 pub struct QueuedMessage {
     pub sequence_number: u64,
@@ -8,27 +11,173 @@ pub struct QueuedMessage {
     pub message_id: Option<str>,
 }
 
-/// An in-memory FIFO. Sequence numbers are never reused, even after draining.
+/// An owned snapshot of a message delivered under an active PeekLock.
+///
+/// Expiry boundary semantics:
+/// A lock granted at `delivered_at_ns` with `lock_duration_ns` expires at
+/// `locked_until_ns = delivered_at_ns + lock_duration_ns`.
+/// The lock is active strictly while `now < locked_until_ns` (the half-open
+/// interval `[delivered_at_ns, locked_until_ns)`).
+/// At `now == locked_until_ns` and any `now > locked_until_ns`, the lock is
+/// expired: settlement with `lock_token` is rejected and the message is
+/// eligible for redelivery in sequence-number order.
+pub struct LockedDelivery {
+    pub message: QueuedMessage,
+    pub lock_token: u64,
+    pub locked_until_ns: u64,
+    pub delivery_count: u64,
+}
+
+/// Errors returned when completing or abandoning a PeekLock delivery fails.
+@derive(Copy)
+pub enum SettlementError {
+    /// The lock token was never issued, was already settled, or was superseded
+    /// by a newer delivery after expiry.
+    UnknownOrStaleToken,
+    /// The lock token matched a delivery whose lock has expired
+    /// (`now >= locked_until_ns`). The lock is reclaimed and no settlement is applied.
+    LockExpired,
+}
+
+struct QueueEntry {
+    message: QueuedMessage,
+    delivery_count: u64,
+    /// 0 when unlocked/available; strictly monotonic values >= 1 when locked.
+    lock_token: u64,
+    /// Valid when `lock_token != 0`. Active iff `now < locked_until_ns`.
+    locked_until_ns: u64,
+}
+
+/// An in-memory FIFO queue supporting destructive receive and PeekLock.
+///
+/// Sequence numbers and lock tokens are strictly monotonic starting at 1 and
+/// are never reused, even after draining or settlement.
+///
+/// Lock expiry boundary:
+/// A lock granted at `now` with `lock_duration_ns` has
+/// `locked_until_ns = now + lock_duration_ns`. It is active strictly while
+/// `now < locked_until_ns` (half-open interval `[delivered_at_ns, locked_until_ns)`).
+/// At `now == locked_until_ns` or `now > locked_until_ns`, the lock is expired,
+/// settlement with that token is rejected, and the message is eligible for
+/// redelivery in sequence-number order.
 pub struct Queue {
-    priv messages: Map<u64, QueuedMessage>,
+    priv entries: Map<u64, QueueEntry>,
+    priv locks: Map<u64, u64>,
     priv next_sequence: u64,
+    priv next_lock_token: u64,
     priv front_sequence: u64,
+    priv lock_duration_ns: u64,
 }
 
 pub fn Queue.new() -> Queue {
+    Queue.with_lock_duration(DEFAULT_LOCK_DURATION_NS)
+}
+
+pub fn Queue.with_lock_duration(lock_duration_ns: u64) -> Queue {
     Queue {
-        messages: Map.new<u64, QueuedMessage>(),
+        entries: Map.new<u64, QueueEntry>(),
+        locks: Map.new<u64, u64>(),
         next_sequence: 1,
+        next_lock_token: 1,
         front_sequence: 1,
+        lock_duration_ns,
     }
 }
 
+/// Total number of uncompleted messages in the queue (available + locked).
 pub fn Queue.len(q: Queue) -> u64 {
-    q.messages.len()
+    q.entries.len()
+}
+
+/// Total number of uncompleted messages in the queue (available + locked).
+pub fn Queue.total_len(q: Queue) -> u64 {
+    q.entries.len()
+}
+
+/// Number of messages currently available for delivery (unlocked or lock-expired).
+pub fn Queue.active_len(q: Queue) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let count = 0u64
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.lock_token == 0 || now >= entry.locked_until_ns {
+                count = count + 1
+            }
+        }
+        seq = seq + 1
+    }
+    count
+}
+
+/// Number of messages currently holding an active lock (`now < locked_until_ns`).
+pub fn Queue.locked_len(q: Queue) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let count = 0u64
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.lock_token != 0 && now < entry.locked_until_ns {
+                count = count + 1
+            }
+        }
+        seq = seq + 1
+    }
+    count
 }
 
 pub fn Queue.is_empty(q: Queue) -> bool {
-    q.messages.len() == 0
+    q.entries.len() == 0
+}
+
+fn Queue.advance_front(mut q: Queue) {
+    while q.front_sequence < q.next_sequence && q.entries.get_cloned(q.front_sequence).is_none() {
+        q.front_sequence = q.front_sequence + 1
+    }
+}
+
+/// Releases all locks whose expiry boundary has been reached (`now >= locked_until_ns`),
+/// making their messages eligible for redelivery in sequence-number order.
+fn Queue.reclaim_expired(mut q: Queue, now: u64) {
+    q.advance_front()
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        let expired_token = match q.entries.get_view(seq) {
+            .Some(entry) => {
+                if entry.lock_token != 0 && now >= entry.locked_until_ns {
+                    entry.lock_token
+                } else {
+                    0
+                }
+            }
+            .None => 0,
+        }
+        if expired_token != 0 {
+            if q.entries.remove(seq) is .Some(entry) {
+                q.locks.remove(expired_token)
+                q.entries.insert(seq, QueueEntry {
+                    message: entry.message,
+                    delivery_count: entry.delivery_count,
+                    lock_token: 0,
+                    locked_until_ns: 0,
+                })
+            }
+        }
+        seq = seq + 1
+    }
+}
+
+fn Queue.next_available_sequence(q: Queue, now: u64) -> Option<u64> {
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.lock_token == 0 || now >= entry.locked_until_ns {
+                return .Some(seq)
+            }
+        }
+        seq = seq + 1
+    }
+    .None
 }
 
 pub fn Queue.enqueue(mut q: Queue, body: [u8]) -> u64 needs { std.sys.Clock } {
@@ -39,26 +188,136 @@ pub fn Queue.enqueue(mut q: Queue, body: [u8]) -> u64 needs { std.sys.Clock } {
 pub fn Queue.enqueue_with_id(mut q: Queue, body: [u8], message_id: Option<str>) -> u64 needs { std.sys.Clock } {
     let sequence_number = q.next_sequence
     q.next_sequence = sequence_number + 1
-    q.messages.insert(sequence_number, QueuedMessage {
-        sequence_number,
-        enqueued_at_ns: std.sys.Clock.now(),
-        body: body.to_vec(),
-        message_id: message_id.clone(),
+    q.entries.insert(sequence_number, QueueEntry {
+        message: QueuedMessage {
+            sequence_number,
+            enqueued_at_ns: std.sys.Clock.now(),
+            body: body.to_vec(),
+            message_id: message_id.clone(),
+        },
+        delivery_count: 0,
+        lock_token: 0,
+        locked_until_ns: 0,
     })
     sequence_number
 }
 
-/// Returns an independent snapshot without removing the front message.
-pub fn Queue.peek(q: Queue) -> Option<QueuedMessage> {
-    q.messages.get_cloned(q.front_sequence)
+/// Returns an independent snapshot of the lowest-sequence available message
+/// (unlocked or lock-expired) without removing or locking it.
+pub fn Queue.peek(q: Queue) -> Option<QueuedMessage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(seq) = q.next_available_sequence(now) else { return .None }
+    match q.entries.get_cloned(seq) {
+        .Some(entry) => .Some(entry.message),
+        .None => .None,
+    }
 }
 
-pub fn Queue.receive(mut q: Queue) -> Option<QueuedMessage> {
-    let message = q.messages.remove(q.front_sequence)
-    if message.is_some() {
-        q.front_sequence = q.front_sequence + 1
+/// Reclaims expired locks, then destructively removes and returns the
+/// lowest-sequence available message without stealing an actively locked message.
+pub fn Queue.receive(mut q: Queue) -> Option<QueuedMessage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    q.reclaim_expired(now)
+    let .Some(seq) = q.next_available_sequence(now) else { return .None }
+    let .Some(entry) = q.entries.remove(seq) else { return .None }
+    q.advance_front()
+    .Some(entry.message)
+}
+
+/// Reclaims expired locks, then locks the lowest-sequence available message with
+/// a fresh strictly monotonic lock token.
+///
+/// The returned lock is active strictly while `now < locked_until_ns`
+/// (`[delivered_at_ns, locked_until_ns)`). At or after `locked_until_ns`, the
+/// lock expires and the message becomes eligible for redelivery.
+pub fn Queue.receive_peek_lock(mut q: Queue) -> Option<LockedDelivery> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    q.reclaim_expired(now)
+    let .Some(seq) = q.next_available_sequence(now) else { return .None }
+    let .Some(entry) = q.entries.remove(seq) else { return .None }
+
+    let token = q.next_lock_token
+    q.next_lock_token = token + 1
+    let locked_until_ns = now + q.lock_duration_ns
+    let delivery_count = entry.delivery_count + 1
+    let snapshot = QueuedMessage {
+        sequence_number: entry.message.sequence_number,
+        enqueued_at_ns: entry.message.enqueued_at_ns,
+        body: entry.message.body.clone(),
+        message_id: entry.message.message_id.clone(),
     }
-    move message
+
+    q.locks.insert(token, seq)
+    q.entries.insert(seq, QueueEntry {
+        message: entry.message,
+        delivery_count,
+        lock_token: token,
+        locked_until_ns,
+    })
+
+    .Some(LockedDelivery {
+        message: snapshot,
+        lock_token: token,
+        locked_until_ns,
+        delivery_count,
+    })
+}
+
+/// Permanently removes the message associated with an active `lock_token`.
+///
+/// Reclaims expired locks. Succeeds only if `lock_token` matches an active lock
+/// (`now < locked_until_ns`); otherwise returns an error without mutating any
+/// active or newer delivery.
+pub fn Queue.complete(mut q: Queue, lock_token: u64) -> Result<(), SettlementError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(seq) = q.locks.get_cloned(lock_token) else {
+        q.reclaim_expired(now)
+        return .Err(.UnknownOrStaleToken)
+    }
+    let expired = match q.entries.get_view(seq) {
+        .Some(entry) => entry.lock_token != lock_token || now >= entry.locked_until_ns,
+        .None => true,
+    }
+    q.reclaim_expired(now)
+    if expired {
+        return .Err(.LockExpired)
+    }
+    q.locks.remove(lock_token)
+    q.entries.remove(seq)
+    q.advance_front()
+    .Ok(())
+}
+
+/// Releases the lock associated with an active `lock_token`, returning the
+/// message immediately to available state while preserving its sequence number.
+///
+/// Reclaims expired locks. Succeeds only if `lock_token` matches an active lock
+/// (`now < locked_until_ns`); otherwise returns an error without mutating any
+/// active or newer delivery.
+pub fn Queue.abandon(mut q: Queue, lock_token: u64) -> Result<(), SettlementError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(seq) = q.locks.get_cloned(lock_token) else {
+        q.reclaim_expired(now)
+        return .Err(.UnknownOrStaleToken)
+    }
+    let expired = match q.entries.get_view(seq) {
+        .Some(entry) => entry.lock_token != lock_token || now >= entry.locked_until_ns,
+        .None => true,
+    }
+    q.reclaim_expired(now)
+    if expired {
+        return .Err(.LockExpired)
+    }
+    q.locks.remove(lock_token)
+    if q.entries.remove(seq) is .Some(entry) {
+        q.entries.insert(seq, QueueEntry {
+            message: entry.message,
+            delivery_count: entry.delivery_count,
+            lock_token: 0,
+            locked_until_ns: 0,
+        })
+    }
+    .Ok(())
 }
 
 test "empty queue and drained queue return none" {
@@ -138,5 +397,260 @@ test "enqueue records the controllable clock exactly" {
         assert first.enqueued_at_ns == 0
         assert second.enqueued_at_ns == 42
         assert third.enqueued_at_ns == 142
+    }
+}
+
+test "two receivers cannot hold the same active lock" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        assert q.enqueue([10u8]) == 1
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.total_len() == 1
+
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.message.sequence_number == 1
+        assert d1.lock_token == 1
+        assert d1.locked_until_ns == 100
+        assert d1.delivery_count == 1
+        assert q.active_len() == 0
+        assert q.locked_len() == 1
+        assert q.total_len() == 1
+
+        // Single-message queue: second receiver cannot steal the active lock.
+        assert q.receive_peek_lock().is_none()
+        assert q.peek().is_none()
+        assert q.receive().is_none()
+
+        // Two-message queue: second receiver gets message #2.
+        assert q.enqueue([20u8]) == 2
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 2
+        assert d2.lock_token == 2
+        assert d2.lock_token != d1.lock_token
+        assert d2.delivery_count == 1
+        assert q.active_len() == 0
+        assert q.locked_len() == 2
+        assert q.total_len() == 2
+        assert q.receive_peek_lock().is_none()
+    }
+}
+
+test "complete just before expiry succeeds and never redelivers" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([1u8])
+        let .Some(d) = q.receive_peek_lock() else { assert false; return }
+        assert d.locked_until_ns == 100
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert q.complete(d.lock_token) is .Ok(())
+        assert q.is_empty()
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.total_len() == 0
+
+        // Advance past lock expiry; message stays gone.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        assert q.receive_peek_lock().is_none()
+        assert q.peek().is_none()
+        assert q.receive().is_none()
+    }
+}
+
+test "complete at exact expiry boundary fails and message redelivers with fresh token" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([1u8])
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.lock_token == 1
+        assert d1.locked_until_ns == 100
+        assert d1.delivery_count == 1
+
+        // Exactly at locked_until_ns: expired.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.complete(d1.lock_token) is .Err(.LockExpired)
+        assert q.total_len() == 1
+
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.lock_token > d1.lock_token
+        assert d2.delivery_count == 2
+        assert d2.locked_until_ns == 200
+        assert q.complete(d2.lock_token) is .Ok(())
+        assert q.is_empty()
+    }
+}
+
+test "complete after expiry fails and message redelivers with fresh token" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([1u8])
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+
+        // Strictly past locked_until_ns: expired.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 101 })
+        assert q.complete(d1.lock_token) is .Err(.LockExpired)
+
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.lock_token > d1.lock_token
+        assert d2.delivery_count == 2
+        assert d2.locked_until_ns == 201
+    }
+}
+
+test "abandon just before expiry succeeds and at expiry fails" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([7u8])
+
+        // Abandon at locked_until_ns - 1 succeeds and redelivers immediately.
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.locked_until_ns == 100
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert q.abandon(d1.lock_token) is .Ok(())
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.lock_token > d1.lock_token
+        assert d2.delivery_count == 2
+        assert d2.locked_until_ns == 199
+
+        // Abandon at exact locked_until_ns fails as expired.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.abandon(d2.lock_token) is .Err(.LockExpired)
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+
+        let .Some(d3) = q.receive_peek_lock() else { assert false; return }
+        assert d3.message.sequence_number == 1
+        assert d3.lock_token > d2.lock_token
+        assert d3.delivery_count == 3
+    }
+}
+
+test "alice stale token cannot affect bob active lock after expiry" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue_with_id([42u8], .Some("order-1"))
+
+        let .Some(alice) = q.receive_peek_lock() else { assert false; return }
+        assert alice.delivery_count == 1
+        assert alice.locked_until_ns == 100
+
+        // Alice's lock expires; Bob receives the same message with a new token.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        let .Some(bob) = q.receive_peek_lock() else { assert false; return }
+        assert bob.message.sequence_number == alice.message.sequence_number
+        assert bob.lock_token != alice.lock_token
+        assert bob.lock_token > alice.lock_token
+        assert bob.delivery_count == 2
+        assert bob.locked_until_ns == 200
+
+        // Alice's late complete and abandon must both fail and leave Bob's lock intact.
+        assert q.complete(alice.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(alice.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.locked_len() == 1
+        assert q.active_len() == 0
+        assert q.total_len() == 1
+        assert q.receive_peek_lock().is_none()
+
+        // Bob completes cleanly and the message stays gone.
+        assert q.complete(bob.lock_token) is .Ok(())
+        assert q.is_empty()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 200 })
+        assert q.receive_peek_lock().is_none()
+    }
+}
+
+test "repeated complete and abandon fail cleanly without affecting newer deliveries" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([1u8])
+        q.enqueue([2u8])
+
+        // Unknown token before any delivery fails.
+        assert q.complete(999) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(999) is .Err(.UnknownOrStaleToken)
+
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert q.complete(d1.lock_token) is .Ok(())
+        // Repeated complete and abandon after completion.
+        assert q.complete(d1.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(d1.lock_token) is .Err(.UnknownOrStaleToken)
+
+        // Second message delivered under a fresh token; repeating d1 does not touch d2.
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 2
+        assert q.complete(d1.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(d1.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.locked_len() == 1
+
+        // Abandon d2, then repeat abandon/complete on d2 token after redelivery as d3.
+        assert q.abandon(d2.lock_token) is .Ok(())
+        assert q.abandon(d2.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.complete(d2.lock_token) is .Err(.UnknownOrStaleToken)
+
+        let .Some(d3) = q.receive_peek_lock() else { assert false; return }
+        assert d3.message.sequence_number == 2
+        assert d3.lock_token > d2.lock_token
+        assert d3.delivery_count == 2
+        assert q.complete(d2.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(d2.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.locked_len() == 1
+        assert q.complete(d3.lock_token) is .Ok(())
+        assert q.is_empty()
+    }
+}
+
+test "redelivery preserves sequence-number FIFO order relative to later messages" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_lock_duration(100)
+        q.enqueue([1u8])
+        q.enqueue([2u8])
+
+        // Lock message 1 at t=0 (expires at 100).
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.message.sequence_number == 1
+
+        // Lock message 2 at t=50 (expires at 150).
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == 2
+
+        // Enqueue message 3 at t=60 (available immediately).
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        q.enqueue([3u8])
+
+        // At t=100, message 1 expires while message 2 is still locked.
+        // Next delivery must be message 1 (seq 1 < seq 3), not message 3.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 40 })
+        let .Some(peeked) = q.peek() else { assert false; return }
+        assert peeked.sequence_number == 1
+
+        let .Some(d1_retry) = q.receive_peek_lock() else { assert false; return }
+        assert d1_retry.message.sequence_number == 1
+        assert d1_retry.lock_token > d2.lock_token
+        assert d1_retry.delivery_count == 2
+
+        // Message 2 is still locked until t=150, so next delivery is message 3.
+        let .Some(d3) = q.receive_peek_lock() else { assert false; return }
+        assert d3.message.sequence_number == 3
+        assert d3.delivery_count == 1
+
+        // Complete 1 and 3; advance to t=150 so message 2 expires and redelivers.
+        assert q.complete(d1_retry.lock_token) is .Ok(())
+        assert q.complete(d3.lock_token) is .Ok(())
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        let .Some(d2_retry) = q.receive_peek_lock() else { assert false; return }
+        assert d2_retry.message.sequence_number == 2
+        assert d2_retry.delivery_count == 2
+        assert q.complete(d2_retry.lock_token) is .Ok(())
+        assert q.is_empty()
     }
 }
