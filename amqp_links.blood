@@ -1,0 +1,2784 @@
+namespace servicebus_blood.amqp_links
+
+/// AMQP 1.0 link performative and outcome descriptors (OASIS Part 2.7 & 3.4).
+pub const DESC_ATTACH: u64 = 0x12
+pub const DESC_FLOW: u64 = 0x13
+pub const DESC_TRANSFER: u64 = 0x14
+pub const DESC_DISPOSITION: u64 = 0x15
+pub const DESC_DETACH: u64 = 0x16
+
+pub const DESC_ACCEPTED: u64 = 0x24
+pub const DESC_REJECTED: u64 = 0x25
+pub const DESC_RELEASED: u64 = 0x26
+pub const DESC_MODIFIED: u64 = 0x27
+
+pub const DESC_SOURCE: u64 = 0x28
+pub const DESC_TARGET: u64 = 0x29
+
+/// AMQP 1.0 message section descriptors (OASIS Part 3.2).
+pub const DESC_HEADER: u64 = 0x70
+pub const DESC_DELIVERY_ANNOTATIONS: u64 = 0x71
+pub const DESC_MESSAGE_ANNOTATIONS: u64 = 0x72
+pub const DESC_PROPERTIES: u64 = 0x73
+pub const DESC_APPLICATION_PROPERTIES: u64 = 0x74
+pub const DESC_DATA: u64 = 0x75
+pub const DESC_AMQP_SEQUENCE: u64 = 0x76
+pub const DESC_AMQP_VALUE: u64 = 0x77
+pub const DESC_FOOTER: u64 = 0x78
+
+/// AMQP 1.0 link roles (`Attach.role` and `Disposition.role`).
+pub const ROLE_SENDER: bool = false
+pub const ROLE_RECEIVER: bool = true
+
+/// AMQP 1.0 settlement modes.
+pub const SND_SETTLE_UNSETTLED: u8 = 0
+pub const SND_SETTLE_SETTLED: u8 = 1
+pub const SND_SETTLE_MIXED: u8 = 2
+pub const RCV_SETTLE_FIRST: u8 = 0
+pub const RCV_SETTLE_SECOND: u8 = 1
+
+/// Default maximum message body/payload size accepted or sent on a single-frame transfer.
+pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 65536
+/// Default link credit granted by the broker to incoming AMQP sender links.
+pub const DEFAULT_SENDER_CREDIT: u32 = 100
+/// Default low-water threshold below which the broker replenishes sender credit.
+pub const DEFAULT_SENDER_CREDIT_LOW_WATER: u32 = 25
+/// Default upper bound on simultaneous links per connection.
+pub const DEFAULT_MAX_LINKS_PER_CONNECTION: u64 = 64
+/// Default upper bound on unsettled deliveries per connection.
+pub const DEFAULT_MAX_UNSETTLED: u64 = 1024
+/// Upper bound on delivery IDs processed from a single ranged `Disposition`.
+pub const MAX_DISPOSITION_RANGE: u32 = 1024
+/// Length of the lock-token `delivery-tag` (matches 16-byte UUID/GUID format).
+pub const LOCK_TOKEN_TAG_LEN: u64 = 16
+
+/// Errors produced by link performative encoding/decoding, message decoding, and link state.
+@derive(Copy, Eq, Show)
+pub enum LinkError {
+    InvalidPerformative,
+    InvalidMessage,
+    InvalidState,
+    MessageTooLarge,
+    FragmentedTransferUnsupported,
+    TransferAborted,
+    UnknownLink,
+    UnknownAddress,
+    DispositionRangeTooLarge,
+    Codec(servicebus_blood.amqp_codec.CodecError),
+    Frame(servicebus_blood.amqp_transport.FrameError),
+}
+
+// =============================================================================
+// Link Terminus, Outcome & Performative Types (OASIS AMQP 1.0 Part 2.7)
+// =============================================================================
+
+/// AMQP `source` terminus composite type (descriptor `0x28`).
+@derive(Eq)
+pub struct Source {
+    pub address: Option<str> = .None,
+    pub durable: u32 = 0,
+    pub expiry_policy: Option<str> = .None,
+    pub timeout: u32 = 0,
+    pub dynamic: bool = false,
+}
+
+/// AMQP `target` terminus composite type (descriptor `0x29`).
+@derive(Eq)
+pub struct Target {
+    pub address: Option<str> = .None,
+    pub durable: u32 = 0,
+    pub expiry_policy: Option<str> = .None,
+    pub timeout: u32 = 0,
+    pub dynamic: bool = false,
+}
+
+/// AMQP delivery outcome composite types (`0x24`..`0x27`).
+@derive(Eq)
+pub enum DeliveryOutcome {
+    Accepted,
+    Rejected(Option<servicebus_blood.amqp_transport.AmqpErrorCondition>),
+    Released,
+    Modified { delivery_failed: bool, undeliverable_here: bool },
+}
+
+/// AMQP `attach` performative (descriptor `0x12`).
+@derive(Eq)
+pub struct Attach {
+    pub name: str,
+    pub handle: u32,
+    pub role: bool,
+    pub snd_settle_mode: u8 = SND_SETTLE_MIXED,
+    pub rcv_settle_mode: u8 = RCV_SETTLE_FIRST,
+    pub source: Option<Source> = .None,
+    pub target: Option<Target> = .None,
+    pub initial_delivery_count: Option<u32> = .None,
+    pub max_message_size: Option<u64> = .None,
+}
+
+/// AMQP `flow` performative (descriptor `0x13`).
+@derive(Copy, Eq)
+pub struct Flow {
+    pub next_incoming_id: Option<u32> = .None,
+    pub incoming_window: u32 = servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+    pub next_outgoing_id: u32 = 0,
+    pub outgoing_window: u32 = servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+    pub handle: Option<u32> = .None,
+    pub delivery_count: Option<u32> = .None,
+    pub link_credit: Option<u32> = .None,
+    pub available: Option<u32> = .None,
+    pub drain: bool = false,
+    pub echo: bool = false,
+}
+
+/// AMQP `transfer` performative (descriptor `0x14`) with trailing message payload bytes.
+@derive(Eq)
+pub struct Transfer {
+    pub handle: u32,
+    pub delivery_id: Option<u32> = .None,
+    pub delivery_tag: Option<Vec<u8>> = .None,
+    pub message_format: Option<u32> = .None,
+    pub settled: Option<bool> = .None,
+    pub more: bool = false,
+    pub rcv_settle_mode: Option<u8> = .None,
+    pub aborted: bool = false,
+    pub batchable: bool = false,
+    pub payload: Vec<u8> = [],
+}
+
+/// AMQP `disposition` performative (descriptor `0x15`).
+@derive(Eq)
+pub struct Disposition {
+    pub role: bool,
+    pub first: u32,
+    pub last: Option<u32> = .None,
+    pub settled: bool = false,
+    pub state: Option<DeliveryOutcome> = .None,
+    pub batchable: bool = false,
+}
+
+/// AMQP `detach` performative (descriptor `0x16`).
+@derive(Eq)
+pub struct Detach {
+    pub handle: u32,
+    pub closed: bool = false,
+    pub error: Option<servicebus_blood.amqp_transport.AmqpErrorCondition> = .None,
+}
+
+/// Typed AMQP link performative union.
+@derive(Eq)
+pub enum LinkPerformative {
+    Attach(Attach),
+    Flow(Flow),
+    Transfer(Transfer),
+    Disposition(Disposition),
+    Detach(Detach),
+}
+
+// =============================================================================
+// Performative & Outcome Encoding
+// =============================================================================
+
+pub fn encode_source(source: Source) -> servicebus_blood.amqp_codec.AmqpValue {
+    let addr_val: servicebus_blood.amqp_codec.AmqpValue = match source.address {
+        .None => .Null,
+        .Some(a) => .String(a.clone()),
+    }
+    let exp_val: servicebus_blood.amqp_codec.AmqpValue = match source.expiry_policy {
+        .None => .Null,
+        .Some(e) => .Symbol(e.clone()),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        move addr_val,
+        .UInt(source.durable),
+        move exp_val,
+        .UInt(source.timeout),
+        .Bool(source.dynamic),
+    ]
+    .Described(.ULong(DESC_SOURCE), .List(move fields))
+}
+
+pub fn encode_target(target: Target) -> servicebus_blood.amqp_codec.AmqpValue {
+    let addr_val: servicebus_blood.amqp_codec.AmqpValue = match target.address {
+        .None => .Null,
+        .Some(a) => .String(a.clone()),
+    }
+    let exp_val: servicebus_blood.amqp_codec.AmqpValue = match target.expiry_policy {
+        .None => .Null,
+        .Some(e) => .Symbol(e.clone()),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        move addr_val,
+        .UInt(target.durable),
+        move exp_val,
+        .UInt(target.timeout),
+        .Bool(target.dynamic),
+    ]
+    .Described(.ULong(DESC_TARGET), .List(move fields))
+}
+
+pub fn encode_outcome(outcome: DeliveryOutcome) -> servicebus_blood.amqp_codec.AmqpValue {
+    match outcome {
+        .Accepted => .Described(.ULong(DESC_ACCEPTED), .List([])),
+        .Rejected(err_opt) => {
+            let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match err_opt {
+                .None => [],
+                .Some(err) => [servicebus_blood.amqp_transport.encode_error_condition(err)],
+            }
+            .Described(.ULong(DESC_REJECTED), .List(move fields))
+        },
+        .Released => .Described(.ULong(DESC_RELEASED), .List([])),
+        .Modified { delivery_failed, undeliverable_here } => {
+            .Described(.ULong(DESC_MODIFIED), .List([
+                .Bool(delivery_failed),
+                .Bool(undeliverable_here),
+            ]))
+        },
+    }
+}
+
+pub fn encode_attach(attach: Attach) -> servicebus_blood.amqp_codec.AmqpValue {
+    let source_val: servicebus_blood.amqp_codec.AmqpValue = match attach.source {
+        .None => .Null,
+        .Some(s) => encode_source(s),
+    }
+    let target_val: servicebus_blood.amqp_codec.AmqpValue = match attach.target {
+        .None => .Null,
+        .Some(t) => encode_target(t),
+    }
+    let init_dc_val: servicebus_blood.amqp_codec.AmqpValue = match attach.initial_delivery_count {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let max_size_val: servicebus_blood.amqp_codec.AmqpValue = match attach.max_message_size {
+        .None => .Null,
+        .Some(n) => .ULong(n),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        .String(attach.name.clone()),
+        .UInt(attach.handle),
+        .Bool(attach.role),
+        .UByte(attach.snd_settle_mode),
+        .UByte(attach.rcv_settle_mode),
+        move source_val,
+        move target_val,
+        .Null, // unsettled
+        .Null, // incomplete-unsettled
+        move init_dc_val,
+        move max_size_val,
+    ]
+    .Described(.ULong(DESC_ATTACH), .List(move fields))
+}
+
+pub fn encode_flow(flow: Flow) -> servicebus_blood.amqp_codec.AmqpValue {
+    let next_in_val: servicebus_blood.amqp_codec.AmqpValue = match flow.next_incoming_id {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let handle_val: servicebus_blood.amqp_codec.AmqpValue = match flow.handle {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let dc_val: servicebus_blood.amqp_codec.AmqpValue = match flow.delivery_count {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let credit_val: servicebus_blood.amqp_codec.AmqpValue = match flow.link_credit {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let avail_val: servicebus_blood.amqp_codec.AmqpValue = match flow.available {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        move next_in_val,
+        .UInt(flow.incoming_window),
+        .UInt(flow.next_outgoing_id),
+        .UInt(flow.outgoing_window),
+        move handle_val,
+        move dc_val,
+        move credit_val,
+        move avail_val,
+        .Bool(flow.drain),
+        .Bool(flow.echo),
+    ]
+    .Described(.ULong(DESC_FLOW), .List(move fields))
+}
+
+pub fn encode_transfer_value(xfer: Transfer) -> servicebus_blood.amqp_codec.AmqpValue {
+    let did_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.delivery_id {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let tag_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.delivery_tag {
+        .None => .Null,
+        .Some(t) => .Binary(t.clone()),
+    }
+    let fmt_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.message_format {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let settled_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.settled {
+        .None => .Null,
+        .Some(b) => .Bool(b),
+    }
+    let rcv_mode_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.rcv_settle_mode {
+        .None => .Null,
+        .Some(m) => .UByte(m),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        .UInt(xfer.handle),
+        move did_val,
+        move tag_val,
+        move fmt_val,
+        move settled_val,
+        .Bool(xfer.more),
+        move rcv_mode_val,
+        .Null, // state
+        .Null, // resume
+        .Bool(xfer.aborted),
+        .Bool(xfer.batchable),
+    ]
+    .Described(.ULong(DESC_TRANSFER), .List(move fields))
+}
+
+pub fn encode_disposition(disp: Disposition) -> servicebus_blood.amqp_codec.AmqpValue {
+    let last_val: servicebus_blood.amqp_codec.AmqpValue = match disp.last {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let state_val: servicebus_blood.amqp_codec.AmqpValue = match disp.state {
+        .None => .Null,
+        .Some(s) => encode_outcome(s),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        .Bool(disp.role),
+        .UInt(disp.first),
+        move last_val,
+        .Bool(disp.settled),
+        move state_val,
+        .Bool(disp.batchable),
+    ]
+    .Described(.ULong(DESC_DISPOSITION), .List(move fields))
+}
+
+pub fn encode_detach(detach: Detach) -> servicebus_blood.amqp_codec.AmqpValue {
+    let err_val: servicebus_blood.amqp_codec.AmqpValue = match detach.error {
+        .None => .Null,
+        .Some(err) => servicebus_blood.amqp_transport.encode_error_condition(err),
+    }
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+        .UInt(detach.handle),
+        .Bool(detach.closed),
+        move err_val,
+    ]
+    .Described(.ULong(DESC_DETACH), .List(move fields))
+}
+
+/// Encodes a typed link performative into a framed AMQP byte vector.
+pub fn encode_link_frame(channel: u16, perf: LinkPerformative) -> Vec<u8> fails { LinkError } {
+    try {
+        match perf {
+            .Attach(a) => servicebus_blood.amqp_transport.encode_amqp_performative(channel, encode_attach(a), [])?,
+            .Flow(f) => servicebus_blood.amqp_transport.encode_amqp_performative(channel, encode_flow(f), [])?,
+            .Transfer(t) => {
+                let payload = t.payload.clone()
+                servicebus_blood.amqp_transport.encode_amqp_performative(channel, encode_transfer_value(t), payload)?
+            },
+            .Disposition(d) => servicebus_blood.amqp_transport.encode_amqp_performative(channel, encode_disposition(d), [])?,
+            .Detach(d) => servicebus_blood.amqp_transport.encode_amqp_performative(channel, encode_detach(d), [])?,
+        }
+    } catch {
+        err => { fail .Frame(err) },
+    }
+}
+
+// =============================================================================
+// Performative & Outcome Decoding
+// =============================================================================
+
+fn descriptor_code(desc: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { LinkError } {
+    match desc {
+        .ULong(n) => n,
+        .Symbol(name) => {
+            if name == "amqp:attach:list" { DESC_ATTACH }
+            else if name == "amqp:flow:list" { DESC_FLOW }
+            else if name == "amqp:transfer:list" { DESC_TRANSFER }
+            else if name == "amqp:disposition:list" { DESC_DISPOSITION }
+            else if name == "amqp:detach:list" { DESC_DETACH }
+            else if name == "amqp:accepted:list" { DESC_ACCEPTED }
+            else if name == "amqp:rejected:list" { DESC_REJECTED }
+            else if name == "amqp:released:list" { DESC_RELEASED }
+            else if name == "amqp:modified:list" { DESC_MODIFIED }
+            else if name == "amqp:source:list" { DESC_SOURCE }
+            else if name == "amqp:target:list" { DESC_TARGET }
+            else if name == "amqp:error:list" { servicebus_blood.amqp_transport.DESC_ERROR }
+            else { fail .InvalidPerformative }
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_str_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<str> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .String(s) => .Some(s.clone()),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn req_str_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> str fails { LinkError } {
+    if idx >= fields.len() { fail .InvalidPerformative }
+    match fields[idx] {
+        .String(s) => s.clone(),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_symbol_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<str> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .Symbol(s) => .Some(s.clone()),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_bool_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<bool> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .Bool(b) => .Some(b),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn req_bool_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> bool fails { LinkError } {
+    if idx >= fields.len() { fail .InvalidPerformative }
+    match fields[idx] {
+        .Bool(b) => b,
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_ubyte_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<u8> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .UByte(n) => .Some(n),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_uint_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<u32> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .UInt(n) => .Some(n),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn req_uint_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> u32 fails { LinkError } {
+    if idx >= fields.len() { fail .InvalidPerformative }
+    match fields[idx] {
+        .UInt(n) => n,
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_ulong_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<u64> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .ULong(n) => .Some(n),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn opt_binary_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<Vec<u8>> fails { LinkError } {
+    if idx >= fields.len() { return .None }
+    match fields[idx] {
+        .Null => .None,
+        .Binary(b) => .Some(b.clone()),
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+fn decode_error_value(
+    val: servicebus_blood.amqp_codec.AmqpValue,
+) -> Option<servicebus_blood.amqp_transport.AmqpErrorCondition> fails { LinkError } {
+    match val {
+        .Null => .None,
+        .Described(desc, body) => {
+            if descriptor_code(desc)? != servicebus_blood.amqp_transport.DESC_ERROR {
+                fail .InvalidPerformative
+            }
+            let .List(fields) = body else { fail .InvalidPerformative }
+            if fields.is_empty() { fail .InvalidPerformative }
+            let condition = match fields[0] {
+                .Symbol(s) => s.clone(),
+                _ => { fail .InvalidPerformative },
+            }
+            let description = opt_str_field(fields, 1)?
+            .Some(servicebus_blood.amqp_transport.AmqpErrorCondition { condition, description })
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+pub fn decode_source_value(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<Source> fails { LinkError } {
+    match val {
+        .Null => .None,
+        .Described(desc, body) => {
+            if descriptor_code(desc)? != DESC_SOURCE { fail .InvalidPerformative }
+            let .List(fields) = body else { fail .InvalidPerformative }
+            .Some(Source {
+                address: opt_str_field(fields, 0)?,
+                durable: opt_uint_field(fields, 1)? ?? 0u32,
+                expiry_policy: opt_symbol_field(fields, 2)?,
+                timeout: opt_uint_field(fields, 3)? ?? 0u32,
+                dynamic: opt_bool_field(fields, 4)? ?? false,
+            })
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+pub fn decode_target_value(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<Target> fails { LinkError } {
+    match val {
+        .Null => .None,
+        .Described(desc, body) => {
+            if descriptor_code(desc)? != DESC_TARGET { fail .InvalidPerformative }
+            let .List(fields) = body else { fail .InvalidPerformative }
+            .Some(Target {
+                address: opt_str_field(fields, 0)?,
+                durable: opt_uint_field(fields, 1)? ?? 0u32,
+                expiry_policy: opt_symbol_field(fields, 2)?,
+                timeout: opt_uint_field(fields, 3)? ?? 0u32,
+                dynamic: opt_bool_field(fields, 4)? ?? false,
+            })
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+pub fn decode_outcome_value(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<DeliveryOutcome> fails { LinkError } {
+    match val {
+        .Null => .None,
+        .Described(desc, body) => {
+            let code = descriptor_code(desc)?
+            let .List(fields) = body else { fail .InvalidPerformative }
+            if code == DESC_ACCEPTED {
+                .Some(.Accepted)
+            } else if code == DESC_RELEASED {
+                .Some(.Released)
+            } else if code == DESC_REJECTED {
+                let err: Option<servicebus_blood.amqp_transport.AmqpErrorCondition> =
+                    if fields.is_empty() { .None } else { decode_error_value(fields[0].clone())? }
+                .Some(.Rejected(err))
+            } else if code == DESC_MODIFIED {
+                let delivery_failed = opt_bool_field(fields, 0)? ?? false
+                let undeliverable_here = opt_bool_field(fields, 1)? ?? false
+                .Some(.Modified { delivery_failed, undeliverable_here })
+            } else {
+                fail .InvalidPerformative
+            }
+        },
+        _ => { fail .InvalidPerformative },
+    }
+}
+
+pub fn decode_attach(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Attach fails { LinkError } {
+    let name = req_str_field(fields, 0)?
+    let handle = req_uint_field(fields, 1)?
+    let role = req_bool_field(fields, 2)?
+    let snd_settle_mode = opt_ubyte_field(fields, 3)? ?? SND_SETTLE_MIXED
+    let rcv_settle_mode = opt_ubyte_field(fields, 4)? ?? RCV_SETTLE_FIRST
+    let source: Option<Source> = if fields.len() > 5 { decode_source_value(fields[5].clone())? } else { .None }
+    let target: Option<Target> = if fields.len() > 6 { decode_target_value(fields[6].clone())? } else { .None }
+    let initial_delivery_count = opt_uint_field(fields, 9)?
+    let max_message_size = opt_ulong_field(fields, 10)?
+    Attach {
+        name,
+        handle,
+        role,
+        snd_settle_mode,
+        rcv_settle_mode,
+        source,
+        target,
+        initial_delivery_count,
+        max_message_size,
+    }
+}
+
+pub fn decode_flow(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Flow fails { LinkError } {
+    let next_incoming_id = opt_uint_field(fields, 0)?
+    let incoming_window = req_uint_field(fields, 1)?
+    let next_outgoing_id = req_uint_field(fields, 2)?
+    let outgoing_window = req_uint_field(fields, 3)?
+    let handle = opt_uint_field(fields, 4)?
+    let delivery_count = opt_uint_field(fields, 5)?
+    let link_credit = opt_uint_field(fields, 6)?
+    let available = opt_uint_field(fields, 7)?
+    let drain = opt_bool_field(fields, 8)? ?? false
+    let echo = opt_bool_field(fields, 9)? ?? false
+    Flow {
+        next_incoming_id,
+        incoming_window,
+        next_outgoing_id,
+        outgoing_window,
+        handle,
+        delivery_count,
+        link_credit,
+        available,
+        drain,
+        echo,
+    }
+}
+
+pub fn decode_transfer(
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+    move payload: Vec<u8>,
+) -> Transfer fails { LinkError } {
+    let handle = req_uint_field(fields, 0)?
+    let delivery_id = opt_uint_field(fields, 1)?
+    let delivery_tag = opt_binary_field(fields, 2)?
+    let message_format = opt_uint_field(fields, 3)?
+    let settled = opt_bool_field(fields, 4)?
+    let more = opt_bool_field(fields, 5)? ?? false
+    let rcv_settle_mode = opt_ubyte_field(fields, 6)?
+    let aborted = opt_bool_field(fields, 9)? ?? false
+    let batchable = opt_bool_field(fields, 10)? ?? false
+    Transfer {
+        handle,
+        delivery_id,
+        delivery_tag,
+        message_format,
+        settled,
+        more,
+        rcv_settle_mode,
+        aborted,
+        batchable,
+        payload: move payload,
+    }
+}
+
+pub fn decode_disposition(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Disposition fails { LinkError } {
+    let role = req_bool_field(fields, 0)?
+    let first = req_uint_field(fields, 1)?
+    let last = opt_uint_field(fields, 2)?
+    let settled = opt_bool_field(fields, 3)? ?? false
+    let state: Option<DeliveryOutcome> = if fields.len() > 4 { decode_outcome_value(fields[4].clone())? } else { .None }
+    let batchable = opt_bool_field(fields, 5)? ?? false
+    Disposition { role, first, last, settled, state, batchable }
+}
+
+pub fn decode_detach(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> Detach fails { LinkError } {
+    let handle = req_uint_field(fields, 0)?
+    let closed = opt_bool_field(fields, 1)? ?? false
+    let error: Option<servicebus_blood.amqp_transport.AmqpErrorCondition> =
+        if fields.len() > 2 { decode_error_value(fields[2].clone())? } else { .None }
+    Detach { handle, closed, error }
+}
+
+/// Decodes a link performative from the descriptor, value, and trailing payload
+/// returned by `amqp_transport.decode_performative` (`Performative.Other`).
+pub fn decode_link_other(
+    descriptor: u64,
+    value: servicebus_blood.amqp_codec.AmqpValue,
+    move payload: Vec<u8>,
+) -> Option<LinkPerformative> fails { LinkError } {
+    let .List(fields) = value else {
+        if descriptor == DESC_ATTACH || descriptor == DESC_FLOW || descriptor == DESC_TRANSFER
+            || descriptor == DESC_DISPOSITION || descriptor == DESC_DETACH
+        {
+            fail .InvalidPerformative
+        }
+        return .None
+    }
+    if descriptor == DESC_ATTACH {
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Some(.Attach(decode_attach(fields)?))
+    } else if descriptor == DESC_FLOW {
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Some(.Flow(decode_flow(fields)?))
+    } else if descriptor == DESC_TRANSFER {
+        .Some(.Transfer(decode_transfer(fields, move payload)?))
+    } else if descriptor == DESC_DISPOSITION {
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Some(.Disposition(decode_disposition(fields)?))
+    } else if descriptor == DESC_DETACH {
+        if !payload.is_empty() { fail .InvalidPerformative }
+        .Some(.Detach(decode_detach(fields)?))
+    } else {
+        .None
+    }
+}
+
+/// Decodes a raw AMQP frame body directly into a `LinkPerformative`.
+pub fn decode_link_body(
+    body: [u8],
+    limits: servicebus_blood.amqp_codec.DecodeLimits,
+) -> LinkPerformative fails { LinkError } {
+    let (value, payload) = try {
+        servicebus_blood.amqp_transport.decode_amqp_performative(body, limits)?
+    } catch {
+        err => { fail .Frame(err) },
+    }
+    let .Described(desc, inner) = move value else { fail .InvalidPerformative }
+    let code = descriptor_code(desc)?
+    match decode_link_other(code, inner, move payload)? {
+        .Some(perf) => perf,
+        .None => { fail .InvalidPerformative },
+    }
+}
+
+// =============================================================================
+// Lock Token Delivery Tag & Service Bus Message Encoding / Decoding
+// =============================================================================
+
+/// Encodes a monotonic `u64` lock token into a deterministic 16-byte GUID-sized `delivery-tag`.
+/// Layout: ASCII `"SBLK"` (`53 42 4c 4b`) + `00 00 00 00` + big-endian `lock_token`.
+pub fn encode_lock_token_tag(lock_token: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(LOCK_TOKEN_TAG_LEN)
+    out.push_byte(0x53)
+    out.push_byte(0x42)
+    out.push_byte(0x4c)
+    out.push_byte(0x4b)
+    out.push_u32_be(0)
+    out.push_u64_be(lock_token)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a 16-byte `delivery-tag` produced by `encode_lock_token_tag`.
+pub fn decode_lock_token_tag(tag: [u8]) -> Option<u64> {
+    if tag.len() != LOCK_TOKEN_TAG_LEN { return .None }
+    if tag[0] != 0x53 || tag[1] != 0x42 || tag[2] != 0x4c || tag[3] != 0x4b {
+        return .None
+    }
+    if tag[4] != 0 || tag[5] != 0 || tag[6] != 0 || tag[7] != 0 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 8..16 {
+        val = (val << 8) | tag[i].to_u64()
+    }
+    .Some(val)
+}
+
+/// Decoded payload extracted from an incoming AMQP message.
+@derive(Eq)
+pub struct DecodedMessage {
+    pub body: Vec<u8>,
+    pub message_id: Option<str>,
+    pub prior_delivery_count: u32,
+    pub locked_until_ms: Option<i64>,
+    pub sequence_number: Option<i64>,
+}
+
+fn section_code_from_descriptor(desc: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { LinkError } {
+    match desc {
+        .ULong(n) => n,
+        .Symbol(name) => {
+            if name == "amqp:header:list" { DESC_HEADER }
+            else if name == "amqp:delivery-annotations:map" { DESC_DELIVERY_ANNOTATIONS }
+            else if name == "amqp:message-annotations:map" { DESC_MESSAGE_ANNOTATIONS }
+            else if name == "amqp:properties:list" { DESC_PROPERTIES }
+            else if name == "amqp:application-properties:map" { DESC_APPLICATION_PROPERTIES }
+            else if name == "amqp:data:binary" { DESC_DATA }
+            else if name == "amqp:amqp-sequence:list" { DESC_AMQP_SEQUENCE }
+            else if name == "amqp:amqp-value:*" { DESC_AMQP_VALUE }
+            else if name == "amqp:footer:map" { DESC_FOOTER }
+            else { fail .InvalidMessage }
+        },
+        _ => { fail .InvalidMessage },
+    }
+}
+
+/// Decodes an incoming AMQP 1.0 message, supporting all standard sections (`0x70`..`0x78`),
+/// extracting `Data` binary bytes, optional `Properties.message-id`, and broker annotations.
+pub fn decode_incoming_message(
+    move payload: Vec<u8>,
+    limits: servicebus_blood.amqp_codec.DecodeLimits,
+) -> DecodedMessage fails { LinkError } {
+    let decoder = try {
+        servicebus_blood.amqp_codec.Decoder.new(move payload, limits)?
+    } catch {
+        err => { fail .Codec(err) },
+    }
+    let body = Vec.new<u8>()
+    let saw_data = false
+    let saw_value = false
+    let message_id: Option<str> = .None
+    let prior_delivery_count: u32 = 0
+    let locked_until_ms: Option<i64> = .None
+    let sequence_number: Option<i64> = .None
+    let prev_code: u64 = 0
+
+    while decoder.remaining() > 0 {
+        let item = try {
+            decoder.check_elements(1)?
+            decoder.elements = decoder.elements + 1
+            servicebus_blood.amqp_codec.decode_inner(mut decoder, 0)?
+        } catch {
+            err => { fail .Codec(err) },
+        }
+        let .Described(desc, inner) = move item else { fail .InvalidMessage }
+        let code = section_code_from_descriptor(desc)?
+        if code < DESC_HEADER || code > DESC_FOOTER { fail .InvalidMessage }
+        if code < prev_code || (code == prev_code && code != DESC_DATA && code != DESC_AMQP_SEQUENCE) {
+            fail .InvalidMessage
+        }
+        if prev_code == DESC_DATA && code == DESC_AMQP_VALUE { fail .InvalidMessage }
+        prev_code = code
+
+        if code == DESC_HEADER {
+            let .List(fields) = move inner else { fail .InvalidMessage }
+            if fields.len() > 4 {
+                match fields[4] {
+                    .Null => {},
+                    .UInt(n) => { prior_delivery_count = n },
+                    _ => { fail .InvalidMessage },
+                }
+            }
+        } else if code == DESC_MESSAGE_ANNOTATIONS {
+            let .Map(entries) = move inner else { fail .InvalidMessage }
+            let idx: u64 = 0
+            while idx + 1 < entries.len() {
+                match entries[idx] {
+                    .Symbol(key) => {
+                        if key == "x-opt-locked-until" {
+                            match entries[idx + 1] {
+                                .Timestamp(ts) => { locked_until_ms = .Some(ts) },
+                                _ => {},
+                            }
+                        } else if key == "x-opt-sequence-number" {
+                            match entries[idx + 1] {
+                                .Long(seq) => { sequence_number = .Some(seq) },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                idx = idx + 2
+            }
+        } else if code == DESC_PROPERTIES {
+            let .List(fields) = move inner else { fail .InvalidMessage }
+            if !fields.is_empty() {
+                match fields[0] {
+                    .Null => { message_id = .None },
+                    .String(s) => { message_id = .Some(s.clone()) },
+                    _ => { fail .InvalidMessage },
+                }
+            }
+        } else if code == DESC_DATA {
+            let .Binary(bytes) = move inner else { fail .InvalidMessage }
+            saw_data = true
+            for b in bytes { body.push(b) }
+        } else if code == DESC_AMQP_VALUE {
+            if saw_data { fail .InvalidMessage }
+            match inner {
+                .Binary(bytes) => {
+                    saw_value = true
+                    for b in bytes { body.push(b) }
+                },
+                _ => { fail .InvalidMessage },
+            }
+        } else if code == DESC_DELIVERY_ANNOTATIONS || code == DESC_APPLICATION_PROPERTIES || code == DESC_FOOTER {
+            if !(inner is .Map(_)) { fail .InvalidMessage }
+        } else if code == DESC_AMQP_SEQUENCE {
+            if !(inner is .List(_)) { fail .InvalidMessage }
+        }
+    }
+
+    if !saw_data && !saw_value { fail .InvalidMessage }
+    DecodedMessage {
+        body: move body,
+        message_id,
+        prior_delivery_count,
+        locked_until_ms,
+        sequence_number,
+    }
+}
+
+/// Computes Unix-epoch milliseconds corresponding to a monotonic `locked_until_ns` deadline.
+pub fn locked_until_wall_ms(locked_until_ns: u64) -> i64 needs { std.sys.Clock } {
+    let now_mono = std.sys.Clock.now()
+    let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000
+    let remaining_ms = if locked_until_ns > now_mono {
+        ((locked_until_ns - now_mono) / 1_000_000).to_i64()
+    } else {
+        0i64
+    }
+    now_wall_ms + remaining_ms
+}
+
+/// Encodes a `LockedDelivery` as an AMQP 1.0 message ready for `Azure.Messaging.ServiceBus`:
+/// - `Header (0x70)` with `delivery-count = delivery.delivery_count - 1`
+/// - `MessageAnnotations (0x72)` with `x-opt-locked-until` (Timestamp ms) and `x-opt-sequence-number` (Long)
+/// - `Properties (0x73)` with `message-id` when present
+/// - `Data (0x75)` with the exact binary body bytes
+pub fn encode_servicebus_message(
+    delivery: servicebus_blood.LockedDelivery,
+    locked_until_ms: i64,
+) -> Vec<u8> fails { LinkError } {
+    let out = std.bytes.Bytes.new()
+    let prior_attempts: u32 = if delivery.delivery_count > 0 {
+        (delivery.delivery_count - 1).to_u32()
+    } else {
+        0u32
+    }
+    try {
+        // Header (0x70): [durable, priority, ttl, first-acquirer, delivery-count]
+        let header = servicebus_blood.amqp_codec.AmqpValue.Described(
+            .ULong(DESC_HEADER),
+            .List([.Null, .Null, .Null, .Null, .UInt(prior_attempts)]),
+        )
+        servicebus_blood.amqp_codec.encode_primitive(header, mut out)?
+
+        // MessageAnnotations (0x72)
+        let annotations = servicebus_blood.amqp_codec.AmqpValue.Described(
+            .ULong(DESC_MESSAGE_ANNOTATIONS),
+            .Map([
+                .Symbol("x-opt-locked-until"),
+                .Timestamp(locked_until_ms),
+                .Symbol("x-opt-sequence-number"),
+                .Long(delivery.message.sequence_number.to_i64()),
+            ]),
+        )
+        servicebus_blood.amqp_codec.encode_primitive(annotations, mut out)?
+
+        // Properties (0x73) when message-id is present
+        if delivery.message.message_id is .Some(mid) {
+            let props = servicebus_blood.amqp_codec.AmqpValue.Described(
+                .ULong(DESC_PROPERTIES),
+                .List([.String(mid.clone())]),
+            )
+            servicebus_blood.amqp_codec.encode_primitive(props, mut out)?
+        }
+
+        // Data (0x75)
+        let data = servicebus_blood.amqp_codec.AmqpValue.Described(
+            .ULong(DESC_DATA),
+            .Binary(delivery.message.body.clone()),
+        )
+        servicebus_blood.amqp_codec.encode_primitive(data, mut out)?
+    } catch {
+        err => { fail .Codec(err) },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a simple AMQP message containing optional `Properties.message-id` and a binary `Data` body.
+pub fn encode_simple_data_message(
+    body: [u8],
+    message_id: Option<str>,
+) -> Vec<u8> fails { LinkError } {
+    let sections = Vec.new<servicebus_blood.amqp_codec.MessageSection>()
+    if message_id is .Some(mid) {
+        sections.push(.Properties(.List([.String(mid.clone())])))
+    }
+    sections.push(.Data(body.to_vec()))
+    try {
+        servicebus_blood.amqp_codec.encode_message(sections)?
+    } catch {
+        err => { fail .Codec(err) },
+    }
+}
+
+// =============================================================================
+// Queue-backed Link Engine (Reusable for #11 Full Broker)
+// =============================================================================
+
+/// Configuration for `LinkSession` and `serve_queue_listener`.
+pub struct LinkBrokerConfig {
+    pub queue_name: str = "orders",
+    pub max_message_size: u64 = DEFAULT_MAX_MESSAGE_SIZE,
+    pub sender_link_credit: u32 = DEFAULT_SENDER_CREDIT,
+    pub sender_credit_low_water: u32 = DEFAULT_SENDER_CREDIT_LOW_WATER,
+    pub max_links_per_connection: u64 = DEFAULT_MAX_LINKS_PER_CONNECTION,
+    pub max_unsettled: u64 = DEFAULT_MAX_UNSETTLED,
+}
+
+/// Outcome of applying an AMQP `Disposition` to a `Queue` lock.
+@derive(Copy, Eq, Show)
+pub enum SettlementStatus {
+    Applied,
+    LockExpired,
+    UnknownOrStale,
+}
+
+/// Record emitted for each processed `Disposition` entry.
+@derive(Copy, Eq, Show)
+pub struct SettlementEvent {
+    pub channel: u16,
+    pub delivery_id: u32,
+    pub lock_token: u64,
+    pub status: SettlementStatus,
+}
+
+/// Result returned from processing a single link performative or frame.
+@derive(Eq)
+pub struct LinkStepResult {
+    pub frames: Vec<Vec<u8>>,
+    pub settlements: Vec<SettlementEvent>,
+    pub close_after: bool,
+}
+
+struct SenderLinkState {
+    channel: u16,
+    handle: u32,
+    name: str,
+    delivery_count: u32,
+    link_credit: u32,
+}
+
+struct ReceiverLinkState {
+    channel: u16,
+    handle: u32,
+    name: str,
+    delivery_count: u32,
+    link_credit: u32,
+    snd_settle_mode: u8,
+    rcv_settle_mode: u8,
+}
+
+@derive(Copy, Eq)
+struct SessionSeqState {
+    next_incoming_id: u32,
+    next_outgoing_id: u32,
+    incoming_window: u32,
+    outgoing_window: u32,
+}
+
+/// Tracks an unsettled outgoing delivery mapped from `(channel, delivery_id)` to a queue `lock_token`.
+@derive(Eq)
+pub struct UnsettledDelivery {
+    pub channel: u16,
+    pub handle: u32,
+    pub delivery_id: u32,
+    pub lock_token: u64,
+    pub delivery_tag: Vec<u8>,
+    pub sequence_number: u64,
+    pub locked_until_ns: u64,
+}
+
+fn link_key(channel: u16, handle: u32) -> u64 {
+    (channel.to_u64() << 32) | handle.to_u64()
+}
+
+fn delivery_key(channel: u16, delivery_id: u32) -> u64 {
+    (channel.to_u64() << 32) | delivery_id.to_u64()
+}
+
+/// Per-connection AMQP link state machine connecting sender and receiver links
+/// for a single named queue to `servicebus_blood.Queue`.
+pub struct LinkSession {
+    pub config: LinkBrokerConfig,
+    pub max_frame_size: u32,
+    priv sessions: Map<u16, SessionSeqState>,
+    priv senders: Map<u64, SenderLinkState>,
+    priv receivers: Map<u64, ReceiverLinkState>,
+    priv unsettled: Map<u64, UnsettledDelivery>,
+}
+
+pub fn LinkSession.new(config: LinkBrokerConfig) -> LinkSession {
+    LinkSession {
+        config: config.clone(),
+        max_frame_size: servicebus_blood.amqp_transport.DEFAULT_MAX_FRAME_SIZE,
+        sessions: Map.new<u16, SessionSeqState>(),
+        senders: Map.new<u64, SenderLinkState>(),
+        receivers: Map.new<u64, ReceiverLinkState>(),
+        unsettled: Map.new<u64, UnsettledDelivery>(),
+    }
+}
+
+pub fn LinkSession.set_max_frame_size(mut s: LinkSession, max_frame_size: u32) {
+    s.max_frame_size = max_frame_size
+}
+
+pub fn LinkSession.unsettled_count(s: LinkSession) -> u64 {
+    s.unsettled.len()
+}
+
+pub fn LinkSession.receiver_credit(s: LinkSession, channel: u16, handle: u32) -> Option<u32> {
+    match s.receivers.get_view(link_key(channel, handle)) {
+        .Some(r) => .Some(r.link_credit),
+        .None => .None,
+    }
+}
+
+pub fn LinkSession.receiver_delivery_count(s: LinkSession, channel: u16, handle: u32) -> Option<u32> {
+    match s.receivers.get_view(link_key(channel, handle)) {
+        .Some(r) => .Some(r.delivery_count),
+        .None => .None,
+    }
+}
+
+pub fn LinkSession.lookup_unsettled(s: LinkSession, channel: u16, delivery_id: u32) -> Option<UnsettledDelivery> {
+    s.unsettled.get_cloned(delivery_key(channel, delivery_id))
+}
+
+fn LinkSession.ensure_session(mut s: LinkSession, channel: u16) -> SessionSeqState {
+    match s.sessions.get_cloned(channel) {
+        .Some(st) => st,
+        .None => {
+            let st = SessionSeqState {
+                next_incoming_id: 0,
+                next_outgoing_id: 0,
+                incoming_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+                outgoing_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+            }
+            s.sessions.insert(channel, st)
+            st
+        },
+    }
+}
+
+fn LinkSession.release_unsettled_matching(
+    mut s: LinkSession,
+    channel_filter: Option<u16>,
+    handle_filter: Option<u32>,
+    mut q: servicebus_blood.Queue,
+) -> u64 needs { std.sys.Clock } {
+    let keys = s.unsettled.keys()
+    let released: u64 = 0
+    for key in keys {
+        let should_release = match s.unsettled.get_view(key) {
+            .Some(entry) => {
+                let ch_ok = match channel_filter {
+                    .None => true,
+                    .Some(ch) => entry.channel == ch,
+                }
+                let h_ok = match handle_filter {
+                    .None => true,
+                    .Some(h) => entry.handle == h,
+                }
+                ch_ok && h_ok
+            },
+            .None => false,
+        }
+        if should_release {
+            if s.unsettled.remove(key) is .Some(entry) {
+                let _ = q.abandon(entry.lock_token)
+                released = released + 1
+            }
+        }
+    }
+    released
+}
+
+/// Releases (abandons) all unsettled deliveries held on `channel` (e.g. on `End`).
+pub fn LinkSession.release_channel(
+    mut s: LinkSession,
+    channel: u16,
+    mut q: servicebus_blood.Queue,
+) -> u64 needs { std.sys.Clock } {
+    let count = s.release_unsettled_matching(.Some(channel), .None, mut q)
+    let sender_keys = s.senders.keys()
+    for k in sender_keys {
+        let drop_it = match s.senders.get_view(k) {
+            .Some(st) => st.channel == channel,
+            .None => false,
+        }
+        if drop_it {
+            let _ = s.senders.remove(k)
+        }
+    }
+    let recv_keys = s.receivers.keys()
+    for k in recv_keys {
+        let drop_it = match s.receivers.get_view(k) {
+            .Some(st) => st.channel == channel,
+            .None => false,
+        }
+        if drop_it {
+            let _ = s.receivers.remove(k)
+        }
+    }
+    let _ = s.sessions.remove(channel)
+    count
+}
+
+/// Releases (abandons) all unsettled deliveries held across the entire connection
+/// (e.g. on `Close` or abrupt TCP disconnect).
+pub fn LinkSession.release_all_unsettled(
+    mut s: LinkSession,
+    mut q: servicebus_blood.Queue,
+) -> u64 needs { std.sys.Clock } {
+    let count = s.release_unsettled_matching(.None, .None, mut q)
+    s.senders = Map.new<u64, SenderLinkState>()
+    s.receivers = Map.new<u64, ReceiverLinkState>()
+    s.sessions = Map.new<u16, SessionSeqState>()
+    count
+}
+
+fn LinkSession.build_flow_frame(
+    s: LinkSession,
+    channel: u16,
+    handle: u32,
+    delivery_count: u32,
+    link_credit: u32,
+    echo: bool,
+) -> Vec<u8> fails { LinkError } {
+    let seq = match s.sessions.get_view(channel) {
+        .Some(st) => SessionSeqState {
+            next_incoming_id: st.next_incoming_id,
+            next_outgoing_id: st.next_outgoing_id,
+            incoming_window: st.incoming_window,
+            outgoing_window: st.outgoing_window,
+        },
+        .None => SessionSeqState {
+            next_incoming_id: 0,
+            next_outgoing_id: 0,
+            incoming_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+            outgoing_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+        },
+    }
+    encode_link_frame(channel, .Flow(Flow {
+        next_incoming_id: .Some(seq.next_incoming_id),
+        incoming_window: seq.incoming_window,
+        next_outgoing_id: seq.next_outgoing_id,
+        outgoing_window: seq.outgoing_window,
+        handle: .Some(handle),
+        delivery_count: .Some(delivery_count),
+        link_credit: .Some(link_credit),
+        available: .None,
+        drain: false,
+        echo,
+    }))?
+}
+
+fn LinkSession.detach_with_error(
+    channel: u16,
+    handle: u32,
+    condition: str,
+    description: str,
+) -> Vec<u8> fails { LinkError } {
+    encode_link_frame(channel, .Detach(Detach {
+        handle,
+        closed: true,
+        error: .Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: condition.clone(),
+            description: .Some(description.clone()),
+        }),
+    }))?
+}
+
+/// Pumps up to available `link_credit` for every attached receiver link,
+/// emitting one single-frame `Transfer` per locked delivery.
+pub fn LinkSession.pump_outgoing(
+    mut s: LinkSession,
+    mut q: servicebus_blood.Queue,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { LinkError } {
+    let out = Vec.new<Vec<u8>>()
+    let keys = s.receivers.keys()
+    for key in keys {
+        while s.unsettled.len() < s.config.max_unsettled {
+            let .Some(r) = s.receivers.get_cloned(key) else { break }
+            if r.link_credit == 0 { break }
+            let .Some(delivery) = q.receive_peek_lock() else { break }
+            let locked_until_ms = locked_until_wall_ms(delivery.locked_until_ns)
+            let payload = match try encode_servicebus_message(delivery, locked_until_ms) {
+                .Ok(bytes) => bytes,
+                .Err(err) => {
+                    let _ = q.abandon(delivery.lock_token)
+                    fail err
+                },
+            }
+            if payload.len() > s.config.max_message_size {
+                let _ = q.abandon(delivery.lock_token)
+                let _ = s.receivers.remove(key)
+                out.push(LinkSession.detach_with_error(
+                    r.channel,
+                    r.handle,
+                    "amqp:link:message-size-exceeded",
+                    "encoded message exceeds max_message_size",
+                )?)
+                break
+            }
+            let seq = s.ensure_session(r.channel)
+            let delivery_id = seq.next_outgoing_id
+            let tag = encode_lock_token_tag(delivery.lock_token)
+            let xfer = Transfer {
+                handle: r.handle,
+                delivery_id: .Some(delivery_id),
+                delivery_tag: .Some(tag.clone()),
+                message_format: .Some(0),
+                settled: .Some(false),
+                more: false,
+                rcv_settle_mode: .None,
+                aborted: false,
+                batchable: false,
+                payload: move payload,
+            }
+            let frame = match try encode_link_frame(r.channel, .Transfer(move xfer)) {
+                .Ok(bytes) => bytes,
+                .Err(err) => {
+                    let _ = q.abandon(delivery.lock_token)
+                    fail err
+                },
+            }
+            if frame.len() > s.max_frame_size.to_u64() {
+                let _ = q.abandon(delivery.lock_token)
+                let _ = s.receivers.remove(key)
+                out.push(LinkSession.detach_with_error(
+                    r.channel,
+                    r.handle,
+                    "amqp:link:message-size-exceeded",
+                    "single-frame transfer exceeds negotiated max_frame_size",
+                )?)
+                break
+            }
+            s.sessions.insert(r.channel, SessionSeqState {
+                next_incoming_id: seq.next_incoming_id,
+                next_outgoing_id: delivery_id.wrapping_add(1),
+                incoming_window: seq.incoming_window,
+                outgoing_window: seq.outgoing_window,
+            })
+            s.receivers.insert(key, ReceiverLinkState {
+                channel: r.channel,
+                handle: r.handle,
+                name: r.name,
+                delivery_count: r.delivery_count.wrapping_add(1),
+                link_credit: r.link_credit - 1,
+                snd_settle_mode: r.snd_settle_mode,
+                rcv_settle_mode: r.rcv_settle_mode,
+            })
+            s.unsettled.insert(delivery_key(r.channel, delivery_id), UnsettledDelivery {
+                channel: r.channel,
+                handle: r.handle,
+                delivery_id,
+                lock_token: delivery.lock_token,
+                delivery_tag: move tag,
+                sequence_number: delivery.message.sequence_number,
+                locked_until_ns: delivery.locked_until_ns,
+            })
+            out.push(move frame)
+        }
+    }
+    out
+}
+
+fn LinkSession.handle_attach(
+    mut s: LinkSession,
+    channel: u16,
+    attach: Attach,
+) -> Vec<Vec<u8>> fails { LinkError } {
+    let out = Vec.new<Vec<u8>>()
+    let _ = s.ensure_session(channel)
+    let key = link_key(channel, attach.handle)
+    if s.senders.contains(key) || s.receivers.contains(key) {
+        fail .InvalidState
+    }
+    if s.senders.len() + s.receivers.len() >= s.config.max_links_per_connection {
+        let reply = Attach {
+            name: attach.name.clone(),
+            handle: attach.handle,
+            role: !attach.role,
+            snd_settle_mode: attach.snd_settle_mode,
+            rcv_settle_mode: attach.rcv_settle_mode,
+            source: .None,
+            target: .None,
+            initial_delivery_count: if attach.role { .Some(0) } else { .None },
+            max_message_size: .Some(s.config.max_message_size),
+        }
+        out.push(encode_link_frame(channel, .Attach(move reply))?)
+        out.push(LinkSession.detach_with_error(
+            channel,
+            attach.handle,
+            "amqp:resource-limit-exceeded",
+            "max_links_per_connection reached",
+        )?)
+        return out
+    }
+
+    if attach.role == ROLE_SENDER {
+        // Peer is sender -> broker is receiver on Target.address
+        let addr_ok = match attach.target {
+            .Some(t) => match t.address {
+                .Some(a) => a == s.config.queue_name,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !addr_ok {
+            let reply = Attach {
+                name: attach.name.clone(),
+                handle: attach.handle,
+                role: ROLE_RECEIVER,
+                snd_settle_mode: attach.snd_settle_mode,
+                rcv_settle_mode: attach.rcv_settle_mode,
+                source: attach.source.clone(),
+                target: .None,
+                initial_delivery_count: .None,
+                max_message_size: .Some(s.config.max_message_size),
+            }
+            out.push(encode_link_frame(channel, .Attach(move reply))?)
+            out.push(LinkSession.detach_with_error(
+                channel,
+                attach.handle,
+                "amqp:not-found",
+                "unknown target queue",
+            )?)
+            return out
+        }
+        let init_dc = attach.initial_delivery_count ?? 0u32
+        let credit = s.config.sender_link_credit
+        s.senders.insert(key, SenderLinkState {
+            channel,
+            handle: attach.handle,
+            name: attach.name.clone(),
+            delivery_count: init_dc,
+            link_credit: credit,
+        })
+        let reply = Attach {
+            name: attach.name.clone(),
+            handle: attach.handle,
+            role: ROLE_RECEIVER,
+            snd_settle_mode: attach.snd_settle_mode,
+            rcv_settle_mode: attach.rcv_settle_mode,
+            source: attach.source.clone(),
+            target: attach.target.clone(),
+            initial_delivery_count: .None,
+            max_message_size: .Some(s.config.max_message_size),
+        }
+        out.push(encode_link_frame(channel, .Attach(move reply))?)
+        out.push(s.build_flow_frame(channel, attach.handle, init_dc, credit, false)?)
+    } else {
+        // Peer is receiver -> broker is sender on Source.address
+        let addr_ok = match attach.source {
+            .Some(src) => match src.address {
+                .Some(a) => a == s.config.queue_name,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !addr_ok {
+            let reply = Attach {
+                name: attach.name.clone(),
+                handle: attach.handle,
+                role: ROLE_SENDER,
+                snd_settle_mode: attach.snd_settle_mode,
+                rcv_settle_mode: attach.rcv_settle_mode,
+                source: .None,
+                target: attach.target.clone(),
+                initial_delivery_count: .Some(0),
+                max_message_size: .Some(s.config.max_message_size),
+            }
+            out.push(encode_link_frame(channel, .Attach(move reply))?)
+            out.push(LinkSession.detach_with_error(
+                channel,
+                attach.handle,
+                "amqp:not-found",
+                "unknown source queue",
+            )?)
+            return out
+        }
+        // Start strictly with link_credit = 0; never deliver until peer sends Flow.
+        s.receivers.insert(key, ReceiverLinkState {
+            channel,
+            handle: attach.handle,
+            name: attach.name.clone(),
+            delivery_count: 0,
+            link_credit: 0,
+            snd_settle_mode: attach.snd_settle_mode,
+            rcv_settle_mode: attach.rcv_settle_mode,
+        })
+        let reply = Attach {
+            name: attach.name.clone(),
+            handle: attach.handle,
+            role: ROLE_SENDER,
+            snd_settle_mode: attach.snd_settle_mode,
+            rcv_settle_mode: attach.rcv_settle_mode,
+            source: attach.source.clone(),
+            target: attach.target.clone(),
+            initial_delivery_count: .Some(0),
+            max_message_size: .Some(s.config.max_message_size),
+        }
+        out.push(encode_link_frame(channel, .Attach(move reply))?)
+    }
+    out
+}
+
+fn LinkSession.handle_flow(
+    mut s: LinkSession,
+    channel: u16,
+    flow: Flow,
+    mut q: servicebus_blood.Queue,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { LinkError } {
+    let out = Vec.new<Vec<u8>>()
+    let seq = s.ensure_session(channel)
+    let new_in_win = if flow.outgoing_window < servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW {
+        seq.incoming_window
+    } else {
+        servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW
+    }
+    s.sessions.insert(channel, SessionSeqState {
+        next_incoming_id: seq.next_incoming_id,
+        next_outgoing_id: seq.next_outgoing_id,
+        incoming_window: new_in_win,
+        outgoing_window: seq.outgoing_window,
+    })
+
+    if flow.handle is .Some(handle) {
+        let key = link_key(channel, handle)
+        if s.receivers.get_cloned(key) is .Some(r) {
+            let new_credit = match flow.link_credit {
+                .Some(remote_credit) => {
+                    let remote_dc = flow.delivery_count ?? 0u32
+                    let target = remote_dc.wrapping_add(remote_credit)
+                    let delta = target.wrapping_sub(r.delivery_count)
+                    if delta.to_i32() <= 0 { 0u32 } else { delta }
+                },
+                .None => r.link_credit,
+            }
+            s.receivers.insert(key, ReceiverLinkState {
+                channel: r.channel,
+                handle: r.handle,
+                name: r.name,
+                delivery_count: r.delivery_count,
+                link_credit: new_credit,
+                snd_settle_mode: r.snd_settle_mode,
+                rcv_settle_mode: r.rcv_settle_mode,
+            })
+            let pumped = s.pump_outgoing(mut q)?
+            for fr in move pumped { out.push(move fr) }
+
+            if s.receivers.get_cloned(key) is .Some(after) {
+                if flow.drain && after.link_credit > 0 {
+                    let drained_dc = after.delivery_count.wrapping_add(after.link_credit)
+                    s.receivers.insert(key, ReceiverLinkState {
+                        channel: after.channel,
+                        handle: after.handle,
+                        name: after.name,
+                        delivery_count: drained_dc,
+                        link_credit: 0,
+                        snd_settle_mode: after.snd_settle_mode,
+                        rcv_settle_mode: after.rcv_settle_mode,
+                    })
+                    out.push(s.build_flow_frame(channel, handle, drained_dc, 0, false)?)
+                } else if flow.echo {
+                    out.push(s.build_flow_frame(channel, handle, after.delivery_count, after.link_credit, false)?)
+                }
+            }
+        } else if s.senders.get_view(key) is .Some(snd) {
+            if flow.echo {
+                out.push(s.build_flow_frame(channel, handle, snd.delivery_count, snd.link_credit, false)?)
+            }
+        }
+    } else if flow.echo {
+        out.push(encode_link_frame(channel, .Flow(Flow {
+            next_incoming_id: .Some(seq.next_incoming_id),
+            incoming_window: new_in_win,
+            next_outgoing_id: seq.next_outgoing_id,
+            outgoing_window: seq.outgoing_window,
+            handle: .None,
+            delivery_count: .None,
+            link_credit: .None,
+            available: .None,
+            drain: false,
+            echo: false,
+        }))?)
+    }
+    out
+}
+
+fn LinkSession.handle_transfer(
+    mut s: LinkSession,
+    channel: u16,
+    xfer: Transfer,
+    mut q: servicebus_blood.Queue,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { LinkError } {
+    let out = Vec.new<Vec<u8>>()
+    let key = link_key(channel, xfer.handle)
+    let .Some(snd) = s.senders.get_cloned(key) else {
+        fail .UnknownLink
+    }
+    let seq = s.ensure_session(channel)
+    let delivery_id = xfer.delivery_id ?? seq.next_incoming_id
+
+    if xfer.aborted {
+        let _ = s.senders.remove(key)
+        out.push(LinkSession.detach_with_error(
+            channel,
+            xfer.handle,
+            "amqp:decode-error",
+            "aborted transfers are not supported",
+        )?)
+        return out
+    }
+    if xfer.more {
+        let _ = s.senders.remove(key)
+        out.push(LinkSession.detach_with_error(
+            channel,
+            xfer.handle,
+            "amqp:not-implemented",
+            "fragmented transfers (more=true) are not supported; send single-frame transfers up to max_message_size",
+        )?)
+        return out
+    }
+    if xfer.payload.len() > s.config.max_message_size {
+        let _ = s.senders.remove(key)
+        out.push(LinkSession.detach_with_error(
+            channel,
+            xfer.handle,
+            "amqp:link:message-size-exceeded",
+            "transfer payload exceeds max_message_size",
+        )?)
+        return out
+    }
+
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {
+        max_bytes: s.config.max_message_size,
+        ..servicebus_blood.amqp_codec.DecodeLimits {}
+    }
+    let msg = decode_incoming_message(xfer.payload.clone(), limits)?
+    let _ = q.enqueue_with_id(msg.body, msg.message_id)
+
+    let next_dc = snd.delivery_count.wrapping_add(1)
+    let next_credit = if snd.link_credit > 0 { snd.link_credit - 1 } else { 0 }
+    let next_in = delivery_id.wrapping_add(1)
+    s.sessions.insert(channel, SessionSeqState {
+        next_incoming_id: next_in,
+        next_outgoing_id: seq.next_outgoing_id,
+        incoming_window: seq.incoming_window,
+        outgoing_window: seq.outgoing_window,
+    })
+
+    // Settle incoming send with Accepted
+    if xfer.settled != .Some(true) {
+        out.push(encode_link_frame(channel, .Disposition(Disposition {
+            role: ROLE_RECEIVER,
+            first: delivery_id,
+            last: .None,
+            settled: true,
+            state: .Some(.Accepted),
+            batchable: false,
+        }))?)
+    }
+
+    // Replenish credit if below low-water mark
+    let final_credit = if next_credit <= s.config.sender_credit_low_water {
+        out.push(s.build_flow_frame(channel, xfer.handle, next_dc, s.config.sender_link_credit, false)?)
+        s.config.sender_link_credit
+    } else {
+        next_credit
+    }
+    s.senders.insert(key, SenderLinkState {
+        channel: snd.channel,
+        handle: snd.handle,
+        name: snd.name,
+        delivery_count: next_dc,
+        link_credit: final_credit,
+    })
+
+    // Immediately pump any receiver links on this same connection that already have credit
+    let pumped = s.pump_outgoing(mut q)?
+    for fr in move pumped { out.push(move fr) }
+    out
+}
+
+fn LinkSession.handle_disposition(
+    mut s: LinkSession,
+    channel: u16,
+    disp: Disposition,
+    mut q: servicebus_blood.Queue,
+) -> (Vec<Vec<u8>>, Vec<SettlementEvent>) needs { std.sys.Clock } fails { LinkError } {
+    let out = Vec.new<Vec<u8>>()
+    let events = Vec.new<SettlementEvent>()
+    if disp.role != ROLE_RECEIVER {
+        return (out, events)
+    }
+    let last = disp.last ?? disp.first
+    if last < disp.first || last - disp.first > MAX_DISPOSITION_RANGE {
+        fail .DispositionRangeTooLarge
+    }
+    let .Some(outcome) = disp.state else {
+        return (out, events)
+    }
+
+    let id = disp.first
+    while true {
+        let dkey = delivery_key(channel, id)
+        match s.unsettled.remove(dkey) {
+            .Some(entry) => {
+                let result = match outcome {
+                    .Accepted => q.complete(entry.lock_token),
+                    .Released => q.abandon(entry.lock_token),
+                    .Modified { .. } => q.abandon(entry.lock_token),
+                    .Rejected(err_opt) => {
+                        let reason: str = match err_opt {
+                            .Some(err) => err.condition.clone(),
+                            .None => "Rejected",
+                        }
+                        q.dead_letter(entry.lock_token, reason)
+                    },
+                }
+                let status: SettlementStatus = match result {
+                    .Ok(()) => .Applied,
+                    .Err(.LockExpired) => .LockExpired,
+                    .Err(.UnknownOrStaleToken) => .UnknownOrStale,
+                }
+                events.push(SettlementEvent {
+                    channel,
+                    delivery_id: id,
+                    lock_token: entry.lock_token,
+                    status,
+                })
+                if !disp.settled {
+                    let reply_state: DeliveryOutcome = match status {
+                        .Applied => outcome.clone(),
+                        .LockExpired => .Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                            condition: "com.microsoft:message-lock-lost",
+                            description: .Some("delivery lock has expired"),
+                        })),
+                        .UnknownOrStale => .Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                            condition: "com.microsoft:message-lock-lost",
+                            description: .Some("delivery lock token is unknown or stale"),
+                        })),
+                    }
+                    out.push(encode_link_frame(channel, .Disposition(Disposition {
+                        role: ROLE_SENDER,
+                        first: id,
+                        last: .None,
+                        settled: true,
+                        state: .Some(move reply_state),
+                        batchable: false,
+                    }))?)
+                }
+            },
+            .None => {
+                events.push(SettlementEvent {
+                    channel,
+                    delivery_id: id,
+                    lock_token: 0,
+                    status: .UnknownOrStale,
+                })
+                if !disp.settled {
+                    out.push(encode_link_frame(channel, .Disposition(Disposition {
+                        role: ROLE_SENDER,
+                        first: id,
+                        last: .None,
+                        settled: true,
+                        state: .Some(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                            condition: "com.microsoft:message-lock-lost",
+                            description: .Some("no unsettled delivery for delivery-id"),
+                        }))),
+                        batchable: false,
+                    }))?)
+                }
+            },
+        }
+        if id == last { break }
+        id = id + 1
+    }
+
+    // Released/Modified messages return to active state; pump receivers with credit
+    let pumped = s.pump_outgoing(mut q)?
+    for fr in move pumped { out.push(move fr) }
+    (out, events)
+}
+
+fn LinkSession.handle_detach(
+    mut s: LinkSession,
+    channel: u16,
+    detach: Detach,
+    mut q: servicebus_blood.Queue,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { LinkError } {
+    let key = link_key(channel, detach.handle)
+    let _ = s.senders.remove(key)
+    let _ = s.receivers.remove(key)
+    let _ = s.release_unsettled_matching(.Some(channel), .Some(detach.handle), mut q)
+    let reply = encode_link_frame(channel, .Detach(Detach {
+        handle: detach.handle,
+        closed: detach.closed,
+        error: .None,
+    }))?
+    [move reply]
+}
+
+/// Processes a single typed `LinkPerformative` against `q`.
+pub fn LinkSession.handle_link_performative(
+    mut s: LinkSession,
+    channel: u16,
+    perf: LinkPerformative,
+    mut q: servicebus_blood.Queue,
+) -> LinkStepResult needs { std.sys.Clock } fails { LinkError } {
+    match perf {
+        .Attach(a) => LinkStepResult {
+            frames: s.handle_attach(channel, a)?,
+            settlements: [],
+            close_after: false,
+        },
+        .Flow(f) => LinkStepResult {
+            frames: s.handle_flow(channel, f, mut q)?,
+            settlements: [],
+            close_after: false,
+        },
+        .Transfer(t) => LinkStepResult {
+            frames: s.handle_transfer(channel, t, mut q)?,
+            settlements: [],
+            close_after: false,
+        },
+        .Disposition(d) => {
+            let (frames, settlements) = s.handle_disposition(channel, d, mut q)?
+            LinkStepResult { frames: move frames, settlements: move settlements, close_after: false }
+        },
+        .Detach(d) => LinkStepResult {
+            frames: s.handle_detach(channel, d, mut q)?,
+            settlements: [],
+            close_after: false,
+        },
+    }
+}
+
+/// Processes an `amqp_transport.Performative.Other` produced by `ConnectionState.handle_frame`.
+pub fn LinkSession.handle_other_performative(
+    mut s: LinkSession,
+    channel: u16,
+    descriptor: u64,
+    value: servicebus_blood.amqp_codec.AmqpValue,
+    move payload: Vec<u8>,
+    mut q: servicebus_blood.Queue,
+) -> Option<LinkStepResult> needs { std.sys.Clock } fails { LinkError } {
+    let .Some(perf) = decode_link_other(descriptor, value, move payload)? else {
+        return .None
+    }
+    .Some(s.handle_link_performative(channel, perf, mut q)?)
+}
+
+// =============================================================================
+// Loopback Multi-Connection Queue-Link Server
+// =============================================================================
+
+fn is_cancelled_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } => code == std.os.ECANCELED,
+        _ => false,
+    }
+}
+
+fn send_all_nb(
+    fd: std.os.Fd,
+    bytes: [u8],
+) -> () needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tx = std.bytes.Bytes.with_capacity(bytes.len())
+    tx.push_bytes(bytes)
+    let off: u64 = 0
+    while off < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, off) {
+            .Ok(n) => {
+                off = off + n
+            },
+            .Err(err) => {
+                if err.kind == .WouldBlock {
+                    if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })).is_err() {
+                        fail err
+                    }
+                } else {
+                    fail err
+                }
+            },
+        }
+    }
+}
+
+fn connection_config_from_server(
+    config: servicebus_blood.amqp_transport.ServerConfig,
+) -> servicebus_blood.amqp_transport.ConnectionConfig {
+    servicebus_blood.amqp_transport.ConnectionConfig {
+        container_id: config.container_id.clone(),
+        hostname: config.hostname.clone(),
+        max_frame_size: config.max_frame_size,
+        channel_max: config.channel_max,
+        idle_time_out: config.idle_time_out,
+    }
+}
+
+/// Handles a single accepted TCP connection connected to a shared `Queue`.
+/// Releases all unsettled PeekLock deliveries on `Detach`, `End`, `Close`, error, or abrupt disconnect.
+pub fn serve_queue_connection(
+    move fd: std.os.Fd,
+    server_cfg: servicebus_blood.amqp_transport.ServerConfig,
+    link_cfg: LinkBrokerConfig,
+    queue_mutex: view std.sync.Mutex<servicebus_blood.Queue>,
+    stats: servicebus_blood.amqp_transport.ServerStats,
+) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let _ = stats.active.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    let link_session = LinkSession.new(link_cfg)
+    defer {
+        queue_mutex.with { mut q =>
+            let _ = link_session.release_all_unsettled(mut q)
+        }
+        std.sys.Net.close_quiet(move fd)
+        let _ = stats.active.fetch_add(0u64.wrapping_sub(1u64), std.sync.Ordering.AcqRel)
+        let _ = stats.closed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    }
+
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let conn = servicebus_blood.amqp_transport.ConnectionState.new(connection_config_from_server(server_cfg))?
+        let header_reader = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
+        let decoder = servicebus_blood.amqp_transport.FrameDecoder.new(server_cfg.max_frame_size)?
+        let buf = std.bytes.Bytes.with_capacity(server_cfg.recv_chunk_size)
+        let closing = false
+
+        while !closing {
+            buf.clear()
+            let recv_res = try std.sys.Net.recv_upto(fd, mut buf, server_cfg.recv_chunk_size)
+            let n: u64 = match recv_res {
+                .Ok(count) => count,
+                .Err(err) => {
+                    if err.kind == .WouldBlock {
+                        let pumped = queue_mutex.with { mut q =>
+                            try link_session.pump_outgoing(mut q)
+                        }
+                        match pumped {
+                            .Ok(frames) => {
+                                for fr in move frames {
+                                    send_all_nb(fd, fr)?
+                                }
+                            },
+                            .Err(_) => {
+                                fail LinkError.InvalidState
+                            },
+                        }
+                        if (try std.tasks.sleep(std.time.Duration { ns: 2_000_000 })).is_err() {
+                            break
+                        }
+                        continue
+                    }
+                    fail err
+                },
+            }
+            if n == 0 {
+                if decoder.is_mid_frame() || conn.phase != .Closed {
+                    let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                }
+                conn.mark_closed()
+                break
+            }
+
+            let chunk = buf.view_of()
+            let frame_start: u64 = 0
+            if conn.phase == .AwaitHeader {
+                match header_reader.feed(chunk)? {
+                    .None => { continue },
+                    .Some((proto, consumed)) => {
+                        let action = conn.handle_protocol_header(proto)?
+                        match action {
+                            .Send(bytes) => send_all_nb(fd, bytes)?,
+                            .CloseWith(bytes) => {
+                                send_all_nb(fd, bytes)?
+                                conn.mark_closed()
+                                closing = true
+                            },
+                            _ => { fail LinkError.InvalidState },
+                        }
+                        frame_start = consumed
+                    },
+                }
+            }
+            if closing || frame_start >= chunk.len() { continue }
+            let frames = decoder.feed(chunk[frame_start..])?
+            for frame in move frames {
+                let ch = frame.channel
+                let had_session = conn.sessions.contains(ch)
+                let action = conn.handle_frame(move frame)?
+                match action {
+                    .None => {},
+                    .Send(bytes) => {
+                        send_all_nb(fd, bytes)?
+                        decoder.set_max_frame_size(conn.negotiated_max_frame_size)?
+                        link_session.set_max_frame_size(conn.negotiated_max_frame_size)
+                        if had_session && !conn.sessions.contains(ch) {
+                            queue_mutex.with { mut q =>
+                                let _ = link_session.release_channel(ch, mut q)
+                            }
+                        }
+                    },
+                    .CloseWith(bytes) => {
+                        queue_mutex.with { mut q =>
+                            let _ = link_session.release_all_unsettled(mut q)
+                        }
+                        send_all_nb(fd, bytes)?
+                        match try std.sys.Net.shutdown_write(fd) {
+                            .Ok(()) => {},
+                            .Err(err) => {
+                                if is_cancelled_io(err) { fail err }
+                            },
+                        }
+                        conn.mark_closed()
+                        closing = true
+                        break
+                    },
+                    .UnhandledFrame { .. } => { fail LinkError.InvalidPerformative },
+                    .UnhandledPerformative { channel, performative } => {
+                        match performative {
+                            .Other { descriptor, value, payload } => {
+                                let step = queue_mutex.with { mut q =>
+                                    try link_session.handle_other_performative(
+                                        channel,
+                                        descriptor,
+                                        value,
+                                        move payload,
+                                        mut q,
+                                    )
+                                }?
+                                match step {
+                                    .Some(res) => {
+                                        for out_frame in move res.frames {
+                                            send_all_nb(fd, out_frame)?
+                                        }
+                                        if res.close_after {
+                                            closing = true
+                                            break
+                                        }
+                                    },
+                                    .None => { fail LinkError.InvalidPerformative },
+                                }
+                            },
+                            _ => { fail LinkError.InvalidPerformative },
+                        }
+                    },
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .Other { code } && code == std.os.ECANCELED) {
+                let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        },
+        servicebus_blood.amqp_transport.FrameError.InvalidProtocolHeader
+        | servicebus_blood.amqp_transport.FrameError.FrameTooSmall
+        | servicebus_blood.amqp_transport.FrameError.FrameTooLarge
+        | servicebus_blood.amqp_transport.FrameError.InvalidDoff
+        | servicebus_blood.amqp_transport.FrameError.UnknownFrameType
+        | servicebus_blood.amqp_transport.FrameError.InvalidConfig
+        | servicebus_blood.amqp_transport.FrameError.InvalidPerformative
+        | servicebus_blood.amqp_transport.FrameError.InvalidState
+        | servicebus_blood.amqp_transport.FrameError.Codec(_) => {
+            let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        },
+        LinkError.InvalidPerformative
+        | LinkError.InvalidMessage
+        | LinkError.InvalidState
+        | LinkError.MessageTooLarge
+        | LinkError.FragmentedTransferUnsupported
+        | LinkError.TransferAborted
+        | LinkError.UnknownLink
+        | LinkError.UnknownAddress
+        | LinkError.DispositionRangeTooLarge
+        | LinkError.Codec(_)
+        | LinkError.Frame(_) => {
+            let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        },
+    }
+    let _ = ok
+}
+
+/// Accepts and serves queue-link connections on `listener` until its task scope is cancelled.
+pub fn serve_queue_listener(
+    move listener: std.os.Fd,
+    server_cfg: servicebus_blood.amqp_transport.ServerConfig,
+    link_cfg: LinkBrokerConfig,
+    queue_mutex: view std.sync.Mutex<servicebus_blood.Queue>,
+    stats: servicebus_blood.amqp_transport.ServerStats,
+) -> () needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(server_cfg.max_connections)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    let worker_count: u64 = if server_cfg.max_connections < 8 { server_cfg.max_connections } else { 8 }
+    let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+    scope {
+        for _ in 0..worker_count {
+            let t = fork {
+                while true {
+                    match try conn_ch.recv() {
+                        .Ok(conn) => serve_queue_connection(move conn, server_cfg, link_cfg, queue_mutex, stats),
+                        .Err(_) => break,
+                    }
+                }
+            }
+            workers.push(move t)
+        }
+        let tok = std.tasks.scope_token()
+        while !tok.is_cancelled() {
+            match try std.sys.Net.accept(listener) {
+                .Ok(conn) => {
+                    let _ = stats.accepted.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                    match conn_ch.try_send(move conn) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            std.sys.Net.close_quiet(move item)
+                            let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            let _ = stats.closed.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                        },
+                    }
+                },
+                .Err(err) => {
+                    if is_cancelled_io(err) || tok.is_cancelled() {
+                        break
+                    }
+                    let _ = stats.errors.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                },
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        for t in move workers {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+// =============================================================================
+// Unit & Live Loopback Tests
+// =============================================================================
+
+test "link performatives and outcomes round trip" {
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+
+    let attach = Attach {
+        name: "sender-orders",
+        handle: 3,
+        role: ROLE_SENDER,
+        snd_settle_mode: SND_SETTLE_MIXED,
+        rcv_settle_mode: RCV_SETTLE_FIRST,
+        source: .Some(Source { address: .Some("reply"), durable: 1, expiry_policy: .Some("link-detach"), timeout: 10, dynamic: false }),
+        target: .Some(Target { address: .Some("orders"), durable: 0, expiry_policy: .Some("session-end"), timeout: 0, dynamic: false }),
+        initial_delivery_count: .Some(0),
+        max_message_size: .Some(65536),
+    }
+    let dec = servicebus_blood.amqp_transport.FrameDecoder.new(65536)?
+    let f_attach = dec.feed(encode_link_frame(2, .Attach(attach.clone()))?)?
+    assert f_attach[0].channel == 2
+    assert decode_link_body(f_attach[0].body, limits)? == .Attach(attach)
+
+    let flow = Flow {
+        next_incoming_id: .Some(4),
+        incoming_window: 100,
+        next_outgoing_id: 7,
+        outgoing_window: 200,
+        handle: .Some(3),
+        delivery_count: .Some(1),
+        link_credit: .Some(5),
+        available: .Some(2),
+        drain: true,
+        echo: true,
+    }
+    let f_flow = dec.feed(encode_link_frame(2, .Flow(flow))?)?
+    assert decode_link_body(f_flow[0].body, limits)? == .Flow(flow)
+
+    let xfer = Transfer {
+        handle: 3,
+        delivery_id: .Some(9),
+        delivery_tag: .Some(encode_lock_token_tag(42)),
+        message_format: .Some(0),
+        settled: .Some(false),
+        more: false,
+        rcv_settle_mode: .None,
+        aborted: false,
+        batchable: true,
+        payload: [0x00u8, 0x01, 0x7f, 0x80, 0xff],
+    }
+    let f_xfer = dec.feed(encode_link_frame(2, .Transfer(xfer.clone()))?)?
+    assert decode_link_body(f_xfer[0].body, limits)? == .Transfer(xfer)
+
+    let disp_acc = Disposition { role: ROLE_RECEIVER, first: 9, last: .Some(10), settled: true, state: .Some(.Accepted), batchable: false }
+    let f_acc = dec.feed(encode_link_frame(2, .Disposition(disp_acc.clone()))?)?
+    assert decode_link_body(f_acc[0].body, limits)? == .Disposition(disp_acc)
+
+    let disp_rel = Disposition { role: ROLE_RECEIVER, first: 1, last: .None, settled: false, state: .Some(.Released), batchable: false }
+    let f_rel = dec.feed(encode_link_frame(2, .Disposition(disp_rel.clone()))?)?
+    assert decode_link_body(f_rel[0].body, limits)? == .Disposition(disp_rel)
+
+    let disp_mod = Disposition {
+        role: ROLE_RECEIVER,
+        first: 2,
+        last: .None,
+        settled: true,
+        state: .Some(.Modified { delivery_failed: true, undeliverable_here: false }),
+        batchable: false,
+    }
+    let f_mod = dec.feed(encode_link_frame(2, .Disposition(disp_mod.clone()))?)?
+    assert decode_link_body(f_mod[0].body, limits)? == .Disposition(disp_mod)
+
+    let disp_rej = Disposition {
+        role: ROLE_RECEIVER,
+        first: 3,
+        last: .None,
+        settled: true,
+        state: .Some(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "amqp:decode-error",
+            description: .Some("bad payload"),
+        }))),
+        batchable: false,
+    }
+    let f_rej = dec.feed(encode_link_frame(2, .Disposition(disp_rej.clone()))?)?
+    assert decode_link_body(f_rej[0].body, limits)? == .Disposition(disp_rej)
+
+    let detach = Detach {
+        handle: 3,
+        closed: true,
+        error: .Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "amqp:not-found",
+            description: .Some("missing"),
+        }),
+    }
+    let f_det = dec.feed(encode_link_frame(2, .Detach(detach.clone()))?)?
+    assert decode_link_body(f_det[0].body, limits)? == .Detach(detach)
+
+    // Lock token delivery-tag round trip
+    let tag = encode_lock_token_tag(0x0102030405060708)
+    assert tag.len() == 16
+    assert decode_lock_token_tag(tag) == .Some(0x0102030405060708u64)
+}
+
+fn decode_frame_link(frame_bytes: [u8]) -> LinkPerformative fails { LinkError } {
+    let dec = try {
+        servicebus_blood.amqp_transport.FrameDecoder.new(servicebus_blood.amqp_transport.DEFAULT_MAX_FRAME_SIZE)?
+    } catch {
+        err => { fail .Frame(err) },
+    }
+    let frames = try { dec.feed(frame_bytes)? } catch { err => { fail .Frame(err) } }
+    decode_link_body(frames[0].body, servicebus_blood.amqp_codec.DecodeLimits {})?
+}
+
+test "deterministic link credit enforcement" {
+    provide { std.sys.Clock.Test } {
+        let q = servicebus_blood.Queue.with_lock_duration(1_000)
+        let cfg = LinkBrokerConfig { queue_name: "orders" }
+        let sess = LinkSession.new(cfg)
+
+        // Attach sender and receiver links
+        let att_snd = sess.handle_link_performative(0, .Attach(Attach {
+            name: "s1",
+            handle: 0,
+            role: ROLE_SENDER,
+            target: .Some(Target { address: .Some("orders") }),
+            initial_delivery_count: .Some(0),
+        }), mut q)?
+        assert att_snd.frames.len() == 2 // Attach + initial Flow granting credit
+
+        let att_rcv = sess.handle_link_performative(0, .Attach(Attach {
+            name: "r1",
+            handle: 1,
+            role: ROLE_RECEIVER,
+            source: .Some(Source { address: .Some("orders") }),
+        }), mut q)?
+        assert att_rcv.frames.len() == 1 // Attach only; credit starts at 0
+        assert sess.receiver_credit(0, 1) == .Some(0u32)
+
+        // Enqueue two binary messages while receiver credit is 0 -> ZERO Transfers emitted
+        let body1: Vec<u8> = [0x00, 0x01, 0x7f, 0x80, 0xff]
+        let body2: Vec<u8> = [0xde, 0xad, 0xbe, 0xef]
+        let t1 = sess.handle_link_performative(0, .Transfer(Transfer {
+            handle: 0,
+            delivery_id: .Some(0),
+            settled: .Some(false),
+            payload: encode_simple_data_message(body1, .Some("m1"))?,
+        }), mut q)?
+        assert t1.frames.len() == 1 // Disposition Accepted only
+        assert decode_frame_link(t1.frames[0])? is .Disposition(Disposition { state: .Some(.Accepted), .. })
+
+        let t2 = sess.handle_link_performative(0, .Transfer(Transfer {
+            handle: 0,
+            delivery_id: .Some(1),
+            settled: .Some(false),
+            payload: encode_simple_data_message(body2, .Some("m2"))?,
+        }), mut q)?
+        assert t2.frames.len() == 1
+        assert q.active_len() == 2
+        assert q.locked_len() == 0
+        assert sess.unsettled_count() == 0
+
+        // Grant Flow(credit=1) -> strictly ONE Transfer emitted (m1)
+        let f1 = sess.handle_link_performative(0, .Flow(Flow {
+            handle: .Some(1),
+            delivery_count: .Some(0),
+            link_credit: .Some(1),
+        }), mut q)?
+        assert f1.frames.len() == 1
+        let .Transfer(x1) = decode_frame_link(f1.frames[0])? else { assert false; return }
+        assert x1.delivery_id == .Some(0u32)
+        let msg1 = decode_incoming_message(x1.payload, servicebus_blood.amqp_codec.DecodeLimits {})?
+        assert msg1.body == body1
+        assert msg1.message_id is .Some("m1")
+        assert msg1.prior_delivery_count == 0
+        assert msg1.sequence_number == .Some(1i64)
+        assert msg1.locked_until_ms.is_some()
+        assert sess.receiver_credit(0, 1) == .Some(0u32)
+        assert sess.receiver_delivery_count(0, 1) == .Some(1u32)
+
+        // Pumping at credit=0 yields nothing
+        assert sess.pump_outgoing(mut q)?.is_empty()
+
+        // Next Flow(delivery_count=1, credit=1) delivers m2
+        let f2 = sess.handle_link_performative(0, .Flow(Flow {
+            handle: .Some(1),
+            delivery_count: .Some(1),
+            link_credit: .Some(1),
+        }), mut q)?
+        assert f2.frames.len() == 1
+        let .Transfer(x2) = decode_frame_link(f2.frames[0])? else { assert false; return }
+        assert x2.delivery_id == .Some(1u32)
+        let msg2 = decode_incoming_message(x2.payload, servicebus_blood.amqp_codec.DecodeLimits {})?
+        assert msg2.body == body2
+        assert msg2.message_id is .Some("m2")
+    }
+}
+
+test "delivery id to lock mapping handles accepted, released, and stale outcomes" {
+    provide { std.sys.Clock.Test } {
+        let q = servicebus_blood.Queue.with_lock_duration(1_000)
+        let cfg = LinkBrokerConfig { queue_name: "orders" }
+        let alice = LinkSession.new(cfg)
+        let bob = LinkSession.new(cfg)
+
+        let _ = q.enqueue_with_id([0x11u8, 0x22], .Some("job-1"))
+
+        // Alice attaches and receives job-1 (delivery_id=0, lock_token=1)
+        let _ = alice.handle_link_performative(0, .Attach(Attach {
+            name: "alice-rcv",
+            handle: 0,
+            role: ROLE_RECEIVER,
+            source: .Some(Source { address: .Some("orders") }),
+        }), mut q)?
+        let a_flow1 = alice.handle_link_performative(0, .Flow(Flow {
+            handle: .Some(0),
+            delivery_count: .Some(0),
+            link_credit: .Some(1),
+        }), mut q)?
+        let .Transfer(ax1) = decode_frame_link(a_flow1.frames[0])? else { assert false; return }
+        assert ax1.delivery_id == .Some(0u32)
+        let .Some(atag1) = ax1.delivery_tag else { assert false; return }
+        assert decode_lock_token_tag(atag1) == .Some(1u64)
+
+        // Alice releases job-1 -> immediately abandoned and eligible for redelivery with new delivery_id and lock_token
+        let rel = alice.handle_link_performative(0, .Disposition(Disposition {
+            role: ROLE_RECEIVER,
+            first: 0,
+            settled: false,
+            state: .Some(.Released),
+        }), mut q)?
+        assert rel.settlements.len() == 1
+        assert rel.settlements[0].status == .Applied
+        assert rel.settlements[0].lock_token == 1
+        assert rel.frames.len() == 1 // ack disposition because settled=false
+        assert q.active_len() == 1
+
+        // Alice receives redelivered job-1 (delivery_id=1, lock_token=2, prior_delivery_count=1)
+        let a_flow2 = alice.handle_link_performative(0, .Flow(Flow {
+            handle: .Some(0),
+            delivery_count: .Some(1),
+            link_credit: .Some(1),
+        }), mut q)?
+        let .Transfer(ax2) = decode_frame_link(a_flow2.frames[0])? else { assert false; return }
+        assert ax2.delivery_id == .Some(1u32)
+        let .Some(atag2) = ax2.delivery_tag else { assert false; return }
+        assert decode_lock_token_tag(atag2) == .Some(2u64)
+        let amsg2 = decode_incoming_message(ax2.payload, servicebus_blood.amqp_codec.DecodeLimits {})?
+        assert amsg2.prior_delivery_count == 1
+
+        // Clock advances past Alice's lock expiry
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000 })
+
+        // Bob attaches and receives job-1 (delivery_id=0, lock_token=3)
+        let _ = bob.handle_link_performative(0, .Attach(Attach {
+            name: "bob-rcv",
+            handle: 0,
+            role: ROLE_RECEIVER,
+            source: .Some(Source { address: .Some("orders") }),
+        }), mut q)?
+        let b_flow = bob.handle_link_performative(0, .Flow(Flow {
+            handle: .Some(0),
+            delivery_count: .Some(0),
+            link_credit: .Some(1),
+        }), mut q)?
+        let .Transfer(bx1) = decode_frame_link(b_flow.frames[0])? else { assert false; return }
+        assert bx1.delivery_id == .Some(0u32)
+        let .Some(btag1) = bx1.delivery_tag else { assert false; return }
+        assert decode_lock_token_tag(btag1) == .Some(3u64)
+
+        // Alice sends late Accepted for delivery_id=1 (stale token 2) -> rejected, Bob's lock 3 stays intact!
+        let stale = alice.handle_link_performative(0, .Disposition(Disposition {
+            role: ROLE_RECEIVER,
+            first: 1,
+            settled: false,
+            state: .Some(.Accepted),
+        }), mut q)?
+        assert stale.settlements.len() == 1
+        assert stale.settlements[0].lock_token == 2
+        assert stale.settlements[0].status == .UnknownOrStale
+        assert stale.frames.len() == 1
+        assert decode_frame_link(stale.frames[0])? is .Disposition(Disposition { state: .Some(.Rejected(_)), .. })
+        assert q.locked_len() == 1
+
+        // Bob sends Accepted for delivery_id=0 (active token 3) -> succeeds, queue stays empty past expiry!
+        let bob_acc = bob.handle_link_performative(0, .Disposition(Disposition {
+            role: ROLE_RECEIVER,
+            first: 0,
+            settled: true,
+            state: .Some(.Accepted),
+        }), mut q)?
+        assert bob_acc.settlements.len() == 1
+        assert bob_acc.settlements[0].lock_token == 3
+        assert bob_acc.settlements[0].status == .Applied
+        assert bob_acc.frames.is_empty() // settled=true requires no ack
+        assert q.is_empty()
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000 })
+        assert q.receive_peek_lock().is_none()
+    }
+}
+
+test "fragmented and oversized transfers are rejected with detach" {
+    provide { std.sys.Clock.Test } {
+        let q = servicebus_blood.Queue.new()
+        let cfg = LinkBrokerConfig { queue_name: "orders", max_message_size: 32 }
+        let sess = LinkSession.new(cfg)
+
+        let _ = sess.handle_link_performative(0, .Attach(Attach {
+            name: "s-frag",
+            handle: 0,
+            role: ROLE_SENDER,
+            target: .Some(Target { address: .Some("orders") }),
+            initial_delivery_count: .Some(0),
+        }), mut q)?
+
+        // Fragmented transfer (more=true) -> detached with amqp:not-implemented
+        let frag = sess.handle_link_performative(0, .Transfer(Transfer {
+            handle: 0,
+            delivery_id: .Some(0),
+            more: true,
+            payload: [0x01u8, 0x02],
+        }), mut q)?
+        assert frag.frames.len() == 1
+        let .Detach(d1) = decode_frame_link(frag.frames[0])? else { assert false; return }
+        assert d1.closed
+        assert d1.error is .Some(err) && err.condition == "amqp:not-implemented"
+        assert q.is_empty()
+
+        // Re-attach and send oversized single-frame payload (> 32 bytes) -> detached with message-size-exceeded
+        let _ = sess.handle_link_performative(0, .Attach(Attach {
+            name: "s-big",
+            handle: 1,
+            role: ROLE_SENDER,
+            target: .Some(Target { address: .Some("orders") }),
+            initial_delivery_count: .Some(0),
+        }), mut q)?
+        let big = sess.handle_link_performative(0, .Transfer(Transfer {
+            handle: 1,
+            delivery_id: .Some(0),
+            payload: Vec.filled<u8>(40, 0x41),
+        }), mut q)?
+        assert big.frames.len() == 1
+        let .Detach(d2) = decode_frame_link(big.frames[0])? else { assert false; return }
+        assert d2.closed
+        assert d2.error is .Some(err) && err.condition == "amqp:link:message-size-exceeded"
+        assert q.is_empty()
+    }
+}
+
+fn recv_exact(
+    fd: std.os.Fd,
+    count: u64,
+) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError, LinkError } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    let tmp = std.bytes.Bytes.with_capacity(count)
+    while out.len() < count {
+        tmp.clear()
+        let need = count - out.len()
+        let n = std.sys.Net.recv_upto(fd, mut tmp, need)?
+        if n == 0 { fail .InvalidState }
+        out.push_bytes(tmp.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn recv_one_frame(
+    fd: std.os.Fd,
+    mut decoder: servicebus_blood.amqp_transport.FrameDecoder,
+) -> servicebus_blood.amqp_transport.Frame needs { std.sys.Net } fails { std.sys.IoError, LinkError } {
+    let hdr = recv_exact(fd, servicebus_blood.amqp_transport.FRAME_HEADER_LEN)?
+    let parsed = try {
+        servicebus_blood.amqp_transport.parse_frame_header(hdr, decoder.max_frame_size())?
+    } catch {
+        err => { fail .Frame(err) },
+    }
+    let hdr_frames = try { decoder.feed(hdr)? } catch { err => { fail .Frame(err) } }
+    if !hdr_frames.is_empty() {
+        return hdr_frames[0].clone()
+    }
+    let rem = parsed.size.to_u64() - servicebus_blood.amqp_transport.FRAME_HEADER_LEN
+    let body = recv_exact(fd, rem)?
+    let frames = try { decoder.feed(body)? } catch { err => { fail .Frame(err) } }
+    if !frames.is_empty() {
+        return frames[0].clone()
+    }
+    fail .InvalidState
+}
+
+fn peer_open_session(
+    port: u16,
+    container_id: str,
+) -> (std.os.Fd, servicebus_blood.amqp_transport.FrameDecoder) needs { std.sys.Net } fails { std.sys.IoError, LinkError } {
+    let fd = std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port),
+        .Some(std.os.Timespec { sec: 2, nsec: 0 }),
+    )?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, servicebus_blood.amqp_transport.encode_protocol_header(.Amqp))?
+    let hdr = recv_exact(fd, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?
+    let _ = try { servicebus_blood.amqp_transport.parse_protocol_header(hdr)? } catch { err => { fail .Frame(err) } }
+    let dec = try { servicebus_blood.amqp_transport.FrameDecoder.new(65536)? } catch { err => { fail .Frame(err) } }
+    let open_bytes = try {
+        servicebus_blood.amqp_transport.encode_performative(0, .Open(servicebus_blood.amqp_transport.Open {
+            container_id: container_id.clone(),
+            max_frame_size: 65536,
+        }))?
+    } catch {
+        err => { fail .Frame(err) },
+    }
+    std.sys.Net.send(fd, open_bytes)?
+    let _ = recv_one_frame(fd, mut dec)?
+    let begin_bytes = try {
+        servicebus_blood.amqp_transport.encode_performative(0, .Begin(servicebus_blood.amqp_transport.Begin {}))?
+    } catch {
+        err => { fail .Frame(err) },
+    }
+    std.sys.Net.send(fd, begin_bytes)?
+    let _ = recv_one_frame(fd, mut dec)?
+    (move fd, move dec)
+}
+
+fn wait_for_closed(stats: servicebus_blood.amqp_transport.ServerStats, target: u64) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..200 {
+        if stats.closed.load(std.sync.Ordering.Acquire) >= target {
+            return true
+        }
+        if (try std.tasks.sleep(std.time.Duration { ns: 5_000_000 })).is_err() {
+            return false
+        }
+    }
+    false
+}
+
+fn pause_ms(ms: i64) -> bool needs { std.tasks.Tasks } {
+    (try std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 })).is_ok()
+}
+
+test "loopback test peer sends and receives binary body respecting credit" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live } {
+        let srv_cfg = servicebus_blood.amqp_transport.ServerConfig {
+            host: "127.0.0.1",
+            port: 0,
+            max_frame_size: 65536,
+            container_id: "broker-links-test",
+        }
+        let link_cfg = LinkBrokerConfig { queue_name: "orders" }
+        let (listener, port) = servicebus_blood.amqp_transport.bind_loopback(srv_cfg)?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match listener_ch.try_send(move listener) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(listener_ch)
+        let queue_mutex = std.sync.Mutex.new(servicebus_blood.Queue.with_lock_duration(5_000_000_000))
+        defer { let _ = std.sync.Mutex.into_inner(move queue_mutex) }
+        let stats = servicebus_blood.amqp_transport.ServerStats.new()
+        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+
+        scope {
+            let server_task = fork {
+                match try listener_ch.recv() {
+                    .Ok(lfd) => serve_queue_listener(move lfd, srv_cfg, link_cfg, queue_mutex, stats),
+                    .Err(_) => {},
+                }
+            }
+            defer std.tasks.Task.cancel(move server_task)
+
+            let (fd, dec) = peer_open_session(port, "peer-e2e")?
+            defer std.sys.Net.close_quiet(move fd)
+
+            // Attach sender (handle 0) and receiver (handle 1)
+            std.sys.Net.send(fd, encode_link_frame(0, .Attach(Attach {
+                name: "tx-orders",
+                handle: 0,
+                role: ROLE_SENDER,
+                target: .Some(Target { address: .Some("orders") }),
+                initial_delivery_count: .Some(0),
+            }))?)?
+            assert decode_link_body(recv_one_frame(fd, mut dec)?.body, limits)? is .Attach(_)
+            assert decode_link_body(recv_one_frame(fd, mut dec)?.body, limits)? is .Flow(_)
+
+            std.sys.Net.send(fd, encode_link_frame(0, .Attach(Attach {
+                name: "rx-orders",
+                handle: 1,
+                role: ROLE_RECEIVER,
+                source: .Some(Source { address: .Some("orders") }),
+            }))?)?
+            assert decode_link_body(recv_one_frame(fd, mut dec)?.body, limits)? is .Attach(_)
+
+            // Send binary message [0x00, 0x01, 0x7f, 0x80, 0xff] with message-id
+            let binary: Vec<u8> = [0x00, 0x01, 0x7f, 0x80, 0xff]
+            std.sys.Net.send(fd, encode_link_frame(0, .Transfer(Transfer {
+                handle: 0,
+                delivery_id: .Some(0),
+                settled: .Some(false),
+                payload: encode_simple_data_message(binary, .Some("msg-e2e-1"))?,
+            }))?)?
+            let disp_fr = recv_one_frame(fd, mut dec)?
+            assert decode_link_body(disp_fr.body, limits)? is .Disposition(Disposition { state: .Some(.Accepted), .. })
+
+            // Verify NO delivery arrives before Flow grants credit
+            assert pause_ms(20)
+            assert std.sys.Net.readable(fd)? == 0
+
+            // Grant credit=1 -> receive exact binary body & message-id
+            std.sys.Net.send(fd, encode_link_frame(0, .Flow(Flow {
+                handle: .Some(1),
+                delivery_count: .Some(0),
+                link_credit: .Some(1),
+            }))?)?
+            let xfer_fr = recv_one_frame(fd, mut dec)?
+            let .Transfer(rx) = decode_link_body(xfer_fr.body, limits)? else { assert false; return }
+            let .Some(did) = rx.delivery_id else { assert false; return }
+            let got_msg = decode_incoming_message(rx.payload, limits)?
+            assert got_msg.body == binary
+            assert got_msg.message_id is .Some("msg-e2e-1")
+            assert got_msg.locked_until_ms.is_some()
+
+            // Settle Accepted and detach cleanly
+            std.sys.Net.send(fd, encode_link_frame(0, .Disposition(Disposition {
+                role: ROLE_RECEIVER,
+                first: did,
+                settled: true,
+                state: .Some(.Accepted),
+            }))?)?
+            std.sys.Net.send(fd, encode_link_frame(0, .Detach(Detach { handle: 1, closed: true }))?)?
+            assert decode_link_body(recv_one_frame(fd, mut dec)?.body, limits)? is .Detach(_)
+            std.sys.Net.send(fd, encode_link_frame(0, .Detach(Detach { handle: 0, closed: true }))?)?
+            assert decode_link_body(recv_one_frame(fd, mut dec)?.body, limits)? is .Detach(_)
+            std.sys.Net.send(fd, servicebus_blood.amqp_transport.encode_performative(0, .Close(servicebus_blood.amqp_transport.Close {}))?)?
+            let _ = recv_one_frame(fd, mut dec)?
+
+            queue_mutex.with { mut q =>
+                assert q.is_empty()
+            }
+        }
+    }
+}
+
+test "disconnect during delivery releases lock for next receiver" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Clock.Live } {
+        let srv_cfg = servicebus_blood.amqp_transport.ServerConfig {
+            host: "127.0.0.1",
+            port: 0,
+            max_frame_size: 65536,
+            container_id: "broker-disconnect-test",
+        }
+        let link_cfg = LinkBrokerConfig { queue_name: "orders" }
+        let (listener, port) = servicebus_blood.amqp_transport.bind_loopback(srv_cfg)?
+        let listener_ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move listener_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match listener_ch.try_send(move listener) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(listener_ch)
+        let queue_mutex = std.sync.Mutex.new(servicebus_blood.Queue.with_lock_duration(60_000_000_000))
+        defer { let _ = std.sync.Mutex.into_inner(move queue_mutex) }
+        let payload: Vec<u8> = [0xca, 0xfe, 0xba, 0xbe]
+        queue_mutex.with { mut q =>
+            let _ = q.enqueue_with_id(payload, .Some("survives-disconnect"))
+        }
+        let stats = servicebus_blood.amqp_transport.ServerStats.new()
+        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+
+        scope {
+            let server_task = fork {
+                match try listener_ch.recv() {
+                    .Ok(lfd) => serve_queue_listener(move lfd, srv_cfg, link_cfg, queue_mutex, stats),
+                    .Err(_) => {},
+                }
+            }
+            defer std.tasks.Task.cancel(move server_task)
+
+            // Client A receives an unsettled delivery and abruptly closes TCP without sending Disposition
+            {
+                let (fd_a, dec_a) = peer_open_session(port, "client-a")?
+                defer std.sys.Net.close_quiet(move fd_a)
+                std.sys.Net.send(fd_a, encode_link_frame(0, .Attach(Attach {
+                    name: "rx-a",
+                    handle: 0,
+                    role: ROLE_RECEIVER,
+                    source: .Some(Source { address: .Some("orders") }),
+                }))?)?
+                let _ = recv_one_frame(fd_a, mut dec_a)?
+                std.sys.Net.send(fd_a, encode_link_frame(0, .Flow(Flow {
+                    handle: .Some(0),
+                    delivery_count: .Some(0),
+                    link_credit: .Some(1),
+                }))?)?
+                let x_a = recv_one_frame(fd_a, mut dec_a)?
+                let .Transfer(tx_a) = decode_link_body(x_a.body, limits)? else { assert false; return }
+                let msg_a = decode_incoming_message(tx_a.payload, limits)?
+                assert msg_a.body == payload
+                assert msg_a.prior_delivery_count == 0
+                // Scope ends -> fd_a closed abruptly without Disposition or Detach!
+            }
+
+            // Wait for server to clean up Client A and abandon its unsettled lock
+            assert wait_for_closed(stats, 1)
+
+            // Client B connects immediately (well before 60s lock expiry!) and receives the redelivered message
+            let (fd_b, dec_b) = peer_open_session(port, "client-b")?
+            defer std.sys.Net.close_quiet(move fd_b)
+            std.sys.Net.send(fd_b, encode_link_frame(0, .Attach(Attach {
+                name: "rx-b",
+                handle: 0,
+                role: ROLE_RECEIVER,
+                source: .Some(Source { address: .Some("orders") }),
+            }))?)?
+            let _ = recv_one_frame(fd_b, mut dec_b)?
+            std.sys.Net.send(fd_b, encode_link_frame(0, .Flow(Flow {
+                handle: .Some(0),
+                delivery_count: .Some(0),
+                link_credit: .Some(1),
+            }))?)?
+            let x_b = recv_one_frame(fd_b, mut dec_b)?
+            let .Transfer(tx_b) = decode_link_body(x_b.body, limits)? else { assert false; return }
+            let .Some(did_b) = tx_b.delivery_id else { assert false; return }
+            let msg_b = decode_incoming_message(tx_b.payload, limits)?
+            assert msg_b.body == payload
+            assert msg_b.message_id is .Some("survives-disconnect")
+            assert msg_b.prior_delivery_count == 1
+
+            // Client B accepts and closes cleanly
+            std.sys.Net.send(fd_b, encode_link_frame(0, .Disposition(Disposition {
+                role: ROLE_RECEIVER,
+                first: did_b,
+                settled: true,
+                state: .Some(.Accepted),
+            }))?)?
+            std.sys.Net.send(fd_b, servicebus_blood.amqp_transport.encode_performative(0, .Close(servicebus_blood.amqp_transport.Close {}))?)?
+            let _ = recv_one_frame(fd_b, mut dec_b)?
+
+            queue_mutex.with { mut q =>
+                assert q.is_empty()
+            }
+        }
+    }
+}
