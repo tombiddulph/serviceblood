@@ -1,0 +1,953 @@
+namespace servicebus_blood
+
+// Bounded model checking for PeekLock ownership, stale-token rejection,
+// completion permanence, exclusive state membership, and replay against Queue.
+
+const MODEL_NUM_MESSAGES: u8 = 2
+const MODEL_LOCK_DURATION_TICKS: u8 = 2
+const MODEL_TICK_NS: u64 = 100
+const MODEL_LOCK_DURATION_NS: u64 = 200
+const MODEL_MAX_DELIVERY_COUNT: u8 = 2
+const MODEL_DEAD_LETTER_REASON: str = "ModelDeadLetter"
+
+const RECEIVER_ALICE: u8 = 0
+const RECEIVER_BOB: u8 = 1
+
+const OWNER_NONE: u8 = 0
+const OWNER_ALICE: u8 = 1
+const OWNER_BOB: u8 = 2
+
+@derive(Copy, Eq, Hash)
+enum ModelMsgPhase {
+    Active,
+    Locked,
+    Completed,
+    DeadLettered,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelMsg {
+    phase: ModelMsgPhase,
+    delivery_count: u8,
+    /// Non-zero while actively locked or expired-but-unreclaimed (mirrors QueueEntry.lock_token).
+    raw_token: u8,
+    /// OWNER_NONE when not actively locked; OWNER_ALICE or OWNER_BOB while locked.
+    owner: u8,
+    /// Remaining ticks until expiry (1..=MODEL_LOCK_DURATION_TICKS when locked; 0 otherwise).
+    remaining: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ReceiverSlot {
+    /// Token from this receiver's most recent Receive (cleared when settled Ok by this receiver).
+    held_token: u8,
+    /// Message sequence (1 or 2) for held_token; 0 when held_token == 0.
+    held_seq: u8,
+    /// Earlier superseded, expired, or settled token retained to probe stale-token rejection.
+    stale_token: u8,
+    /// Message sequence (1 or 2) for stale_token; 0 when stale_token == 0.
+    stale_seq: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ModelState {
+    m1: ModelMsg,
+    m2: ModelMsg,
+    alice: ReceiverSlot,
+    bob: ReceiverSlot,
+    next_token: u8,
+    /// Bit 0 = seq 1 completed, bit 1 = seq 2 completed. Monotonic, never cleared.
+    completed_mask: u8,
+    /// Fault latches: always false in the valid model (no state explosion when invariants hold).
+    stale_accepted: bool,
+    stale_mutated: bool,
+    double_lock: bool,
+    completed_resurrected: bool,
+    non_exclusive_state: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum ModelAction {
+    Receive(u8),
+    Complete(u8),
+    CompleteStale(u8),
+    Abandon(u8),
+    AbandonStale(u8),
+    DeadLetter(u8),
+    DeadLetterStale(u8),
+    Tick,
+}
+
+@derive(Copy)
+enum SettleKind {
+    Complete,
+    Abandon,
+    DeadLetter,
+}
+
+@derive(Copy)
+enum StepOutcome {
+    Received { seq: u64, token: u64, delivery_count: u64 },
+    ReceiveEmpty,
+    SettledOk,
+    SettledErr(SettlementError),
+    NoToken,
+    Ticked,
+}
+
+@derive(Copy)
+struct QueueModel {}
+
+fn receiver_owner(r: u8) -> u8 {
+    if r == RECEIVER_ALICE { OWNER_ALICE } else { OWNER_BOB }
+}
+
+fn receiver_slot(s: ModelState, r: u8) -> ReceiverSlot {
+    if r == RECEIVER_ALICE { s.alice } else { s.bob }
+}
+
+fn with_receiver_slot(s: ModelState, r: u8, slot: ReceiverSlot) -> ModelState {
+    if r == RECEIVER_ALICE {
+        ModelState { alice: slot, ..s }
+    } else {
+        ModelState { bob: slot, ..s }
+    }
+}
+
+fn get_msg(s: ModelState, seq: u8) -> ModelMsg {
+    if seq == 1 { s.m1 } else { s.m2 }
+}
+
+fn with_msg(s: ModelState, seq: u8, msg: ModelMsg) -> ModelState {
+    if seq == 1 {
+        ModelState { m1: msg, ..s }
+    } else {
+        ModelState { m2: msg, ..s }
+    }
+}
+
+fn initial_msg() -> ModelMsg {
+    ModelMsg {
+        phase: .Active,
+        delivery_count: 0,
+        raw_token: 0,
+        owner: OWNER_NONE,
+        remaining: 0,
+    }
+}
+
+fn initial_receiver() -> ReceiverSlot {
+    ReceiverSlot {
+        held_token: 0,
+        held_seq: 0,
+        stale_token: 0,
+        stale_seq: 0,
+    }
+}
+
+fn initial_model_state() -> ModelState {
+    ModelState {
+        m1: initial_msg(),
+        m2: initial_msg(),
+        alice: initial_receiver(),
+        bob: initial_receiver(),
+        next_token: 1,
+        completed_mask: 0,
+        stale_accepted: false,
+        stale_mutated: false,
+        double_lock: false,
+        completed_resurrected: false,
+        non_exclusive_state: false,
+    }
+}
+
+fn is_msg_actively_locked(m: ModelMsg) -> bool {
+    m.phase is .Locked && m.raw_token != 0 && m.remaining > 0
+}
+
+fn is_active_token_for(m: ModelMsg, token: u8) -> bool {
+    token != 0 && is_msg_actively_locked(m) && m.raw_token == token
+}
+
+fn is_active_token(s: ModelState, token: u8) -> bool {
+    is_active_token_for(s.m1, token) || is_active_token_for(s.m2, token)
+}
+
+fn has_active_lock(s: ModelState) -> bool {
+    is_msg_actively_locked(s.m1) || is_msg_actively_locked(s.m2)
+}
+
+fn msg_is_available(m: ModelMsg) -> bool {
+    m.phase is .Active
+}
+
+fn has_available_msg(s: ModelState) -> bool {
+    msg_is_available(s.m1) || msg_is_available(s.m2)
+}
+
+fn next_available_seq(s: ModelState) -> Option<u8> {
+    if msg_is_available(s.m1) {
+        .Some(1)
+    } else if msg_is_available(s.m2) {
+        .Some(2)
+    } else {
+        .None
+    }
+}
+
+fn msg_logical_eq(a: ModelMsg, b: ModelMsg) -> bool {
+    a.phase == b.phase
+        && a.delivery_count == b.delivery_count
+        && a.remaining == b.remaining
+        && (if a.phase is .Locked {
+            a.raw_token == b.raw_token && a.owner == b.owner
+        } else {
+            true
+        })
+}
+
+fn expire_msg(m: ModelMsg) -> ModelMsg {
+    if m.phase is .Locked && m.remaining > 0 {
+        let rem = m.remaining - 1
+        if rem == 0 {
+            let next_phase = if m.delivery_count >= MODEL_MAX_DELIVERY_COUNT {
+                ModelMsgPhase.DeadLettered
+            } else {
+                ModelMsgPhase.Active
+            }
+            // Keep raw_token non-zero until reclaimed, matching QueueEntry.lock_token.
+            ModelMsg {
+                phase: next_phase,
+                delivery_count: m.delivery_count,
+                raw_token: m.raw_token,
+                owner: OWNER_NONE,
+                remaining: 0,
+            }
+        } else {
+            ModelMsg { remaining: rem, ..m }
+        }
+    } else {
+        m
+    }
+}
+
+fn reclaim_msg(m: ModelMsg) -> ModelMsg {
+    if m.remaining == 0 && m.raw_token != 0 {
+        ModelMsg { raw_token: 0, owner: OWNER_NONE, ..m }
+    } else {
+        m
+    }
+}
+
+fn reclaim_all(s: ModelState) -> ModelState {
+    ModelState {
+        m1: reclaim_msg(s.m1),
+        m2: reclaim_msg(s.m2),
+        ..s
+    }
+}
+
+fn find_unreclaimed_token_seq(s: ModelState, token: u8) -> Option<u8> {
+    if token != 0 && s.m1.raw_token == token {
+        .Some(1)
+    } else if token != 0 && s.m2.raw_token == token {
+        .Some(2)
+    } else {
+        .None
+    }
+}
+
+fn is_completed_bit_set(mask: u8, seq: u8) -> bool {
+    let bit: u8 = if seq == 1 { 1 } else { 2 }
+    (mask & bit) != 0
+}
+
+fn set_completed_bit(mask: u8, seq: u8) -> u8 {
+    let bit: u8 = if seq == 1 { 1 } else { 2 }
+    mask | bit
+}
+
+fn receiver_claims_active_seq(slot: ReceiverSlot, m: ModelMsg, seq: u8) -> bool {
+    (slot.held_token != 0 && slot.held_seq == seq && is_active_token_for(m, slot.held_token))
+        || (slot.stale_token != 0 && slot.stale_seq == seq && is_active_token_for(m, slot.stale_token))
+}
+
+fn check_double_lock(s: ModelState) -> bool {
+    let m1_both = receiver_claims_active_seq(s.alice, s.m1, 1)
+        && receiver_claims_active_seq(s.bob, s.m1, 1)
+    let m2_both = receiver_claims_active_seq(s.alice, s.m2, 2)
+        && receiver_claims_active_seq(s.bob, s.m2, 2)
+    let same_active_token = is_msg_actively_locked(s.m1)
+        && is_msg_actively_locked(s.m2)
+        && s.m1.raw_token == s.m2.raw_token
+    m1_both || m2_both || same_active_token
+}
+
+fn msg_has_valid_state(m: ModelMsg) -> bool {
+    match m.phase {
+        .Active => m.owner == OWNER_NONE && m.remaining == 0 && m.delivery_count < MODEL_MAX_DELIVERY_COUNT,
+        .Locked => {
+            (m.owner == OWNER_ALICE || m.owner == OWNER_BOB)
+                && m.raw_token != 0
+                && m.remaining >= 1
+                && m.remaining <= MODEL_LOCK_DURATION_TICKS
+                && m.delivery_count >= 1
+                && m.delivery_count <= MODEL_MAX_DELIVERY_COUNT
+        }
+        .Completed => m.owner == OWNER_NONE && m.remaining == 0 && m.raw_token == 0,
+        .DeadLettered => m.owner == OWNER_NONE && m.remaining == 0,
+    }
+}
+
+fn check_msg_membership(m: ModelMsg, completed_bit: bool) -> bool {
+    if completed_bit {
+        return m.phase is .Completed
+    }
+    msg_has_valid_state(m)
+}
+
+fn check_completion_resurrected(s: ModelState) -> bool {
+    let m1_bad = is_completed_bit_set(s.completed_mask, 1) && !(s.m1.phase is .Completed)
+    let m2_bad = is_completed_bit_set(s.completed_mask, 2) && !(s.m2.phase is .Completed)
+    m1_bad || m2_bad
+}
+
+fn model_receive(s: ModelState, r: u8) -> (ModelState, StepOutcome) {
+    let reclaimed = reclaim_all(s)
+    match next_available_seq(reclaimed) {
+        .None => (reclaimed, .ReceiveEmpty),
+        .Some(seq) => {
+            let resurrected = is_completed_bit_set(reclaimed.completed_mask, seq)
+            let msg = get_msg(reclaimed, seq)
+            let token = reclaimed.next_token
+            let delivery_count = msg.delivery_count + 1
+            let locked_msg = ModelMsg {
+                phase: .Locked,
+                delivery_count,
+                raw_token: token,
+                owner: receiver_owner(r),
+                remaining: MODEL_LOCK_DURATION_TICKS,
+            }
+            let prev_slot = receiver_slot(reclaimed, r)
+            let next_slot = ReceiverSlot {
+                held_token: token,
+                held_seq: seq,
+                stale_token: if prev_slot.held_token != 0 {
+                    prev_slot.held_token
+                } else {
+                    prev_slot.stale_token
+                },
+                stale_seq: if prev_slot.held_token != 0 {
+                    prev_slot.held_seq
+                } else {
+                    prev_slot.stale_seq
+                },
+            }
+            let updated = with_receiver_slot(
+                with_msg(reclaimed, seq, locked_msg),
+                r,
+                next_slot,
+            )
+            let final_state = ModelState {
+                next_token: token + 1,
+                double_lock: updated.double_lock || check_double_lock(updated),
+                completed_resurrected: updated.completed_resurrected
+                    || resurrected
+                    || check_completion_resurrected(updated),
+                ..updated
+            }
+            (final_state, .Received { seq: seq.to_u64(), token: token.to_u64(), delivery_count: delivery_count.to_u64() })
+        }
+    }
+}
+
+fn apply_settle_to_msg(msg: ModelMsg, kind: SettleKind, seq: u8, mask: u8) -> (ModelMsg, u8) {
+    match kind {
+        .Complete => {
+            let done = ModelMsg {
+                phase: .Completed,
+                delivery_count: msg.delivery_count,
+                raw_token: 0,
+                owner: OWNER_NONE,
+                remaining: 0,
+            }
+            (done, set_completed_bit(mask, seq))
+        }
+        .Abandon => {
+            if msg.delivery_count >= MODEL_MAX_DELIVERY_COUNT {
+                let dlq = ModelMsg {
+                    phase: .DeadLettered,
+                    delivery_count: msg.delivery_count,
+                    raw_token: 0,
+                    owner: OWNER_NONE,
+                    remaining: 0,
+                }
+                (dlq, mask)
+            } else {
+                let active = ModelMsg {
+                    phase: .Active,
+                    delivery_count: msg.delivery_count,
+                    raw_token: 0,
+                    owner: OWNER_NONE,
+                    remaining: 0,
+                }
+                (active, mask)
+            }
+        }
+        .DeadLetter => {
+            let dlq = ModelMsg {
+                phase: .DeadLettered,
+                delivery_count: msg.delivery_count,
+                raw_token: 0,
+                owner: OWNER_NONE,
+                remaining: 0,
+            }
+            (dlq, mask)
+        }
+    }
+}
+
+fn model_settle(
+    s: ModelState,
+    r: u8,
+    kind: SettleKind,
+    use_stale: bool,
+) -> (ModelState, StepOutcome) {
+    let slot = receiver_slot(s, r)
+    let token = if use_stale { slot.stale_token } else { slot.held_token }
+    if token == 0 {
+        return (s, .NoToken)
+    }
+
+    let was_stale = !is_active_token(s, token)
+    let before_m1 = s.m1
+    let before_m2 = s.m2
+
+    // Mirror Queue.complete/abandon/dead_letter:
+    // 1. Lookup in active/unreclaimed lock table (locks map).
+    // 2. Check entry.lock_token == token and remaining > 0.
+    // 3. Reclaim expired locks on every settlement attempt.
+    let (next_state, outcome) = match find_unreclaimed_token_seq(s, token) {
+        .None => (reclaim_all(s), StepOutcome.SettledErr(.UnknownOrStaleToken)),
+        .Some(seq) => {
+            let entry = get_msg(s, seq)
+            let expired = entry.raw_token != token || !(entry.phase is .Locked) || entry.remaining == 0
+            let reclaimed = reclaim_all(s)
+            if expired {
+                (reclaimed, StepOutcome.SettledErr(.LockExpired))
+            } else {
+                let current_entry = get_msg(reclaimed, seq)
+                let (settled_msg, next_mask) = apply_settle_to_msg(
+                    current_entry,
+                    kind,
+                    seq,
+                    reclaimed.completed_mask,
+                )
+                let updated_msgs = with_msg(reclaimed, seq, settled_msg)
+                let next_slot = if use_stale {
+                    slot
+                } else {
+                    ReceiverSlot {
+                        held_token: 0,
+                        held_seq: 0,
+                        stale_token: token,
+                        stale_seq: seq,
+                    }
+                }
+                let updated = with_receiver_slot(
+                    ModelState { completed_mask: next_mask, ..updated_msgs },
+                    r,
+                    next_slot,
+                )
+                (updated, StepOutcome.SettledOk)
+            }
+        }
+    }
+
+    let accepted = outcome is .SettledOk
+    let mutated = !msg_logical_eq(before_m1, next_state.m1)
+        || !msg_logical_eq(before_m2, next_state.m2)
+    let final_state = ModelState {
+        stale_accepted: next_state.stale_accepted || (was_stale && accepted),
+        stale_mutated: next_state.stale_mutated || (was_stale && mutated),
+        double_lock: next_state.double_lock || check_double_lock(next_state),
+        completed_resurrected: next_state.completed_resurrected
+            || check_completion_resurrected(next_state),
+        ..next_state
+    }
+    (final_state, outcome)
+}
+
+fn model_tick(s: ModelState) -> (ModelState, StepOutcome) {
+    let next = ModelState {
+        m1: expire_msg(s.m1),
+        m2: expire_msg(s.m2),
+        ..s
+    }
+    let checked = ModelState {
+        double_lock: next.double_lock || check_double_lock(next),
+        completed_resurrected: next.completed_resurrected || check_completion_resurrected(next),
+        ..next
+    }
+    (checked, .Ticked)
+}
+
+fn model_step_outcome(s: ModelState, a: ModelAction) -> (ModelState, StepOutcome) {
+    match a {
+        .Receive(r) => model_receive(s, r),
+        .Complete(r) => model_settle(s, r, .Complete, false),
+        .CompleteStale(r) => model_settle(s, r, .Complete, true),
+        .Abandon(r) => model_settle(s, r, .Abandon, false),
+        .AbandonStale(r) => model_settle(s, r, .Abandon, true),
+        .DeadLetter(r) => model_settle(s, r, .DeadLetter, false),
+        .DeadLetterStale(r) => model_settle(s, r, .DeadLetter, true),
+        .Tick => model_tick(s),
+    }
+}
+
+impl verify.Model<ModelState, ModelAction> for QueueModel {
+    fn init(_m: QueueModel, mut out: Vec<ModelState>) {
+        out.push(initial_model_state())
+    }
+
+    fn actions(_m: QueueModel, s: ModelState, mut out: Vec<ModelAction>) {
+        if has_available_msg(s) {
+            out.push(.Receive(RECEIVER_ALICE))
+            out.push(.Receive(RECEIVER_BOB))
+        }
+        if s.alice.held_token != 0 {
+            out.push(.Complete(RECEIVER_ALICE))
+            out.push(.Abandon(RECEIVER_ALICE))
+            out.push(.DeadLetter(RECEIVER_ALICE))
+        }
+        if s.bob.held_token != 0 {
+            out.push(.Complete(RECEIVER_BOB))
+            out.push(.Abandon(RECEIVER_BOB))
+            out.push(.DeadLetter(RECEIVER_BOB))
+        }
+        if s.alice.stale_token != 0 && !is_active_token(s, s.alice.stale_token) {
+            out.push(.CompleteStale(RECEIVER_ALICE))
+            out.push(.AbandonStale(RECEIVER_ALICE))
+            out.push(.DeadLetterStale(RECEIVER_ALICE))
+        }
+        if s.bob.stale_token != 0 && !is_active_token(s, s.bob.stale_token) {
+            out.push(.CompleteStale(RECEIVER_BOB))
+            out.push(.AbandonStale(RECEIVER_BOB))
+            out.push(.DeadLetterStale(RECEIVER_BOB))
+        }
+        if has_active_lock(s) {
+            out.push(.Tick)
+        }
+    }
+
+    fn step(_m: QueueModel, s: ModelState, a: ModelAction) -> Option<ModelState> {
+        let (next, _outcome) = model_step_outcome(s, a)
+        .Some(next)
+    }
+
+    fn check(_m: QueueModel, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.double_lock || check_double_lock(s) {
+            broken.push(verify.FailureId.invariant(
+                "exclusive_lock_ownership",
+                .Custom("both receivers held an active lock on the same message or duplicate token"),
+            ))
+        }
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant(
+                "stale_token_rejected",
+                .Custom("stale, expired, or superseded token settlement unexpectedly succeeded"),
+            ))
+        }
+        if s.stale_mutated {
+            broken.push(verify.FailureId.invariant(
+                "stale_token_no_mutation",
+                .Custom("stale, expired, or superseded token settlement mutated queue state"),
+            ))
+        }
+        if s.completed_resurrected || check_completion_resurrected(s) {
+            broken.push(verify.FailureId.invariant(
+                "completion_permanence",
+                .Custom("completed message reappeared in active, locked, or dead-lettered state"),
+            ))
+        }
+        let m1_ok = check_msg_membership(s.m1, is_completed_bit_set(s.completed_mask, 1))
+        let m2_ok = check_msg_membership(s.m2, is_completed_bit_set(s.completed_mask, 2))
+        if s.non_exclusive_state || !m1_ok || !m2_ok {
+            broken.push(verify.FailureId.invariant(
+                "exclusive_state_membership",
+                .Custom("message violated exclusive active/locked/dead-lettered/completed state"),
+            ))
+        }
+        if s.next_token > 1 + MODEL_NUM_MESSAGES * MODEL_MAX_DELIVERY_COUNT {
+            broken.push(verify.FailureId.invariant(
+                "token_bound",
+                .Custom("next_token exceeded bounded delivery limit"),
+            ))
+        }
+    }
+}
+
+fn receiver_label(r: u8) -> str {
+    if r == RECEIVER_ALICE { "Alice" } else { "Bob" }
+}
+
+impl verify.Named<ModelAction> for QueueModel {
+    fn action_name(_m: QueueModel, a: ModelAction) -> str {
+        match a {
+            .Receive(r) => "Receive(${receiver_label(r)})",
+            .Complete(r) => "Complete(${receiver_label(r)})",
+            .CompleteStale(r) => "CompleteStale(${receiver_label(r)})",
+            .Abandon(r) => "Abandon(${receiver_label(r)})",
+            .AbandonStale(r) => "AbandonStale(${receiver_label(r)})",
+            .DeadLetter(r) => "DeadLetter(${receiver_label(r)})",
+            .DeadLetterStale(r) => "DeadLetterStale(${receiver_label(r)})",
+            .Tick => "Tick",
+        }
+    }
+}
+
+fn model_phase_to_message_state(p: ModelMsgPhase) -> MessageState {
+    match p {
+        .Active => .Active,
+        .Locked => .Locked,
+        .DeadLettered => .DeadLettered,
+        .Completed => .Absent,
+    }
+}
+
+fn message_state_eq(a: MessageState, b: MessageState) -> bool {
+    match (a, b) {
+        (.Active, .Active) => true,
+        (.Locked, .Locked) => true,
+        (.DeadLettered, .DeadLettered) => true,
+        (.Absent, .Absent) => true,
+        _ => false,
+    }
+}
+
+fn settlement_err_eq(a: SettlementError, b: SettlementError) -> bool {
+    match (a, b) {
+        (.UnknownOrStaleToken, .UnknownOrStaleToken) => true,
+        (.LockExpired, .LockExpired) => true,
+        _ => false,
+    }
+}
+
+fn settlement_result_to_outcome(res: Result<(), SettlementError>) -> StepOutcome {
+    match res {
+        .Ok(()) => .SettledOk,
+        .Err(e) => .SettledErr(e),
+    }
+}
+
+fn outcomes_match(want: StepOutcome, got: StepOutcome) -> bool {
+    match (want, got) {
+        (.Received { seq: s1, token: t1, delivery_count: c1 }, .Received { seq: s2, token: t2, delivery_count: c2 }) => {
+            s1 == s2 && t1 == t2 && c1 == c2
+        }
+        (.ReceiveEmpty, .ReceiveEmpty) => true,
+        (.SettledOk, .SettledOk) => true,
+        (.SettledErr(e1), .SettledErr(e2)) => settlement_err_eq(e1, e2),
+        (.NoToken, .NoToken) => true,
+        (.Ticked, .Ticked) => true,
+        _ => false,
+    }
+}
+
+/// Replays an action sequence step-by-step against both the pure model and the real Queue
+/// under `std.sys.Clock.Test`, asserting identical outcomes, queue invariants, and message
+/// states after every action.
+fn replay_sequence(actions: [ModelAction]) -> bool needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let q = Queue.with_config(MODEL_LOCK_DURATION_NS, MODEL_MAX_DELIVERY_COUNT.to_u64())
+    let s1 = q.enqueue_with_id([1u8], .Some("m1"))
+    let s2 = q.enqueue_with_id([2u8], .Some("m2"))
+    if s1 != 1 || s2 != 2 || !q.check_invariants() {
+        return false
+    }
+
+    let state = initial_model_state()
+    for action in actions {
+        let (next_state, model_out) = model_step_outcome(state, action)
+        let queue_out = match action {
+            .Receive(_) => match q.receive_peek_lock() {
+                .Some(d) => StepOutcome.Received {
+                    seq: d.message.sequence_number,
+                    token: d.lock_token,
+                    delivery_count: d.delivery_count,
+                },
+                .None => StepOutcome.ReceiveEmpty,
+            },
+            .Complete(r) => {
+                let tok = receiver_slot(state, r).held_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.complete(tok.to_u64()))
+                }
+            }
+            .CompleteStale(r) => {
+                let tok = receiver_slot(state, r).stale_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.complete(tok.to_u64()))
+                }
+            }
+            .Abandon(r) => {
+                let tok = receiver_slot(state, r).held_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.abandon(tok.to_u64()))
+                }
+            }
+            .AbandonStale(r) => {
+                let tok = receiver_slot(state, r).stale_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.abandon(tok.to_u64()))
+                }
+            }
+            .DeadLetter(r) => {
+                let tok = receiver_slot(state, r).held_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.dead_letter(tok.to_u64(), MODEL_DEAD_LETTER_REASON))
+                }
+            }
+            .DeadLetterStale(r) => {
+                let tok = receiver_slot(state, r).stale_token
+                if tok == 0 {
+                    StepOutcome.NoToken
+                } else {
+                    settlement_result_to_outcome(q.dead_letter(tok.to_u64(), MODEL_DEAD_LETTER_REASON))
+                }
+            }
+            .Tick => {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: MODEL_TICK_NS.to_i64() })
+                StepOutcome.Ticked
+            }
+        }
+
+        if !outcomes_match(model_out, queue_out) {
+            return false
+        }
+        if !q.check_invariants() {
+            return false
+        }
+        if !message_state_eq(model_phase_to_message_state(next_state.m1.phase), q.message_state(1)) {
+            return false
+        }
+        if !message_state_eq(model_phase_to_message_state(next_state.m2.phase), q.message_state(2)) {
+            return false
+        }
+        if next_state.stale_accepted
+            || next_state.stale_mutated
+            || next_state.double_lock
+            || next_state.completed_resurrected
+            || next_state.non_exclusive_state
+        {
+            return false
+        }
+        state = next_state
+    }
+    true
+}
+
+fn action_from_index(s: ModelState, idx: u64) -> Option<ModelAction> {
+    let legal: Vec<ModelAction> = []
+    let model = QueueModel {}
+    verify.Model.actions(model, s, mut legal)
+    if legal.is_empty() {
+        .None
+    } else {
+        .Some(legal[idx % legal.len()])
+    }
+}
+
+test "bounded model exhaustively proves lock ownership and stale-token safety" {
+    let sp = verify.spec<QueueModel, ModelState, ModelAction>(QueueModel {})
+    let explored = sp.try_explore(.{ name: "servicebus_queue_model" })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    match explored.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 2211
+            assert edges == 18152
+            assert depth == 12
+        }
+        _ => assert false,
+    }
+}
+
+test "regression: stale complete from abandoned or expired token cannot disturb newer lock" {
+    provide { std.sys.Clock.Test } {
+        // Exact 4-step shortest counterexample found by the BFS model checker when
+        // lock_token matching was deliberately bypassed during local fault injection:
+        // [Receive(Alice), Abandon(Alice), Receive(Alice), CompleteStale(Alice)].
+        let counterexample: [ModelAction; 4] = [
+            .Receive(RECEIVER_ALICE),
+            .Abandon(RECEIVER_ALICE),
+            .Receive(RECEIVER_ALICE),
+            .CompleteStale(RECEIVER_ALICE),
+        ]
+        assert replay_sequence(counterexample)
+
+        // Direct assertion against the real Queue for the exact 4-step counterexample.
+        let q1 = Queue.with_config(MODEL_LOCK_DURATION_NS, MODEL_MAX_DELIVERY_COUNT.to_u64())
+        let seq1 = q1.enqueue_with_id([1u8], .Some("counterexample-4-step"))
+        let .Some(first) = q1.receive_peek_lock() else { assert false; return }
+        assert first.message.sequence_number == seq1
+        assert first.lock_token == 1
+        assert first.delivery_count == 1
+        assert q1.abandon(first.lock_token) is .Ok(())
+
+        let .Some(second) = q1.receive_peek_lock() else { assert false; return }
+        assert second.message.sequence_number == seq1
+        assert second.lock_token == 2
+        assert second.delivery_count == 2
+
+        assert q1.complete(first.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q1.message_state(seq1) is .Locked
+        assert q1.locked_len() == 1
+        assert q1.active_len() == 0
+        assert q1.dead_letter_len() == 0
+        assert q1.check_invariants()
+
+        assert q1.complete(second.lock_token) is .Ok(())
+        assert q1.message_state(seq1) is .Absent
+        assert q1.receive_peek_lock().is_none()
+        assert q1.check_invariants()
+
+        // Cross-receiver expiry variant: Alice's lock expires after 2 ticks,
+        // Bob acquires seq 1 (token 2), Alice attempts Complete(Alice) with stale token 1.
+        let expiry_cross_receiver: [ModelAction; 5] = [
+            .Receive(RECEIVER_ALICE),
+            .Tick,
+            .Tick,
+            .Receive(RECEIVER_BOB),
+            .Complete(RECEIVER_ALICE),
+        ]
+        assert replay_sequence(expiry_cross_receiver)
+
+        let q = Queue.with_config(MODEL_LOCK_DURATION_NS, MODEL_MAX_DELIVERY_COUNT.to_u64())
+        let seq = q.enqueue_with_id([1u8], .Some("counterexample-expiry"))
+        let .Some(alice) = q.receive_peek_lock() else { assert false; return }
+        assert alice.message.sequence_number == seq
+        assert alice.lock_token == 1
+        assert alice.delivery_count == 1
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: MODEL_TICK_NS.to_i64() })
+        std.sys.Clock.Test.advance(std.time.Duration { ns: MODEL_TICK_NS.to_i64() })
+
+        let .Some(bob) = q.receive_peek_lock() else { assert false; return }
+        assert bob.message.sequence_number == seq
+        assert bob.lock_token == 2
+        assert bob.delivery_count == 2
+
+        assert q.complete(alice.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.message_state(seq) is .Locked
+        assert q.locked_len() == 1
+        assert q.active_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.check_invariants()
+
+        assert q.complete(bob.lock_token) is .Ok(())
+        assert q.message_state(seq) is .Absent
+        assert q.receive_peek_lock().is_none()
+        assert q.check_invariants()
+    }
+}
+
+test "replay boundary sequences match model and real queue" {
+    provide { std.sys.Clock.Test } {
+        // Exact-expiry settlement returns LockExpired, then redelivers to Bob,
+        // and Alice's repeated settlement returns UnknownOrStaleToken.
+        let exact_expiry: [ModelAction; 7] = [
+            .Receive(RECEIVER_ALICE),
+            .Tick,
+            .Tick,
+            .Complete(RECEIVER_ALICE),
+            .Receive(RECEIVER_BOB),
+            .Complete(RECEIVER_ALICE),
+            .Complete(RECEIVER_BOB),
+        ]
+        assert replay_sequence(exact_expiry)
+
+        // Abandon exhaustion across two deliveries moves message 1 directly to DLQ
+        // while message 2 completes cleanly.
+        let abandon_exhaust: [ModelAction; 7] = [
+            .Receive(RECEIVER_ALICE),
+            .Abandon(RECEIVER_ALICE),
+            .Receive(RECEIVER_BOB),
+            .Abandon(RECEIVER_BOB),
+            .AbandonStale(RECEIVER_BOB),
+            .Receive(RECEIVER_ALICE),
+            .Complete(RECEIVER_ALICE),
+        ]
+        assert replay_sequence(abandon_exhaust)
+
+        // Timeout exhaustion on delivery 2 dead-letters message 1 without redelivery.
+        let timeout_exhaust: [ModelAction; 9] = [
+            .Receive(RECEIVER_ALICE),
+            .Tick,
+            .Tick,
+            .Receive(RECEIVER_BOB),
+            .Tick,
+            .Tick,
+            .DeadLetter(RECEIVER_BOB),
+            .Receive(RECEIVER_ALICE),
+            .Complete(RECEIVER_ALICE),
+        ]
+        assert replay_sequence(timeout_exhaust)
+
+        // Explicit dead-lettering + stale dead-letter/complete/abandon probes.
+        let explicit_dlq: [ModelAction; 8] = [
+            .Receive(RECEIVER_ALICE),
+            .Receive(RECEIVER_BOB),
+            .DeadLetter(RECEIVER_ALICE),
+            .DeadLetterStale(RECEIVER_ALICE),
+            .CompleteStale(RECEIVER_ALICE),
+            .AbandonStale(RECEIVER_ALICE),
+            .Complete(RECEIVER_BOB),
+            .CompleteStale(RECEIVER_BOB),
+        ]
+        assert replay_sequence(explicit_dlq)
+
+        // Dual-receiver interleaving with superseding locks and completion permanence.
+        let dual_interleave: [ModelAction; 11] = [
+            .Receive(RECEIVER_ALICE),
+            .Tick,
+            .Receive(RECEIVER_BOB),
+            .Tick,
+            .Receive(RECEIVER_ALICE),
+            .Abandon(RECEIVER_BOB),
+            .Complete(RECEIVER_ALICE),
+            .CompleteStale(RECEIVER_ALICE),
+            .Tick,
+            .Tick,
+            .DeadLetter(RECEIVER_ALICE),
+        ]
+        assert replay_sequence(dual_interleave)
+    }
+}
+
+test "property-generated traces conform between model and real queue" {
+    verify.property(seed: 515, trials: 150, name: "queue_model_replay") { mut t =>
+        let steps = t.uint_span(1, 20)
+        let actions: Vec<ModelAction> = []
+        let state = initial_model_state()
+        for _ in 0..steps {
+            let pick = t.pick(16)
+            let .Some(action) = action_from_index(state, pick) else { break () }
+            actions.push(action)
+            let (next_state, _out) = model_step_outcome(state, action)
+            state = next_state
+        }
+        provide { std.sys.Clock.Test } {
+            replay_sequence(actions)
+        }
+    }
+}
