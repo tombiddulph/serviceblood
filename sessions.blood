@@ -1,0 +1,1322 @@
+namespace servicebus_blood.sessions
+
+/// Errors returned by session-enabled queue operations.
+@derive(Copy)
+pub enum SessionError {
+    /// Enqueue or schedule attempted without a non-empty `metadata.session_id`.
+    MissingSessionId,
+    /// The referenced session does not exist.
+    SessionNotFound,
+    /// The session is currently locked by another receiver.
+    SessionLocked,
+    /// The supplied session lock token matched the session's lock, but it has expired
+    /// (`now >= locked_until_ns`). The expired lock has been reclaimed.
+    SessionLockExpired,
+    /// The supplied session lock token does not match the session's current active lock
+    /// (never issued, already released, or superseded by a newer owner).
+    InvalidSessionLockToken,
+    /// An underlying message-level settlement, renewal, or deferral failed.
+    MessageSettlement(servicebus_blood.SettlementError),
+}
+
+/// An active lease representing exclusive ownership of a session.
+///
+/// Expiry boundary semantics:
+/// A session lock granted at `acquired_at_ns` with `session_lock_duration_ns`
+/// expires at `locked_until_ns = acquired_at_ns + session_lock_duration_ns`.
+/// The lock is active strictly while `now < locked_until_ns` (half-open interval
+/// `[acquired_at_ns, locked_until_ns)`). At `now == locked_until_ns` and later,
+/// the lock is expired, its unsettled message locks are abandoned on reclaim,
+/// and another receiver may acquire the session with a fresh monotonic token.
+pub struct SessionLease {
+    pub session_id: str,
+    pub session_lock_token: u64,
+    pub locked_until_ns: u64,
+}
+
+@derive(Copy)
+struct DedupRecord {
+    seen_at_ns: u64,
+    sequence_number: u64,
+}
+
+struct SessionEntry {
+    queue: servicebus_blood.Queue,
+    /// 0 when unlocked; strictly monotonic values >= 1 when locked.
+    session_lock_token: u64,
+    /// Valid when `session_lock_token != 0`. Active iff `now < locked_until_ns`.
+    locked_until_ns: u64,
+    /// Arbitrary binary session state; `Some([])` is preserved distinctly from `None`.
+    state: Option<Vec<u8>>,
+    /// Maps inner per-session queue sequence number -> global SessionQueue sequence number.
+    local_to_global_seq: Map<u64, u64>,
+    /// Maps global SessionQueue sequence number -> inner per-session queue sequence number.
+    global_to_local_seq: Map<u64, u64>,
+    /// Maps global message lock token -> inner per-session queue lock token.
+    global_to_local_lock: Map<u64, u64>,
+    /// Local message lock tokens issued during the current session lease.
+    active_local_msg_locks: Vec<u64>,
+}
+
+fn clone_opt_bytes(opt: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match opt {
+        .Some(bytes) => .Some(bytes.clone()),
+        .None => .None,
+    }
+}
+
+fn is_window_expired(seen_at_ns: u64, window_ns: u64, now: u64) -> bool {
+    now >= seen_at_ns && (now - seen_at_ns) >= window_ns
+}
+
+fn remap_queued_message(
+    move msg: servicebus_blood.QueuedMessage,
+    global_seq: u64,
+) -> servicebus_blood.QueuedMessage {
+    servicebus_blood.QueuedMessage {
+        sequence_number: global_seq,
+        enqueued_at_ns: msg.enqueued_at_ns,
+        body: msg.body,
+        message_id: msg.message_id,
+        metadata: msg.metadata,
+    }
+}
+
+fn remap_locked_delivery(
+    move delivery: servicebus_blood.LockedDelivery,
+    global_seq: u64,
+    global_lock_token: u64,
+) -> servicebus_blood.LockedDelivery {
+    servicebus_blood.LockedDelivery {
+        message: remap_queued_message(move delivery.message, global_seq),
+        lock_token: global_lock_token,
+        locked_until_ns: delivery.locked_until_ns,
+        delivery_count: delivery.delivery_count,
+    }
+}
+
+fn remap_dead_letter(
+    move dlq: servicebus_blood.DeadLetterMessage,
+    global_seq: u64,
+) -> servicebus_blood.DeadLetterMessage {
+    servicebus_blood.DeadLetterMessage {
+        message: remap_queued_message(move dlq.message, global_seq),
+        delivery_count: dlq.delivery_count,
+        reason: dlq.reason,
+        dead_lettered_at_ns: dlq.dead_lettered_at_ns,
+    }
+}
+
+fn make_inner_options(options: servicebus_blood.QueueOptions) -> servicebus_blood.QueueOptions {
+    servicebus_blood.QueueOptions {
+        lock_duration_ns: options.lock_duration_ns,
+        max_delivery_count: options.max_delivery_count,
+        default_message_ttl_ns: options.default_message_ttl_ns,
+        dead_lettering_on_message_expiration: options.dead_lettering_on_message_expiration,
+        // Deduplication is enforced globally across the SessionQueue.
+        requires_duplicate_detection: false,
+        duplicate_detection_window_ns: options.duplicate_detection_window_ns,
+    }
+}
+
+fn new_session_entry(inner_options: servicebus_blood.QueueOptions) -> SessionEntry {
+    SessionEntry {
+        queue: servicebus_blood.Queue.with_options(inner_options),
+        session_lock_token: 0,
+        locked_until_ns: 0,
+        state: .None,
+        local_to_global_seq: Map.new<u64, u64>(),
+        global_to_local_seq: Map.new<u64, u64>(),
+        global_to_local_lock: Map.new<u64, u64>(),
+        active_local_msg_locks: Vec.new<u64>(),
+    }
+}
+
+fn abandon_entry_message_locks(mut entry: SessionEntry) needs { std.sys.Clock } {
+    let i = 0u64
+    while i < entry.active_local_msg_locks.len() {
+        let local_tok = entry.active_local_msg_locks[i]
+        let _ = entry.queue.abandon(local_tok)
+        i = i + 1
+    }
+    entry.queue.reclaim()
+    entry.active_local_msg_locks = Vec.new<u64>()
+    entry.global_to_local_lock = Map.new<u64, u64>()
+}
+
+fn remove_local_lock_tracking(mut locks: Vec<u64>, target: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < locks.len() {
+        let tok = locks[i]
+        if tok != target {
+            out.push(tok)
+        }
+        i = i + 1
+    }
+    out
+}
+
+fn validate_session_id(metadata: servicebus_blood.MessageMetadata) -> Result<str, SessionError> {
+    match metadata.session_id {
+        .Some(sid) => {
+            if sid.is_empty() {
+                .Err(.MissingSessionId)
+            } else {
+                .Ok(sid.clone())
+            }
+        }
+        .None => .Err(.MissingSessionId),
+    }
+}
+
+fn lookup_global_seq(entry: SessionEntry, local_seq: u64) -> u64 {
+    match entry.local_to_global_seq.get_cloned(local_seq) {
+        .Some(gs) => gs,
+        .None => local_seq,
+    }
+}
+
+/// A session-enabled in-memory FIFO queue enforcing exclusive session lock ownership,
+/// per-session FIFO ordering by global monotonic sequence number, persistent binary
+/// session state, and session-gated message delivery/settlement/deferral/DLQ operations.
+pub struct SessionQueue {
+    priv sessions: Map<str, SessionEntry>,
+    priv session_order: Vec<str>,
+    priv dedup_entries: Map<str, DedupRecord>,
+    priv dedup_order: Map<u64, str>,
+    priv dedup_front_index: u64,
+    priv dedup_next_index: u64,
+    priv next_global_sequence: u64,
+    priv next_session_lock_token: u64,
+    priv next_msg_lock_token: u64,
+    priv options: servicebus_blood.QueueOptions,
+    priv session_lock_duration_ns: u64,
+}
+
+/// Creates a session-enabled queue with default `QueueOptions`.
+pub fn SessionQueue.new() -> SessionQueue {
+    SessionQueue.with_options(servicebus_blood.QueueOptions.default())
+}
+
+/// Creates a session-enabled queue using `options.lock_duration_ns` for both
+/// session locks and message PeekLocks.
+pub fn SessionQueue.with_options(options: servicebus_blood.QueueOptions) -> SessionQueue {
+    SessionQueue.with_session_lock_duration(options, options.lock_duration_ns)
+}
+
+/// Creates a session-enabled queue with an explicit session lock duration distinct
+/// from the per-message PeekLock duration in `options`.
+pub fn SessionQueue.with_session_lock_duration(
+    options: servicebus_blood.QueueOptions,
+    session_lock_duration_ns: u64,
+) -> SessionQueue {
+    let clamped_max = if options.max_delivery_count == 0 { 1 } else { options.max_delivery_count }
+    let normalized = servicebus_blood.QueueOptions {
+        max_delivery_count: clamped_max,
+        ..options
+    }
+    SessionQueue {
+        sessions: Map.new<str, SessionEntry>(),
+        session_order: Vec.new<str>(),
+        dedup_entries: Map.new<str, DedupRecord>(),
+        dedup_order: Map.new<u64, str>(),
+        dedup_front_index: 1,
+        dedup_next_index: 1,
+        next_global_sequence: 1,
+        next_session_lock_token: 1,
+        next_msg_lock_token: 1,
+        options: normalized,
+        session_lock_duration_ns,
+    }
+}
+
+fn SessionQueue.ensure_session(mut sq: SessionQueue, session_id: str) {
+    if sq.sessions.get_view(session_id).is_none() {
+        let owned = session_id.clone()
+        sq.session_order.push(owned.clone())
+        sq.sessions.insert(owned, new_session_entry(make_inner_options(sq.options)))
+    }
+}
+
+fn SessionQueue.prune_dedup_history(mut sq: SessionQueue, now: u64) {
+    while sq.dedup_front_index < sq.dedup_next_index {
+        let expired = match sq.dedup_order.get_view(sq.dedup_front_index) {
+            .Some(id) => match sq.dedup_entries.get_view(id) {
+                .Some(rec) => is_window_expired(rec.seen_at_ns, sq.options.duplicate_detection_window_ns, now),
+                .None => true,
+            }
+            .None => true,
+        }
+        if !expired {
+            return
+        }
+        if sq.dedup_order.remove(sq.dedup_front_index) is .Some(id) {
+            let should_remove = match sq.dedup_entries.get_view(id) {
+                .Some(rec) => is_window_expired(rec.seen_at_ns, sq.options.duplicate_detection_window_ns, now),
+                .None => false,
+            }
+            if should_remove {
+                sq.dedup_entries.remove(id)
+            }
+        }
+        sq.dedup_front_index = sq.dedup_front_index + 1
+    }
+}
+
+fn SessionQueue.reclaim_session(mut sq: SessionQueue, session_id: str, now: u64) needs { std.sys.Clock } {
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        if entry.session_lock_token != 0 && now >= entry.locked_until_ns {
+            entry.session_lock_token = 0
+            entry.locked_until_ns = 0
+            abandon_entry_message_locks(mut entry)
+        } else {
+            entry.queue.reclaim()
+        }
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+}
+
+/// Reclaims all expired session locks (abandoning their unsettled message deliveries),
+/// expired message locks, due scheduled messages, TTL-expired messages, and expired
+/// duplicate-detection entries.
+pub fn SessionQueue.reclaim(mut sq: SessionQueue) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    sq.reclaim_all(now)
+}
+
+fn SessionQueue.reclaim_all(mut sq: SessionQueue, now: u64) needs { std.sys.Clock } {
+    if sq.options.requires_duplicate_detection {
+        sq.prune_dedup_history(now)
+    }
+    let i = 0u64
+    while i < sq.session_order.len() {
+        let sid = sq.session_order[i].clone()
+        sq.reclaim_session(sid, now)
+        i = i + 1
+    }
+}
+
+/// Validates that `session_id` exists and is actively locked with `session_lock_token`
+/// (`now < locked_until_ns`), reclaiming expired session locks as needed.
+fn SessionQueue.validate_and_reclaim(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    now: u64,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    if session_lock_token == 0 {
+        sq.reclaim_all(now)
+        if sq.sessions.get_view(session_id).is_none() {
+            return .Err(.SessionNotFound)
+        }
+        return .Err(.InvalidSessionLockToken)
+    }
+
+    // Check status without holding a view across mutations:
+    // 0 = active & matching
+    // 1 = session not found
+    // 2 = invalid/stale token (0 or different token)
+    // 3 = matching token but expired
+    let status: u8 = match sq.sessions.get_view(session_id) {
+        .None => 1,
+        .Some(entry) => {
+            if entry.session_lock_token == 0 || entry.session_lock_token != session_lock_token {
+                2
+            } else if now >= entry.locked_until_ns {
+                3
+            } else {
+                0
+            }
+        }
+    }
+
+    if status == 1 {
+        sq.reclaim_all(now)
+        return .Err(.SessionNotFound)
+    }
+    if status == 2 {
+        sq.reclaim_all(now)
+        return .Err(.InvalidSessionLockToken)
+    }
+    if status == 3 {
+        sq.reclaim_session(session_id, now)
+        return .Err(.SessionLockExpired)
+    }
+    .Ok(())
+}
+
+/// Enqueues a message with mandatory non-empty `metadata.session_id`.
+///
+/// Assigns a strictly monotonic global sequence number across all sessions.
+/// Returns `Err(SessionError.MissingSessionId)` if `metadata.session_id` is
+/// `None` or empty `""`. When `requires_duplicate_detection` is enabled on the
+/// queue, duplicates within the detection window return `Ok(DuplicateIgnored(seq))`.
+pub fn SessionQueue.enqueue_message(
+    mut sq: SessionQueue,
+    body: [u8],
+    message_id: Option<str>,
+    metadata: servicebus_blood.MessageMetadata,
+) -> Result<servicebus_blood.EnqueueOutcome, SessionError> needs { std.sys.Clock } {
+    let session_id = match validate_session_id(metadata) {
+        .Ok(sid) => sid,
+        .Err(err) => return .Err(err),
+    }
+
+    let now = std.sys.Clock.now()
+    if sq.options.requires_duplicate_detection {
+        sq.prune_dedup_history(now)
+        if message_id is .Some(id) {
+            if sq.dedup_entries.get_view(id) is .Some(rec) {
+                if !is_window_expired(rec.seen_at_ns, sq.options.duplicate_detection_window_ns, now) {
+                    return .Ok(.DuplicateIgnored(rec.sequence_number))
+                }
+            }
+        }
+    }
+
+    sq.ensure_session(session_id)
+    let global_seq = sq.next_global_sequence
+    sq.next_global_sequence = global_seq + 1
+
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        let local_seq = match entry.queue.enqueue_message(body, message_id, metadata) {
+            .Enqueued(s) => s,
+            .DuplicateIgnored(s) => s,
+        }
+        entry.local_to_global_seq.insert(local_seq, global_seq)
+        entry.global_to_local_seq.insert(global_seq, local_seq)
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+
+    if sq.options.requires_duplicate_detection {
+        if message_id is .Some(id) {
+            let owned_id = id.clone()
+            let idx = sq.dedup_next_index
+            sq.dedup_next_index = idx + 1
+            sq.dedup_order.insert(idx, owned_id.clone())
+            sq.dedup_entries.insert(owned_id, DedupRecord {
+                seen_at_ns: now,
+                sequence_number: global_seq,
+            })
+        }
+    }
+
+    .Ok(.Enqueued(global_seq))
+}
+
+/// Schedules a message with mandatory non-empty `metadata.session_id` to become
+/// active at monotonic timestamp `enqueue_at_ns`.
+pub fn SessionQueue.schedule_message(
+    mut sq: SessionQueue,
+    body: [u8],
+    message_id: Option<str>,
+    metadata: servicebus_blood.MessageMetadata,
+    enqueue_at_ns: u64,
+) -> Result<u64, SessionError> needs { std.sys.Clock } {
+    let session_id = match validate_session_id(metadata) {
+        .Ok(sid) => sid,
+        .Err(err) => return .Err(err),
+    }
+
+    sq.ensure_session(session_id)
+    let global_seq = sq.next_global_sequence
+    sq.next_global_sequence = global_seq + 1
+
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        let local_seq = entry.queue.schedule_message(body, message_id, metadata, enqueue_at_ns)
+        entry.local_to_global_seq.insert(local_seq, global_seq)
+        entry.global_to_local_seq.insert(global_seq, local_seq)
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+
+    .Ok(global_seq)
+}
+
+/// Accepts an exclusive lock on the named session.
+///
+/// Reclaims expired session locks first. Fails with `Err(SessionError.SessionLocked)`
+/// if `session_id` already has an active lock (`now < locked_until_ns`).
+/// Creates the session entry if it does not yet exist so callers can accept
+/// empty sessions or manage session state before messages arrive.
+pub fn SessionQueue.accept_session(
+    mut sq: SessionQueue,
+    session_id: str,
+) -> Result<SessionLease, SessionError> needs { std.sys.Clock } {
+    if session_id.is_empty() {
+        return .Err(.MissingSessionId)
+    }
+    let now = std.sys.Clock.now()
+    sq.ensure_session(session_id)
+    sq.reclaim_session(session_id, now)
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    if entry.session_lock_token != 0 && now < entry.locked_until_ns {
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.SessionLocked)
+    }
+
+    let token = sq.next_session_lock_token
+    sq.next_session_lock_token = token + 1
+    let locked_until_ns = now + sq.session_lock_duration_ns
+    entry.session_lock_token = token
+    entry.locked_until_ns = locked_until_ns
+    sq.sessions.insert(session_id.clone(), entry)
+
+    .Ok(SessionLease {
+        session_id: session_id.clone(),
+        session_lock_token: token,
+        locked_until_ns,
+    })
+}
+
+/// Reclaims expired session locks, then selects and locks the unlocked session
+/// whose oldest available message has the lowest global sequence number
+/// (fair FIFO across unlocked sessions).
+pub fn SessionQueue.accept_next_session(
+    mut sq: SessionQueue,
+) -> Option<SessionLease> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    sq.reclaim_all(now)
+
+    let found = false
+    let best_sid: str = ""
+    let best_seq = 0u64
+
+    let i = 0u64
+    while i < sq.session_order.len() {
+        let sid = sq.session_order[i].clone()
+        if sq.sessions.get_view(sid) is .Some(entry) {
+            if entry.session_lock_token == 0 {
+                if entry.queue.peek() is .Some(msg) {
+                    let gseq = match entry.local_to_global_seq.get_cloned(msg.sequence_number) {
+                        .Some(g) => g,
+                        .None => msg.sequence_number,
+                    }
+                    if !found || gseq < best_seq {
+                        found = true
+                        best_sid = sid
+                        best_seq = gseq
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    if !found {
+        return .None
+    }
+
+    let .Some(entry) = sq.sessions.remove(best_sid) else { return .None }
+    let token = sq.next_session_lock_token
+    sq.next_session_lock_token = token + 1
+    let locked_until_ns = now + sq.session_lock_duration_ns
+    entry.session_lock_token = token
+    entry.locked_until_ns = locked_until_ns
+    sq.sessions.insert(best_sid.clone(), entry)
+
+    .Some(SessionLease {
+        session_id: best_sid,
+        session_lock_token: token,
+        locked_until_ns,
+    })
+}
+
+/// Extends the expiration of an active session lock to `now + session_lock_duration_ns`.
+/// Rejects stale, invalid, or expired tokens without altering any newer owner's lock.
+pub fn SessionQueue.renew_session_lock(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<u64, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let new_until = now + sq.session_lock_duration_ns
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        entry.locked_until_ns = new_until
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+    .Ok(new_until)
+}
+
+/// Releases an active session lock and abandons any unsettled message deliveries
+/// within that session. Session state is preserved across release and re-accept.
+pub fn SessionQueue.release_session(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        entry.session_lock_token = 0
+        entry.locked_until_ns = 0
+        abandon_entry_message_locks(mut entry)
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+    .Ok(())
+}
+
+/// Returns a copy of the session's binary state, gated by active `session_lock_token`.
+pub fn SessionQueue.get_session_state(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<Option<Vec<u8>>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    match sq.sessions.get_view(session_id) {
+        .Some(entry) => .Ok(clone_opt_bytes(entry.state)),
+        .None => .Err(.SessionNotFound),
+    }
+}
+
+/// Replaces the session's binary state, gated by active `session_lock_token`.
+/// Preserves `Some([])` distinctly from `None` and persists across release/re-accept.
+pub fn SessionQueue.set_session_state(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    state: Option<Vec<u8>>,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    if sq.sessions.remove(session_id) is .Some(entry) {
+        entry.state = clone_opt_bytes(state)
+        sq.sessions.insert(session_id.clone(), entry)
+    }
+    .Ok(())
+}
+
+/// Receives and PeekLocks the oldest available message in the locked session.
+pub fn SessionQueue.receive_peek_lock(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<Option<servicebus_blood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let result: Option<servicebus_blood.LockedDelivery> = match entry.queue.receive_peek_lock() {
+        .Some(delivery) => {
+            let global_seq = lookup_global_seq(entry, delivery.message.sequence_number)
+            let local_tok = delivery.lock_token
+            let global_tok = sq.next_msg_lock_token
+            sq.next_msg_lock_token = global_tok + 1
+            entry.global_to_local_lock.insert(global_tok, local_tok)
+            entry.active_local_msg_locks.push(local_tok)
+            .Some(remap_locked_delivery(move delivery, global_seq, global_tok))
+        }
+        .None => .None,
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    .Ok(result)
+}
+
+/// Destructively receives and removes the oldest available message in the locked session.
+pub fn SessionQueue.receive_destructive(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<Option<servicebus_blood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let result: Option<servicebus_blood.QueuedMessage> = match entry.queue.receive() {
+        .Some(msg) => {
+            let global_seq = lookup_global_seq(entry, msg.sequence_number)
+            .Some(remap_queued_message(move msg, global_seq))
+        }
+        .None => .None,
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    .Ok(result)
+}
+
+/// Completes a PeekLocked message within the locked session.
+pub fn SessionQueue.complete(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_tok) = entry.global_to_local_lock.get_cloned(msg_lock_token) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.MessageSettlement(.UnknownOrStaleToken))
+    }
+    let res = entry.queue.complete(local_tok)
+    entry.global_to_local_lock.remove(msg_lock_token)
+    entry.active_local_msg_locks = remove_local_lock_tracking(mut entry.active_local_msg_locks, local_tok)
+    sq.sessions.insert(session_id.clone(), entry)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(.MessageSettlement(err)),
+    }
+}
+
+/// Abandons a PeekLocked message within the locked session.
+pub fn SessionQueue.abandon(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_tok) = entry.global_to_local_lock.get_cloned(msg_lock_token) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.MessageSettlement(.UnknownOrStaleToken))
+    }
+    let res = entry.queue.abandon(local_tok)
+    entry.global_to_local_lock.remove(msg_lock_token)
+    entry.active_local_msg_locks = remove_local_lock_tracking(mut entry.active_local_msg_locks, local_tok)
+    sq.sessions.insert(session_id.clone(), entry)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(.MessageSettlement(err)),
+    }
+}
+
+/// Dead-letters a PeekLocked message within the locked session with the given reason.
+pub fn SessionQueue.dead_letter(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+    reason: str,
+) -> Result<(), SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_tok) = entry.global_to_local_lock.get_cloned(msg_lock_token) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.MessageSettlement(.UnknownOrStaleToken))
+    }
+    let res = entry.queue.dead_letter(local_tok, reason)
+    entry.global_to_local_lock.remove(msg_lock_token)
+    entry.active_local_msg_locks = remove_local_lock_tracking(mut entry.active_local_msg_locks, local_tok)
+    sq.sessions.insert(session_id.clone(), entry)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(err) => .Err(.MessageSettlement(err)),
+    }
+}
+
+/// Renews an active message PeekLock within the locked session.
+pub fn SessionQueue.renew_message_lock(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+) -> Result<u64, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_tok) = entry.global_to_local_lock.get_cloned(msg_lock_token) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.MessageSettlement(.UnknownOrStaleToken))
+    }
+    let res = entry.queue.renew_lock(local_tok)
+    if res is .Err(_) {
+        entry.global_to_local_lock.remove(msg_lock_token)
+        entry.active_local_msg_locks = remove_local_lock_tracking(mut entry.active_local_msg_locks, local_tok)
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    match res {
+        .Ok(new_until) => .Ok(new_until),
+        .Err(err) => .Err(.MessageSettlement(err)),
+    }
+}
+
+/// Defers an actively locked message within the locked session and returns its
+/// global sequence number.
+pub fn SessionQueue.defer_message(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+) -> Result<u64, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_tok) = entry.global_to_local_lock.get_cloned(msg_lock_token) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Err(.MessageSettlement(.UnknownOrStaleToken))
+    }
+    let res = entry.queue.defer_message(local_tok)
+    entry.global_to_local_lock.remove(msg_lock_token)
+    entry.active_local_msg_locks = remove_local_lock_tracking(mut entry.active_local_msg_locks, local_tok)
+    let mapped_res = match res {
+        .Ok(local_seq) => .Ok(lookup_global_seq(entry, local_seq)),
+        .Err(err) => .Err(.MessageSettlement(err)),
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    mapped_res
+}
+
+/// Receives and PeekLocks a deferred message by global sequence number within
+/// the locked session.
+pub fn SessionQueue.receive_deferred(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    sequence_number: u64,
+) -> Result<Option<servicebus_blood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let .Some(local_seq) = entry.global_to_local_seq.get_cloned(sequence_number) else {
+        entry.queue.reclaim()
+        sq.sessions.insert(session_id.clone(), entry)
+        return .Ok(.None)
+    }
+    let result: Option<servicebus_blood.LockedDelivery> = match entry.queue.receive_deferred(local_seq) {
+        .Some(delivery) => {
+            let local_tok = delivery.lock_token
+            let global_tok = sq.next_msg_lock_token
+            sq.next_msg_lock_token = global_tok + 1
+            entry.global_to_local_lock.insert(global_tok, local_tok)
+            entry.active_local_msg_locks.push(local_tok)
+            .Some(remap_locked_delivery(move delivery, sequence_number, global_tok))
+        }
+        .None => .None,
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    .Ok(result)
+}
+
+/// Non-destructively peeks the oldest available message in the locked session.
+pub fn SessionQueue.peek_session(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<Option<servicebus_blood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    match sq.sessions.get_view(session_id) {
+        .Some(entry) => {
+            let result: Option<servicebus_blood.QueuedMessage> = match entry.queue.peek() {
+                .Some(msg) => {
+                    let global_seq = lookup_global_seq(entry, msg.sequence_number)
+                    .Some(remap_queued_message(move msg, global_seq))
+                }
+                .None => .None,
+            }
+            .Ok(result)
+        }
+        .None => .Err(.SessionNotFound),
+    }
+}
+
+/// Reclaims expired state and removes the oldest dead-lettered message from the
+/// locked session.
+pub fn SessionQueue.receive_dead_letter(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+) -> Result<Option<servicebus_blood.DeadLetterMessage>, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let result: Option<servicebus_blood.DeadLetterMessage> = match entry.queue.receive_dead_letter() {
+        .Some(dlq) => {
+            let global_seq = lookup_global_seq(entry, dlq.message.sequence_number)
+            .Some(remap_dead_letter(move dlq, global_seq))
+        }
+        .None => .None,
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    .Ok(result)
+}
+
+/// Returns whether the named session currently holds an active (unexpired) lock.
+pub fn SessionQueue.is_session_locked(sq: SessionQueue, session_id: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match sq.sessions.get_view(session_id) {
+        .Some(entry) => entry.session_lock_token != 0 && now < entry.locked_until_ns,
+        .None => false,
+    }
+}
+
+/// Returns the number of known sessions (including empty accepted sessions).
+pub fn SessionQueue.session_len(sq: SessionQueue) -> u64 {
+    sq.sessions.len()
+}
+
+/// Verifies structural and exclusivity invariants across all sessions.
+pub fn SessionQueue.check_invariants(sq: SessionQueue) -> bool needs { std.sys.Clock } {
+    if sq.next_global_sequence == 0 || sq.next_session_lock_token == 0 || sq.next_msg_lock_token == 0 {
+        return false
+    }
+    if sq.session_order.len() != sq.sessions.len() {
+        return false
+    }
+    if sq.dedup_front_index > sq.dedup_next_index {
+        return false
+    }
+
+    let seen_tokens: Vec<u64> = []
+    let i = 0u64
+    while i < sq.session_order.len() {
+        let sid = sq.session_order[i].clone()
+        let .Some(entry) = sq.sessions.get_view(sid) else { return false }
+        if !entry.queue.check_invariants() {
+            return false
+        }
+        if entry.session_lock_token != 0 {
+            if entry.session_lock_token >= sq.next_session_lock_token {
+                return false
+            }
+            let j = 0u64
+            while j < seen_tokens.len() {
+                if seen_tokens[j] == entry.session_lock_token {
+                    return false
+                }
+                j = j + 1
+            }
+            seen_tokens.push(entry.session_lock_token)
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn meta_with_session(session_id: str) -> servicebus_blood.MessageMetadata {
+    let base = servicebus_blood.MessageMetadata.empty()
+    servicebus_blood.MessageMetadata {
+        session_id: .Some(session_id.clone()),
+        ..base
+    }
+}
+
+test "missing or empty session id is rejected" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.new()
+        assert sq.enqueue_message([1u8], .None, servicebus_blood.MessageMetadata.empty()) is .Err(.MissingSessionId)
+        assert sq.enqueue_message([1u8], .None, meta_with_session("")) is .Err(.MissingSessionId)
+        assert sq.schedule_message([1u8], .None, servicebus_blood.MessageMetadata.empty(), 100) is .Err(.MissingSessionId)
+        assert sq.schedule_message([1u8], .None, meta_with_session(""), 100) is .Err(.MissingSessionId)
+        assert sq.accept_session("") is .Err(.MissingSessionId)
+        assert sq.session_len() == 0
+        assert sq.check_invariants()
+    }
+}
+
+test "per-session FIFO ordering preserved across interleaved enqueues" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+
+        // Interleave session-a and session-b messages.
+        assert sq.enqueue_message([1u8], .Some("a1"), meta_with_session("session-a")) is .Ok(.Enqueued(1))
+        assert sq.enqueue_message([2u8], .Some("b1"), meta_with_session("session-b")) is .Ok(.Enqueued(2))
+        assert sq.enqueue_message([3u8], .Some("a2"), meta_with_session("session-a")) is .Ok(.Enqueued(3))
+        assert sq.enqueue_message([4u8], .Some("b2"), meta_with_session("session-b")) is .Ok(.Enqueued(4))
+        assert sq.enqueue_message([5u8], .Some("a3"), meta_with_session("session-a")) is .Ok(.Enqueued(5))
+
+        let .Ok(lease_a) = sq.accept_session("session-a") else { assert false; return }
+        assert lease_a.session_id == "session-a"
+        assert lease_a.session_lock_token == 1
+        assert lease_a.locked_until_ns == 100
+
+        // accept_next_session skips actively locked session-a and picks session-b.
+        let .Some(lease_b) = sq.accept_next_session() else { assert false; return }
+        assert lease_b.session_id == "session-b"
+        assert lease_b.session_lock_token == 2
+        assert sq.accept_next_session().is_none()
+
+        // Peek and receive session-a in FIFO order (global sequences 1, 3, 5).
+        let .Ok(.Some(pa)) = sq.peek_session("session-a", lease_a.session_lock_token) else { assert false; return }
+        assert pa.sequence_number == 1
+        assert pa.body[0] == 1
+
+        let .Ok(.Some(da1)) = sq.receive_peek_lock("session-a", lease_a.session_lock_token) else { assert false; return }
+        assert da1.message.sequence_number == 1
+        assert da1.message.body[0] == 1
+        assert sq.complete("session-a", lease_a.session_lock_token, da1.lock_token) is .Ok(())
+
+        let .Ok(.Some(da2)) = sq.receive_destructive("session-a", lease_a.session_lock_token) else { assert false; return }
+        assert da2.sequence_number == 3
+        assert da2.body[0] == 3
+
+        let .Ok(.Some(da3)) = sq.receive_peek_lock("session-a", lease_a.session_lock_token) else { assert false; return }
+        assert da3.message.sequence_number == 5
+        assert da3.message.body[0] == 5
+        assert sq.complete("session-a", lease_a.session_lock_token, da3.lock_token) is .Ok(())
+        assert sq.receive_peek_lock("session-a", lease_a.session_lock_token) is .Ok(.None)
+
+        // Receive session-b in FIFO order (global sequences 2, 4).
+        let .Ok(.Some(db1)) = sq.receive_destructive("session-b", lease_b.session_lock_token) else { assert false; return }
+        assert db1.sequence_number == 2
+        assert db1.body[0] == 2
+        let .Ok(.Some(db2)) = sq.receive_destructive("session-b", lease_b.session_lock_token) else { assert false; return }
+        assert db2.sequence_number == 4
+        assert db2.body[0] == 4
+        assert sq.receive_destructive("session-b", lease_b.session_lock_token) is .Ok(.None)
+        assert sq.check_invariants()
+    }
+}
+
+test "accept_next_session selects lowest global sequence among unlocked sessions" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+
+        assert sq.enqueue_message([10u8], .None, meta_with_session("s2")) is .Ok(.Enqueued(1))
+        assert sq.enqueue_message([20u8], .None, meta_with_session("s1")) is .Ok(.Enqueued(2))
+        assert sq.enqueue_message([30u8], .None, meta_with_session("s3")) is .Ok(.Enqueued(3))
+
+        let .Some(first) = sq.accept_next_session() else { assert false; return }
+        assert first.session_id == "s2"
+        let .Some(second) = sq.accept_next_session() else { assert false; return }
+        assert second.session_id == "s1"
+        let .Some(third) = sq.accept_next_session() else { assert false; return }
+        assert third.session_id == "s3"
+        assert sq.accept_next_session().is_none()
+        assert sq.check_invariants()
+    }
+}
+
+test "accept_session rejects already locked session and expires at exact boundary" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+        assert sq.enqueue_message([42u8], .None, meta_with_session("orders")) is .Ok(.Enqueued(1))
+
+        let .Ok(l1) = sq.accept_session("orders") else { assert false; return }
+        assert l1.locked_until_ns == 100
+        assert sq.is_session_locked("orders")
+        assert sq.accept_session("orders") is .Err(.SessionLocked)
+
+        // Receive a message under l1 (unsettled).
+        let .Ok(.Some(d1)) = sq.receive_peek_lock("orders", l1.session_lock_token) else { assert false; return }
+        assert d1.delivery_count == 1
+
+        // At locked_until_ns - 1, lock is still active.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert sq.is_session_locked("orders")
+        assert sq.accept_session("orders") is .Err(.SessionLocked)
+
+        // At exact locked_until_ns, lock has expired and unsettled message lock is abandoned.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert !sq.is_session_locked("orders")
+        assert sq.renew_session_lock("orders", l1.session_lock_token) is .Err(.SessionLockExpired)
+
+        let .Ok(l2) = sq.accept_session("orders") else { assert false; return }
+        assert l2.session_lock_token > l1.session_lock_token
+        assert l2.locked_until_ns == 200
+
+        // Stale token from l1 cannot touch l2.
+        assert sq.renew_session_lock("orders", l1.session_lock_token) is .Err(.InvalidSessionLockToken)
+        assert sq.release_session("orders", l1.session_lock_token) is .Err(.InvalidSessionLockToken)
+        assert sq.receive_peek_lock("orders", l1.session_lock_token) is .Err(.InvalidSessionLockToken)
+        assert sq.is_session_locked("orders")
+
+        // Message is redelivered to l2 with incremented delivery_count.
+        let .Ok(.Some(d2)) = sq.receive_peek_lock("orders", l2.session_lock_token) else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.delivery_count == 2
+        assert sq.complete("orders", l2.session_lock_token, d2.lock_token) is .Ok(())
+        assert sq.check_invariants()
+    }
+}
+
+test "renew_session_lock extends expiry and rejects stale tokens" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+
+        let .Ok(l1) = sq.accept_session("s1") else { assert false; return }
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 80 })
+        let .Ok(new_until) = sq.renew_session_lock("s1", l1.session_lock_token) else { assert false; return }
+        assert new_until == 180
+
+        // Advance past original expiry (100) to 179: still locked!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert sq.is_session_locked("s1")
+        assert sq.accept_session("s1") is .Err(.SessionLocked)
+
+        // Advance to 180: expired.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert sq.renew_session_lock("s1", l1.session_lock_token) is .Err(.SessionLockExpired)
+        assert sq.check_invariants()
+    }
+}
+
+test "session state persists across release and re-accept and rejects stale tokens" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+
+        let .Ok(l1) = sq.accept_session("stateful") else { assert false; return }
+        let .Ok(initial) = sq.get_session_state("stateful", l1.session_lock_token) else { assert false; return }
+        assert initial.is_none()
+
+        // Binary state including zero and high bytes.
+        let payload: Vec<u8> = [0x00, 0x10, 0x7f, 0x80, 0xff]
+        assert sq.set_session_state("stateful", l1.session_lock_token, .Some(payload.clone())) is .Ok(())
+        assert sq.release_session("stateful", l1.session_lock_token) is .Ok(())
+
+        // Stale token cannot read or write state after release.
+        assert sq.get_session_state("stateful", l1.session_lock_token) is .Err(.InvalidSessionLockToken)
+        assert sq.set_session_state("stateful", l1.session_lock_token, .Some([9u8])) is .Err(.InvalidSessionLockToken)
+
+        // Re-accept preserves binary state.
+        let .Ok(l2) = sq.accept_session("stateful") else { assert false; return }
+        let .Ok(.Some(loaded)) = sq.get_session_state("stateful", l2.session_lock_token) else { assert false; return }
+        assert loaded == payload
+
+        // Empty bytes Some([]) is distinct from None.
+        let empty: Vec<u8> = []
+        assert sq.set_session_state("stateful", l2.session_lock_token, .Some(empty)) is .Ok(())
+        assert sq.release_session("stateful", l2.session_lock_token) is .Ok(())
+
+        let .Ok(l3) = sq.accept_session("stateful") else { assert false; return }
+        let .Ok(.Some(loaded_empty)) = sq.get_session_state("stateful", l3.session_lock_token) else { assert false; return }
+        assert loaded_empty.is_empty()
+
+        // Stale token from l2 cannot overwrite l3's state.
+        assert sq.set_session_state("stateful", l2.session_lock_token, .Some([1u8, 2u8])) is .Err(.InvalidSessionLockToken)
+        let .Ok(.Some(still_empty)) = sq.get_session_state("stateful", l3.session_lock_token) else { assert false; return }
+        assert still_empty.is_empty()
+
+        // Clearing back to None persists.
+        assert sq.set_session_state("stateful", l3.session_lock_token, .None) is .Ok(())
+        assert sq.release_session("stateful", l3.session_lock_token) is .Ok(())
+        let .Ok(l4) = sq.accept_session("stateful") else { assert false; return }
+        let .Ok(cleared) = sq.get_session_state("stateful", l4.session_lock_token) else { assert false; return }
+        assert cleared.is_none()
+        assert sq.check_invariants()
+    }
+}
+
+test "DLQ exhaustion, explicit dead-letter, and deferral within a session" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 2,
+            default_message_ttl_ns: 0,
+            dead_lettering_on_message_expiration: false,
+            requires_duplicate_detection: false,
+            duplicate_detection_window_ns: 1000,
+        })
+
+        assert sq.enqueue_message([11u8], .Some("exhaust"), meta_with_session("s1")) is .Ok(.Enqueued(1))
+        assert sq.enqueue_message([22u8], .Some("explicit"), meta_with_session("s1")) is .Ok(.Enqueued(2))
+        assert sq.enqueue_message([33u8], .Some("defer"), meta_with_session("s1")) is .Ok(.Enqueued(3))
+
+        let .Ok(lease) = sq.accept_session("s1") else { assert false; return }
+
+        // Delivery 1 -> abandon -> delivery 2 -> abandon -> DLQ with MaxDeliveryCountExceeded.
+        let .Ok(.Some(d1)) = sq.receive_peek_lock("s1", lease.session_lock_token) else { assert false; return }
+        assert d1.message.sequence_number == 1
+        assert sq.abandon("s1", lease.session_lock_token, d1.lock_token) is .Ok(())
+        let .Ok(.Some(d2)) = sq.receive_peek_lock("s1", lease.session_lock_token) else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.delivery_count == 2
+        assert sq.abandon("s1", lease.session_lock_token, d2.lock_token) is .Ok(())
+
+        // Explicit dead-letter of seq 2.
+        let .Ok(.Some(e1)) = sq.receive_peek_lock("s1", lease.session_lock_token) else { assert false; return }
+        assert e1.message.sequence_number == 2
+        assert sq.dead_letter("s1", lease.session_lock_token, e1.lock_token, "BadPayload") is .Ok(())
+
+        // Defer seq 3 and receive it back via global sequence number.
+        let .Ok(.Some(f1)) = sq.receive_peek_lock("s1", lease.session_lock_token) else { assert false; return }
+        assert f1.message.sequence_number == 3
+        let .Ok(deferred_seq) = sq.defer_message("s1", lease.session_lock_token, f1.lock_token) else { assert false; return }
+        assert deferred_seq == 3
+        assert sq.receive_peek_lock("s1", lease.session_lock_token) is .Ok(.None)
+
+        let .Ok(.Some(f2)) = sq.receive_deferred("s1", lease.session_lock_token, 3) else { assert false; return }
+        assert f2.message.sequence_number == 3
+        assert f2.delivery_count == 2
+        assert sq.complete("s1", lease.session_lock_token, f2.lock_token) is .Ok(())
+
+        // Drain DLQ in order.
+        let .Ok(.Some(dlq1)) = sq.receive_dead_letter("s1", lease.session_lock_token) else { assert false; return }
+        assert dlq1.message.sequence_number == 1
+        assert dlq1.reason == servicebus_blood.MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert dlq1.delivery_count == 2
+
+        let .Ok(.Some(dlq2)) = sq.receive_dead_letter("s1", lease.session_lock_token) else { assert false; return }
+        assert dlq2.message.sequence_number == 2
+        assert dlq2.reason == "BadPayload"
+        assert sq.receive_dead_letter("s1", lease.session_lock_token) is .Ok(.None)
+        assert sq.check_invariants()
+    }
+}
+
+test "global dedup, scheduling, and TTL expiration inside session queue" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+            lock_duration_ns: 100,
+            max_delivery_count: 3,
+            default_message_ttl_ns: 50,
+            dead_lettering_on_message_expiration: true,
+            requires_duplicate_detection: true,
+            duplicate_detection_window_ns: 200,
+        })
+
+        // Duplicate detection ignores same message_id within window even across sessions.
+        assert sq.enqueue_message([1u8], .Some("dup-1"), meta_with_session("s1")) is .Ok(.Enqueued(1))
+        assert sq.enqueue_message([2u8], .Some("dup-1"), meta_with_session("s2")) is .Ok(.DuplicateIgnored(1))
+
+        // Scheduled message becomes visible at t=100.
+        assert sq.schedule_message([3u8], .Some("sched-1"), meta_with_session("s2"), 100) is .Ok(2)
+        let .Some(first_l1) = sq.accept_next_session() else { assert false; return }
+        assert first_l1.session_id == "s1"
+
+        // Advance to 50: msg 1 TTL expires into DLQ; msg 2 not due yet.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        sq.reclaim()
+        let .Ok(.Some(dlq)) = sq.receive_dead_letter("s1", first_l1.session_lock_token) else { assert false; return }
+        assert dlq.message.sequence_number == 1
+        assert dlq.reason == servicebus_blood.TTL_EXPIRED_REASON
+
+        // Advance to 100: scheduled msg 2 becomes visible in s2.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
+        let .Some(l2) = sq.accept_next_session() else { assert false; return }
+        assert l2.session_id == "s2"
+        let .Ok(.Some(m2)) = sq.receive_destructive("s2", l2.session_lock_token) else { assert false; return }
+        assert m2.sequence_number == 2
+        assert m2.body[0] == 3
+
+        // Advance past dedup window (t=200): dup-1 is accepted again.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert sq.enqueue_message([9u8], .Some("dup-1"), meta_with_session("s1")) is .Ok(.Enqueued(3))
+        assert sq.check_invariants()
+    }
+}
+
+test "release_session abandons unsettled message locks in that session" {
+    provide { std.sys.Clock.Test } {
+        let sq = SessionQueue.with_session_lock_duration(
+            servicebus_blood.QueueOptions {
+                lock_duration_ns: 500,
+                max_delivery_count: 3,
+                default_message_ttl_ns: 0,
+                dead_lettering_on_message_expiration: false,
+                requires_duplicate_detection: false,
+                duplicate_detection_window_ns: 1000,
+            },
+            100,
+        )
+        assert sq.enqueue_message([7u8], .None, meta_with_session("s1")) is .Ok(.Enqueued(1))
+
+        let .Ok(l1) = sq.accept_session("s1") else { assert false; return }
+        let .Ok(.Some(d1)) = sq.receive_peek_lock("s1", l1.session_lock_token) else { assert false; return }
+        assert d1.delivery_count == 1
+        assert sq.release_session("s1", l1.session_lock_token) is .Ok(())
+
+        // Message is immediately available again on re-accept with delivery_count incremented.
+        let .Ok(l2) = sq.accept_session("s1") else { assert false; return }
+        let .Ok(.Some(d2)) = sq.receive_peek_lock("s1", l2.session_lock_token) else { assert false; return }
+        assert d2.message.sequence_number == 1
+        assert d2.delivery_count == 2
+        assert sq.complete("s1", l2.session_lock_token, d2.lock_token) is .Ok(())
+        assert sq.check_invariants()
+    }
+}
