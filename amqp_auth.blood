@@ -29,20 +29,6 @@ pub const CBS_STATUS_BAD_REQUEST: i32 = 400
 pub const CBS_STATUS_DESC_ACCEPTED: str = "Accepted"
 pub const CBS_STATUS_DESC_BAD_REQUEST: str = "Bad Request"
 
-/// Link and terminus descriptors (OASIS AMQP 1.0 Part 2.7 & 3.4).
-pub const DESC_ATTACH: u64 = 0x12
-pub const DESC_FLOW: u64 = 0x13
-pub const DESC_TRANSFER: u64 = 0x14
-pub const DESC_DISPOSITION: u64 = 0x15
-pub const DESC_DETACH: u64 = 0x16
-pub const DESC_ACCEPTED: u64 = 0x24
-pub const DESC_SOURCE: u64 = 0x28
-pub const DESC_TARGET: u64 = 0x29
-
-/// AMQP link role booleans (false = sender, true = receiver).
-pub const ROLE_SENDER: bool = false
-pub const ROLE_RECEIVER: bool = true
-
 /// Standard AMQP error condition for unknown queue/entity addresses.
 pub const ERR_NOT_FOUND: str = "amqp:not-found"
 pub const ERR_NOT_FOUND_DESC: str = "Entity not found"
@@ -643,7 +629,7 @@ pub enum EntityTarget {
     Unknown,
 }
 
-fn contains_forbidden_address_chars(s: str) -> bool {
+pub fn contains_forbidden_address_chars(s: str) -> bool {
     if s.contains("..") {
         return true
     }
@@ -657,7 +643,7 @@ fn contains_forbidden_address_chars(s: str) -> bool {
     false
 }
 
-fn strip_scheme_and_authority(raw: str, allow_http: bool) -> Option<str> {
+pub fn strip_scheme_and_authority(raw: str, allow_http: bool) -> Option<str> {
     let scheme_len: u64 = if raw.starts_with("amqp://") {
         7
     } else if raw.starts_with("amqps://") {
@@ -765,25 +751,6 @@ pub struct CbsResponse {
     pub status_description: str,
 }
 
-fn map_lookup_string(entries: [serviceblood.amqp_codec.AmqpValue], key: str) -> Option<str> {
-    let i: u64 = 0
-    while i + 1 < entries.len() {
-        match entries[i] {
-            .String(k) => {
-                if k == key {
-                    return match entries[i + 1] {
-                        .String(v) => .Some(v.clone()),
-                        _ => .None,
-                    }
-                }
-            },
-            _ => {},
-        }
-        i = i + 2
-    }
-    .None
-}
-
 /// Parses an incoming `$cbs` AMQP message.
 /// Preserves `message-id` and `reply-to`, extracts `operation`, `type`, and
 /// normalized `name`, and immediately discards the message body (SAS token).
@@ -823,9 +790,9 @@ pub fn parse_cbs_request(
             },
             .ApplicationProperties(app_props) => {
                 let .Map(entries) = app_props else { fail .InvalidCbsMessage }
-                operation = map_lookup_string(entries, "operation")
-                token_type = map_lookup_string(entries, "type")
-                match map_lookup_string(entries, "name") {
+                operation = serviceblood.amqp_batch.map_lookup_string(entries, "operation")
+                token_type = serviceblood.amqp_batch.map_lookup_string(entries, "type")
+                match serviceblood.amqp_batch.map_lookup_string(entries, "name") {
                     .Some(raw_name) => {
                         audience_entity = normalize_cbs_audience(raw_name)
                     },
@@ -961,386 +928,67 @@ pub fn handle_cbs_message(
 }
 
 // =============================================================================
-// Link Performatives (OASIS AMQP 1.0 Part 2.7.3 - 2.7.7)
+// Link Performative Helpers (delegating to serviceblood.amqp_links)
 // =============================================================================
 
-/// Minimal `attach` performative representation (descriptor `0x12`).
-@derive(Eq)
-pub struct Attach {
-    pub name: str,
-    pub handle: u32,
-    pub role: bool,
-    pub snd_settle_mode: Option<u8> = .None,
-    pub rcv_settle_mode: Option<u8> = .None,
-    pub source_address: Option<str> = .None,
-    pub target_address: Option<str> = .None,
-    pub initial_delivery_count: Option<u32> = .None,
-}
-
-/// Minimal `flow` performative representation (descriptor `0x13`).
-@derive(Copy, Eq)
-pub struct Flow {
-    pub next_incoming_id: Option<u32> = .None,
-    pub incoming_window: u32 = serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
-    pub next_outgoing_id: u32 = 0,
-    pub outgoing_window: u32 = serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
-    pub handle: Option<u32> = .None,
-    pub delivery_count: Option<u32> = .None,
-    pub link_credit: Option<u32> = .None,
-}
-
-/// Minimal `transfer` performative representation (descriptor `0x14`).
-@derive(Eq)
-pub struct Transfer {
-    pub handle: u32,
-    pub delivery_id: Option<u32> = .None,
-    pub delivery_tag: Option<Vec<u8>> = .None,
-    pub message_format: Option<u32> = .None,
-    pub settled: Option<bool> = .None,
-    pub more: Option<bool> = .None,
-}
-
-/// Minimal `disposition` performative representation (descriptor `0x15`).
-@derive(Copy, Eq)
-pub struct Disposition {
-    pub role: bool,
-    pub first: u32,
-    pub last: Option<u32> = .None,
-    pub settled: Option<bool> = .None,
-    pub accepted: bool = false,
-}
-
-/// Minimal `detach` performative representation (descriptor `0x16`).
-@derive(Eq)
-pub struct Detach {
-    pub handle: u32,
-    pub closed: bool = false,
-    pub error: Option<serviceblood.amqp_transport.AmqpErrorCondition> = .None,
-}
-
-fn encode_terminus(descriptor: u64, address: Option<str>) -> serviceblood.amqp_codec.AmqpValue {
-    match address {
-        .Some(addr) => .Described(.ULong(descriptor), .List([.String(addr.clone())])),
-        .None => .Null,
-    }
-}
-
-fn opt_u8_val(v: Option<u8>) -> serviceblood.amqp_codec.AmqpValue {
-    match v {
-        .Some(n) => .UByte(n),
-        .None => .Null,
-    }
-}
-
-fn opt_u32_val(v: Option<u32>) -> serviceblood.amqp_codec.AmqpValue {
-    match v {
-        .Some(n) => .UInt(n),
-        .None => .Null,
-    }
-}
-
-fn opt_bool_val(v: Option<bool>) -> serviceblood.amqp_codec.AmqpValue {
-    match v {
-        .Some(b) => .Bool(b),
-        .None => .Null,
-    }
-}
-
-pub fn encode_attach(attach: Attach) -> serviceblood.amqp_codec.AmqpValue {
-    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
-        .String(attach.name.clone()),
-        .UInt(attach.handle),
-        .Bool(attach.role),
-        opt_u8_val(attach.snd_settle_mode),
-        opt_u8_val(attach.rcv_settle_mode),
-        encode_terminus(DESC_SOURCE, attach.source_address),
-        encode_terminus(DESC_TARGET, attach.target_address),
-        .Null, // 7: unsettled
-        .Null, // 8: incomplete-unsettled
-        opt_u32_val(attach.initial_delivery_count),
-    ]
-    .Described(.ULong(DESC_ATTACH), .List(move fields))
-}
-
-pub fn encode_flow(flow: Flow) -> serviceblood.amqp_codec.AmqpValue {
-    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
-        opt_u32_val(flow.next_incoming_id),
-        .UInt(flow.incoming_window),
-        .UInt(flow.next_outgoing_id),
-        .UInt(flow.outgoing_window),
-        opt_u32_val(flow.handle),
-        opt_u32_val(flow.delivery_count),
-        opt_u32_val(flow.link_credit),
-    ]
-    .Described(.ULong(DESC_FLOW), .List(move fields))
-}
-
-pub fn encode_transfer(xfer: Transfer) -> serviceblood.amqp_codec.AmqpValue {
-    let tag_val: serviceblood.amqp_codec.AmqpValue = match xfer.delivery_tag {
-        .Some(tag) => .Binary(tag.clone()),
-        .None => .Null,
-    }
-    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
-        .UInt(xfer.handle),
-        opt_u32_val(xfer.delivery_id),
-        move tag_val,
-        opt_u32_val(xfer.message_format),
-        opt_bool_val(xfer.settled),
-        opt_bool_val(xfer.more),
-    ]
-    .Described(.ULong(DESC_TRANSFER), .List(move fields))
-}
-
-pub fn encode_disposition(disp: Disposition) -> serviceblood.amqp_codec.AmqpValue {
-    let state_val: serviceblood.amqp_codec.AmqpValue = if disp.accepted {
-        .Described(.ULong(DESC_ACCEPTED), .List([]))
-    } else {
-        .Null
-    }
-    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
-        .Bool(disp.role),
-        .UInt(disp.first),
-        opt_u32_val(disp.last),
-        opt_bool_val(disp.settled),
-        move state_val,
-    ]
-    .Described(.ULong(DESC_DISPOSITION), .List(move fields))
-}
-
-pub fn encode_detach(detach: Detach) -> serviceblood.amqp_codec.AmqpValue {
-    let fields = Vec.new<serviceblood.amqp_codec.AmqpValue>()
-    fields.push(.UInt(detach.handle))
-    fields.push(.Bool(detach.closed))
-    match detach.error {
-        .Some(err) => fields.push(serviceblood.amqp_transport.encode_error_condition(err)),
-        .None => {},
-    }
-    .Described(.ULong(DESC_DETACH), .List(move fields))
-}
-
-pub fn encode_link_frame(channel: u16, perf: serviceblood.amqp_codec.AmqpValue, payload: [u8]) -> Vec<u8> fails { AuthError } {
+fn encode_auth_link_frame(channel: u16, perf: serviceblood.amqp_links.LinkPerformative) -> Vec<u8> fails { AuthError } {
     try {
-        serviceblood.amqp_transport.encode_amqp_performative(channel, perf, payload)?
+        serviceblood.amqp_links.encode_link_frame(channel, perf)?
     } catch {
-        err => { fail .Frame(err) },
-    }
-}
-
-fn decode_terminus_address(val: serviceblood.amqp_codec.AmqpValue, expected_desc: u64, expected_sym: str) -> Option<str> fails { AuthError } {
-    match val {
-        .Null => .None,
-        .Described(desc, body) => {
-            let ok = match desc {
-                .ULong(n) => n == expected_desc,
-                .Symbol(s) => s == expected_sym,
-                _ => false,
-            }
-            if !ok { fail .InvalidLinkFrame }
-            let .List(fields) = body else { fail .InvalidLinkFrame }
-            if fields.is_empty() { return .None }
-            match fields[0] {
-                .Null => .None,
-                .String(s) => .Some(s.clone()),
-                _ => { fail .InvalidLinkFrame },
-            }
-        },
+        serviceblood.amqp_links.LinkError.Frame(err) => { fail .Frame(err) },
+        serviceblood.amqp_links.LinkError.Codec(err) => { fail .Codec(err) },
         _ => { fail .InvalidLinkFrame },
     }
 }
 
-fn decode_opt_u8(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<u8> fails { AuthError } {
-    if idx >= fields.len() { return .None }
-    match fields[idx] {
-        .Null => .None,
-        .UByte(n) => .Some(n),
-        _ => { fail .InvalidLinkFrame },
+fn opt_source(address: Option<str>) -> Option<serviceblood.amqp_links.Source> {
+    match address {
+        .Some(addr) => .Some(serviceblood.amqp_links.Source { address: .Some(addr.clone()), ..serviceblood.amqp_links.Source {} }),
+        .None => .None,
     }
 }
 
-fn decode_opt_u32(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<u32> fails { AuthError } {
-    if idx >= fields.len() { return .None }
-    match fields[idx] {
-        .Null => .None,
-        .UInt(n) => .Some(n),
-        _ => { fail .InvalidLinkFrame },
+fn opt_target(address: Option<str>) -> Option<serviceblood.amqp_links.Target> {
+    match address {
+        .Some(addr) => .Some(serviceblood.amqp_links.Target { address: .Some(addr.clone()), ..serviceblood.amqp_links.Target {} }),
+        .None => .None,
     }
 }
 
-fn decode_opt_bool(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<bool> fails { AuthError } {
-    if idx >= fields.len() { return .None }
-    match fields[idx] {
-        .Null => .None,
-        .Bool(b) => .Some(b),
-        _ => { fail .InvalidLinkFrame },
-    }
-}
-
-fn decode_opt_binary(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<Vec<u8>> fails { AuthError } {
-    if idx >= fields.len() { return .None }
-    match fields[idx] {
-        .Null => .None,
-        .Binary(b) => .Some(b.clone()),
-        _ => { fail .InvalidLinkFrame },
-    }
-}
-
-fn decode_opt_error(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<serviceblood.amqp_transport.AmqpErrorCondition> fails { AuthError } {
-    if idx >= fields.len() { return .None }
-    match fields[idx] {
-        .Null => .None,
-        .Described(desc, body) => {
-            let ok = match desc {
-                .ULong(n) => n == 0x1d,
-                .Symbol(s) => s == "amqp:error:list",
-                _ => false,
-            }
-            if !ok { fail .InvalidLinkFrame }
-            let .List(efields) = body else { fail .InvalidLinkFrame }
-            if efields.is_empty() { fail .InvalidLinkFrame }
-            let condition = match efields[0] {
-                .Symbol(s) => s.clone(),
-                _ => { fail .InvalidLinkFrame },
-            }
-            let description: Option<str> = if efields.len() >= 2 {
-                match efields[1] {
-                    .Null => .None,
-                    .String(s) => .Some(s.clone()),
-                    _ => { fail .InvalidLinkFrame },
-                }
-            } else {
-                .None
-            }
-            .Some(serviceblood.amqp_transport.AmqpErrorCondition { condition, description })
-        },
-        _ => { fail .InvalidLinkFrame },
-    }
-}
-
-pub fn decode_attach(value: serviceblood.amqp_codec.AmqpValue) -> Attach fails { AuthError } {
+fn decode_attach_value(value: serviceblood.amqp_codec.AmqpValue) -> serviceblood.amqp_links.Attach fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
-    if fields.len() < 3 { fail .InvalidLinkFrame }
-    let name = match fields[0] {
-        .String(s) => s.clone(),
+    try {
+        serviceblood.amqp_links.decode_attach(fields)?
+    } catch {
         _ => { fail .InvalidLinkFrame },
-    }
-    let handle = match fields[1] {
-        .UInt(n) => n,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let role = match fields[2] {
-        .Bool(b) => b,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let snd_settle_mode = decode_opt_u8(fields, 3)?
-    let rcv_settle_mode = decode_opt_u8(fields, 4)?
-    let source_address: Option<str> = if fields.len() > 5 {
-        decode_terminus_address(fields[5].clone(), DESC_SOURCE, "amqp:source:list")?
-    } else {
-        .None
-    }
-    let target_address: Option<str> = if fields.len() > 6 {
-        decode_terminus_address(fields[6].clone(), DESC_TARGET, "amqp:target:list")?
-    } else {
-        .None
-    }
-    let initial_delivery_count = decode_opt_u32(fields, 9)?
-    Attach {
-        name,
-        handle,
-        role,
-        snd_settle_mode,
-        rcv_settle_mode,
-        source_address,
-        target_address,
-        initial_delivery_count,
     }
 }
 
-pub fn decode_flow(value: serviceblood.amqp_codec.AmqpValue) -> Flow fails { AuthError } {
+fn decode_flow_value(value: serviceblood.amqp_codec.AmqpValue) -> serviceblood.amqp_links.Flow fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
-    if fields.len() < 4 { fail .InvalidLinkFrame }
-    let next_incoming_id = decode_opt_u32(fields, 0)?
-    let incoming_window = match fields[1] {
-        .UInt(n) => n,
+    try {
+        serviceblood.amqp_links.decode_flow(fields)?
+    } catch {
         _ => { fail .InvalidLinkFrame },
-    }
-    let next_outgoing_id = match fields[2] {
-        .UInt(n) => n,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let outgoing_window = match fields[3] {
-        .UInt(n) => n,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let handle = decode_opt_u32(fields, 4)?
-    let delivery_count = decode_opt_u32(fields, 5)?
-    let link_credit = decode_opt_u32(fields, 6)?
-    Flow {
-        next_incoming_id,
-        incoming_window,
-        next_outgoing_id,
-        outgoing_window,
-        handle,
-        delivery_count,
-        link_credit,
     }
 }
 
-pub fn decode_transfer(value: serviceblood.amqp_codec.AmqpValue) -> Transfer fails { AuthError } {
+fn decode_transfer_value(value: serviceblood.amqp_codec.AmqpValue) -> serviceblood.amqp_links.Transfer fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
-    if fields.is_empty() { fail .InvalidLinkFrame }
-    let handle = match fields[0] {
-        .UInt(n) => n,
+    try {
+        serviceblood.amqp_links.decode_transfer(fields, [])?
+    } catch {
         _ => { fail .InvalidLinkFrame },
-    }
-    Transfer {
-        handle,
-        delivery_id: decode_opt_u32(fields, 1)?,
-        delivery_tag: decode_opt_binary(fields, 2)?,
-        message_format: decode_opt_u32(fields, 3)?,
-        settled: decode_opt_bool(fields, 4)?,
-        more: decode_opt_bool(fields, 5)?,
     }
 }
 
-pub fn decode_disposition(value: serviceblood.amqp_codec.AmqpValue) -> Disposition fails { AuthError } {
+fn decode_detach_value(value: serviceblood.amqp_codec.AmqpValue) -> serviceblood.amqp_links.Detach fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
-    if fields.len() < 2 { fail .InvalidLinkFrame }
-    let role = match fields[0] {
-        .Bool(b) => b,
+    try {
+        serviceblood.amqp_links.decode_detach(fields)?
+    } catch {
         _ => { fail .InvalidLinkFrame },
     }
-    let first = match fields[1] {
-        .UInt(n) => n,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let last = decode_opt_u32(fields, 2)?
-    let settled = decode_opt_bool(fields, 3)?
-    let accepted = if fields.len() > 4 {
-        match fields[4] {
-            .Described(desc, _) => match desc {
-                .ULong(n) => n == DESC_ACCEPTED,
-                .Symbol(s) => s == "amqp:accepted:list",
-                _ => false,
-            },
-            _ => false,
-        }
-    } else {
-        false
-    }
-    Disposition { role, first, last, settled, accepted }
-}
-
-pub fn decode_detach(value: serviceblood.amqp_codec.AmqpValue) -> Detach fails { AuthError } {
-    let .List(fields) = value else { fail .InvalidLinkFrame }
-    if fields.is_empty() { fail .InvalidLinkFrame }
-    let handle = match fields[0] {
-        .UInt(n) => n,
-        _ => { fail .InvalidLinkFrame },
-    }
-    let closed = decode_opt_bool(fields, 1)? ?? false
-    let error = decode_opt_error(fields, 2)?
-    Detach { handle, closed, error }
 }
 
 /// Builds the OASIS AMQP 1.0 compliant rejection sequence for an unknown entity `Attach`:
@@ -1349,31 +997,31 @@ pub fn decode_detach(value: serviceblood.amqp_codec.AmqpValue) -> Detach fails {
 pub fn build_unknown_entity_rejection(
     channel: u16,
     local_handle: u32,
-    peer_attach: Attach,
+    peer_attach: serviceblood.amqp_links.Attach,
 ) -> Vec<u8> fails { AuthError } {
     let server_role = !peer_attach.role
-    let reply_attach = if peer_attach.role == ROLE_SENDER {
+    let reply_attach = if peer_attach.role == serviceblood.amqp_links.ROLE_SENDER {
         // Client wanted to send to an unknown target: clear target to Null.
-        Attach {
+        serviceblood.amqp_links.Attach {
             name: peer_attach.name.clone(),
             handle: local_handle,
             role: server_role,
-            source_address: peer_attach.source_address.clone(),
-            target_address: .None,
+            source: peer_attach.source.clone(),
+            target: .None,
             initial_delivery_count: .None,
         }
     } else {
         // Client wanted to receive from an unknown source: clear source to Null.
-        Attach {
+        serviceblood.amqp_links.Attach {
             name: peer_attach.name.clone(),
             handle: local_handle,
             role: server_role,
-            source_address: .None,
-            target_address: peer_attach.target_address.clone(),
+            source: .None,
+            target: peer_attach.target.clone(),
             initial_delivery_count: .Some(0),
         }
     }
-    let detach = Detach {
+    let detach = serviceblood.amqp_links.Detach {
         handle: local_handle,
         closed: true,
         error: .Some(serviceblood.amqp_transport.AmqpErrorCondition {
@@ -1382,8 +1030,8 @@ pub fn build_unknown_entity_rejection(
         }),
     }
     let out = std.bytes.Bytes.new()
-    out.push_bytes(encode_link_frame(channel, encode_attach(reply_attach), [])?)
-    out.push_bytes(encode_link_frame(channel, encode_detach(detach), [])?)
+    out.push_bytes(encode_auth_link_frame(channel, .Attach(reply_attach))?)
+    out.push_bytes(encode_auth_link_frame(channel, .Detach(detach))?)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1565,7 +1213,7 @@ fn HandshakeState.build_cbs_transfer_bytes(
     mut state: HandshakeState,
     channel: u16,
     local_handle: u32,
-    payload: Vec<u8>,
+    move payload: Vec<u8>,
 ) -> Vec<u8> fails { AuthError } {
     let delivery_id = state.next_delivery_id
     state.next_delivery_id = state.next_delivery_id + 1
@@ -1575,15 +1223,16 @@ fn HandshakeState.build_cbs_transfer_bytes(
         ((delivery_id >> 8) & 0xff).to_u8(),
         (delivery_id & 0xff).to_u8(),
     ]
-    let xfer = Transfer {
+    let xfer = serviceblood.amqp_links.Transfer {
         handle: local_handle,
         delivery_id: .Some(delivery_id),
         delivery_tag: .Some(move tag),
         message_format: .Some(0),
         settled: .Some(true),
-        more: .Some(false),
+        more: false,
+        payload: move payload,
     }
-    encode_link_frame(channel, encode_transfer(xfer), payload)?
+    encode_auth_link_frame(channel, .Transfer(move xfer))?
 }
 
 // Send queued CBS replies only when the peer has granted link credit.
@@ -1592,19 +1241,18 @@ fn HandshakeState.pump_cbs_responses(mut state: HandshakeState) -> Vec<u8> fails
     let remaining = Vec.new<Vec<u8>>()
     let pending = std.mem.take(mut state.pending_cbs_responses)
     for payload in move pending {
-        let sent = false
         match (state.cbs_reply_channel, state.cbs_reply_handle, state.cbs_reply_remote_handle) {
             (.Some(channel), .Some(handle), .Some(remote_handle)) => {
                 let key = link_key(channel, remote_handle)
                 if state.links.remove(key) is .Some(entry) {
                     if entry.link_credit > 0 {
-                        out.push_bytes(state.build_cbs_transfer_bytes(channel, handle, payload)?)
+                        out.push_bytes(state.build_cbs_transfer_bytes(channel, handle, move payload)?)
                         state.links.insert(key, LinkEntry {
                             delivery_count: entry.delivery_count + 1,
                             link_credit: entry.link_credit - 1,
                             ..entry
                         })
-                        sent = true
+                        continue
                     } else {
                         state.links.insert(key, move entry)
                     }
@@ -1612,7 +1260,7 @@ fn HandshakeState.pump_cbs_responses(mut state: HandshakeState) -> Vec<u8> fails
             },
             _ => {},
         }
-        if !sent { remaining.push(move payload) }
+        remaining.push(move payload)
     }
     state.pending_cbs_responses = move remaining
     std.bytes.Bytes.into_vec(move out)
@@ -1621,7 +1269,7 @@ fn HandshakeState.pump_cbs_responses(mut state: HandshakeState) -> Vec<u8> fails
 fn HandshakeState.handle_attach(
     mut state: HandshakeState,
     channel: u16,
-    attach: Attach,
+    attach: serviceblood.amqp_links.Attach,
 ) -> HandshakeAction fails { AuthError } {
     if state.next_local_handle >= state.config.max_links {
         fail .LinkLimit
@@ -1629,10 +1277,16 @@ fn HandshakeState.handle_attach(
     let local_handle = if state.config.queue_passthrough { attach.handle } else { state.next_local_handle }
     state.next_local_handle = state.next_local_handle + 1
 
-    let raw_addr = if attach.role == ROLE_SENDER {
-        attach.target_address.clone() ?? ""
+    let raw_addr = if attach.role == serviceblood.amqp_links.ROLE_SENDER {
+        match attach.target {
+            .Some(t) => t.address.clone() ?? "",
+            .None => "",
+        }
     } else {
-        attach.source_address.clone() ?? ""
+        match attach.source {
+            .Some(s) => s.address.clone() ?? "",
+            .None => "",
+        }
     }
     let entity = resolve_entity(raw_addr, state.config.queues)
     let res_label = match entity {
@@ -1655,36 +1309,36 @@ fn HandshakeState.handle_attach(
     }
 
     let server_role = !attach.role
-    let reply_attach = if attach.role == ROLE_SENDER {
-        Attach {
+    let reply_attach = if attach.role == serviceblood.amqp_links.ROLE_SENDER {
+        serviceblood.amqp_links.Attach {
             name: attach.name.clone(),
             handle: local_handle,
             role: server_role,
             snd_settle_mode: attach.snd_settle_mode,
             rcv_settle_mode: attach.rcv_settle_mode,
-            source_address: attach.source_address.clone(),
-            target_address: attach.target_address.clone(),
+            source: attach.source.clone(),
+            target: attach.target.clone(),
             initial_delivery_count: .None,
         }
     } else {
-        Attach {
+        serviceblood.amqp_links.Attach {
             name: attach.name.clone(),
             handle: local_handle,
             role: server_role,
             snd_settle_mode: attach.snd_settle_mode,
             rcv_settle_mode: attach.rcv_settle_mode,
-            source_address: attach.source_address.clone(),
-            target_address: attach.target_address.clone(),
+            source: attach.source.clone(),
+            target: attach.target.clone(),
             initial_delivery_count: .Some(0),
         }
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_bytes(encode_link_frame(channel, encode_attach(reply_attach), [])?)
+    out.push_bytes(encode_auth_link_frame(channel, .Attach(reply_attach))?)
 
     // Grant link credit immediately for accepted sender links.
-    if attach.role == ROLE_SENDER {
-        let flow = Flow {
+    if attach.role == serviceblood.amqp_links.ROLE_SENDER {
+        let flow = serviceblood.amqp_links.Flow {
             next_incoming_id: .Some(0),
             incoming_window: serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
             next_outgoing_id: state.next_delivery_id,
@@ -1693,17 +1347,17 @@ fn HandshakeState.handle_attach(
             delivery_count: .Some(0),
             link_credit: .Some(DEFAULT_LINK_CREDIT),
         }
-        out.push_bytes(encode_link_frame(channel, encode_flow(flow), [])?)
+        out.push_bytes(encode_auth_link_frame(channel, .Flow(flow))?)
     }
 
-    let role_label = if attach.role == ROLE_SENDER { "sender" } else { "receiver" }
+    let role_label = if attach.role == serviceblood.amqp_links.ROLE_SENDER { "sender" } else { "receiver" }
     state.diagnostics.push(.LinkAttached {
         name: sanitize_diagnostic_token(attach.name),
         role: role_label,
         address: sanitize_diagnostic_token(raw_addr),
     })
 
-    let is_cbs_reply = (entity is .Cbs) && attach.role == ROLE_RECEIVER
+    let is_cbs_reply = (entity is .Cbs) && attach.role == serviceblood.amqp_links.ROLE_RECEIVER
     let key = link_key(channel, attach.handle)
     state.links.insert(key, LinkEntry {
         channel,
@@ -1714,7 +1368,7 @@ fn HandshakeState.handle_attach(
         entity: entity.clone(),
         address: raw_addr.clone(),
         delivery_count: 0,
-        link_credit: if attach.role == ROLE_SENDER { DEFAULT_LINK_CREDIT } else { 0 },
+        link_credit: if attach.role == serviceblood.amqp_links.ROLE_SENDER { DEFAULT_LINK_CREDIT } else { 0 },
     })
 
     if is_cbs_reply {
@@ -1731,20 +1385,20 @@ fn is_cbs_attach_value(value: serviceblood.amqp_codec.AmqpValue) -> bool {
     let .List(fields) = value else { return false }
     if fields.len() < 3 { return false }
     let .Bool(role) = fields[2] else { return false }
-    let addr_opt: Option<str> = if role == ROLE_SENDER {
+    let addr_opt: Option<str> = if role == serviceblood.amqp_links.ROLE_SENDER {
         if fields.len() > 6 {
-            match try decode_terminus_address(fields[6].clone(), DESC_TARGET, "amqp:target:list") {
-                .Ok(a) => a,
-                .Err(_) => return false,
+            match try serviceblood.amqp_links.decode_target_value(fields[6].clone()) {
+                .Ok(.Some(t)) => t.address,
+                _ => return false,
             }
         } else {
             .None
         }
     } else {
         if fields.len() > 5 {
-            match try decode_terminus_address(fields[5].clone(), DESC_SOURCE, "amqp:source:list") {
-                .Ok(a) => a,
-                .Err(_) => return false,
+            match try serviceblood.amqp_links.decode_source_value(fields[5].clone()) {
+                .Ok(.Some(s)) => s.address,
+                _ => return false,
             }
         } else {
             .None
@@ -1764,29 +1418,29 @@ fn HandshakeState.handle_link_performative(
     move payload: Vec<u8>,
 ) -> HandshakeAction fails { AuthError } {
     if state.config.queue_passthrough {
-        let pass = if descriptor == DESC_ATTACH {
+        let pass = if descriptor == serviceblood.amqp_links.DESC_ATTACH {
             if state.config.passthrough_all {
                 !is_cbs_attach_value(value)
             } else {
-                let attach = decode_attach(value)?
-                let address = if attach.role == ROLE_SENDER {
-                    attach.target_address ?? ""
+                let attach = decode_attach_value(value)?
+                let address = if attach.role == serviceblood.amqp_links.ROLE_SENDER {
+                    match attach.target { .Some(t) => t.address ?? "", .None => "" }
                 } else {
-                    attach.source_address ?? ""
+                    match attach.source { .Some(s) => s.address ?? "", .None => "" }
                 }
                 resolve_entity(address, state.config.queues) is .Queue(_)
             }
-        } else if descriptor == DESC_FLOW {
-            let flow = decode_flow(value)?
+        } else if descriptor == serviceblood.amqp_links.DESC_FLOW {
+            let flow = decode_flow_value(value)?
             match flow.handle {
                 .Some(handle) => !state.links.contains(link_key(channel, handle)),
                 .None => true,
             }
-        } else if descriptor == DESC_TRANSFER {
-            let transfer = decode_transfer(value)?
+        } else if descriptor == serviceblood.amqp_links.DESC_TRANSFER {
+            let transfer = decode_transfer_value(value)?
             !state.links.contains(link_key(channel, transfer.handle))
-        } else if descriptor == DESC_DETACH {
-            let detach = decode_detach(value)?
+        } else if descriptor == serviceblood.amqp_links.DESC_DETACH {
+            let detach = decode_detach_value(value)?
             !state.links.contains(link_key(channel, detach.handle))
         } else {
             true
@@ -1798,11 +1452,11 @@ fn HandshakeState.handle_link_performative(
             }
         }
     }
-    if descriptor == DESC_ATTACH {
-        let attach = decode_attach(value)?
+    if descriptor == serviceblood.amqp_links.DESC_ATTACH {
+        let attach = decode_attach_value(value)?
         state.handle_attach(channel, attach)?
-    } else if descriptor == DESC_FLOW {
-        let flow = decode_flow(value)?
+    } else if descriptor == serviceblood.amqp_links.DESC_FLOW {
+        let flow = decode_flow_value(value)?
         match flow.handle {
             .Some(remote_handle) => {
                 let key = link_key(channel, remote_handle)
@@ -1818,8 +1472,8 @@ fn HandshakeState.handle_link_performative(
         }
         let out = state.pump_cbs_responses()?
         if out.is_empty() { .None } else { .Send(move out) }
-    } else if descriptor == DESC_TRANSFER {
-        let xfer = decode_transfer(value)?
+    } else if descriptor == serviceblood.amqp_links.DESC_TRANSFER {
+        let xfer = decode_transfer_value(value)?
         let key = link_key(channel, xfer.handle)
         let entry = match state.links.lookup(key) {
             .Some(e) => e,
@@ -1828,7 +1482,7 @@ fn HandshakeState.handle_link_performative(
                 performative: .Other { descriptor, value: .Null, payload: move payload },
             },
         }
-        if entry.entity is .Cbs && entry.server_role == ROLE_RECEIVER {
+        if entry.entity is .Cbs && entry.server_role == serviceblood.amqp_links.ROLE_RECEIVER {
             let mech = state.active_mechanism()
             let limits = serviceblood.amqp_codec.DecodeLimits {
                 max_bytes: state.conn.negotiated_max_frame_size.to_u64(),
@@ -1847,14 +1501,14 @@ fn HandshakeState.handle_link_performative(
             if !pre_settled {
                 match xfer.delivery_id {
                     .Some(did) => {
-                        let disp = Disposition {
-                            role: ROLE_RECEIVER,
+                        let disp = serviceblood.amqp_links.Disposition {
+                            role: serviceblood.amqp_links.ROLE_RECEIVER,
                             first: did,
                             last: .None,
-                            settled: .Some(true),
-                            accepted: true,
+                            settled: true,
+                            state: .Some(.Accepted),
                         }
-                        out.push_bytes(encode_link_frame(channel, encode_disposition(disp), [])?)
+                        out.push_bytes(encode_auth_link_frame(channel, .Disposition(disp))?)
                     },
                     .None => {},
                 }
@@ -1876,14 +1530,14 @@ fn HandshakeState.handle_link_performative(
                 },
             }
         }
-    } else if descriptor == DESC_DETACH {
-        let detach = decode_detach(value)?
+    } else if descriptor == serviceblood.amqp_links.DESC_DETACH {
+        let detach = decode_detach_value(value)?
         let key = link_key(channel, detach.handle)
         let entry = match state.links.remove(key) {
             .Some(e) => e,
             .None => fail .InvalidState,
         }
-        if (entry.entity is .Cbs) && entry.server_role == ROLE_SENDER {
+        if (entry.entity is .Cbs) && entry.server_role == serviceblood.amqp_links.ROLE_SENDER {
             state.cbs_reply_channel = .None
             state.cbs_reply_handle = .None
             state.cbs_reply_remote_handle = .None
@@ -1896,12 +1550,12 @@ fn HandshakeState.handle_link_performative(
             name: sanitize_diagnostic_token(entry.name),
             condition: cond_opt,
         })
-        let reply = Detach {
+        let reply = serviceblood.amqp_links.Detach {
             handle: entry.local_handle,
             closed: detach.closed,
             error: .None,
         }
-        .Send(encode_link_frame(channel, encode_detach(reply), [])?)
+        .Send(encode_auth_link_frame(channel, .Detach(reply))?)
     } else {
         .UnhandledPerformative {
             channel,
@@ -2291,18 +1945,18 @@ fn test_check_no_secrets(diags: [DiagnosticEvent], secrets: [str]) {
 test "CBS responses wait for credit and consume it" {
     let state = HandshakeState.new(test_handshake_config())?
     let channel: u16 = 2
-    let _ = state.handle_attach(channel, Attach {
+    let _ = state.handle_attach(channel, serviceblood.amqp_links.Attach {
         name: "cbs-receiver",
         handle: 7,
-        role: ROLE_RECEIVER,
-        source_address: .Some("$$cbs"),
+        role: serviceblood.amqp_links.ROLE_RECEIVER,
+        source: opt_source(.Some("$$cbs")),
     })?
     state.pending_cbs_responses.push([1u8])
     state.pending_cbs_responses.push([2u8])
     assert state.pump_cbs_responses()?.is_empty()
     assert state.pending_cbs_responses.len() == 2
 
-    let .Described(_, flow) = encode_flow(Flow {
+    let .Described(_, flow) = serviceblood.amqp_links.encode_flow(serviceblood.amqp_links.Flow {
         incoming_window: 100,
         next_outgoing_id: 1,
         outgoing_window: 100,
@@ -2310,12 +1964,12 @@ test "CBS responses wait for credit and consume it" {
         delivery_count: .Some(0),
         link_credit: .Some(1),
     }) else { assert false; return }
-    let action = state.handle_link_performative(channel, DESC_FLOW, flow, [])?
+    let action = state.handle_link_performative(channel, serviceblood.amqp_links.DESC_FLOW, flow, [])?
     assert action is .Send(_)
     assert state.pending_cbs_responses.len() == 1
     assert state.pump_cbs_responses()?.is_empty()
 
-    let .Described(_, next_flow) = encode_flow(Flow {
+    let .Described(_, next_flow) = serviceblood.amqp_links.encode_flow(serviceblood.amqp_links.Flow {
         incoming_window: 100,
         next_outgoing_id: 1,
         outgoing_window: 100,
@@ -2323,7 +1977,7 @@ test "CBS responses wait for credit and consume it" {
         delivery_count: .Some(1),
         link_credit: .Some(1),
     }) else { assert false; return }
-    assert state.handle_link_performative(channel, DESC_FLOW, next_flow, [])? is .Send(_)
+    assert state.handle_link_performative(channel, serviceblood.amqp_links.DESC_FLOW, next_flow, [])? is .Send(_)
     assert state.pending_cbs_responses.is_empty()
 }
 
@@ -2331,28 +1985,28 @@ test "queue passthrough keeps CBS and queue links on the same session separate" 
     let cfg = HandshakeConfig { queue_passthrough: true, ..test_handshake_config() }
     let state = HandshakeState.new(cfg)?
     let channel: u16 = 3
-    let .Described(_, cbs) = encode_attach(Attach {
+    let .Described(_, cbs) = serviceblood.amqp_links.encode_attach(serviceblood.amqp_links.Attach {
         name: "cbs",
         handle: 0,
-        role: ROLE_RECEIVER,
-        source_address: .Some("$$cbs"),
+        role: serviceblood.amqp_links.ROLE_RECEIVER,
+        source: opt_source(.Some("$$cbs")),
     }) else { assert false; return }
-    assert state.handle_link_performative(channel, DESC_ATTACH, cbs, [])? is .Send(_)
-    let .Described(_, orders) = encode_attach(Attach {
+    assert state.handle_link_performative(channel, serviceblood.amqp_links.DESC_ATTACH, cbs, [])? is .Send(_)
+    let .Described(_, orders) = serviceblood.amqp_links.encode_attach(serviceblood.amqp_links.Attach {
         name: "orders",
         handle: 1,
-        role: ROLE_RECEIVER,
-        source_address: .Some("orders"),
+        role: serviceblood.amqp_links.ROLE_RECEIVER,
+        source: opt_source(.Some("orders")),
     }) else { assert false; return }
-    assert state.handle_link_performative(channel, DESC_ATTACH, orders, [])? is .UnhandledPerformative { .. }
-    let .Described(_, flow) = encode_flow(Flow {
+    assert state.handle_link_performative(channel, serviceblood.amqp_links.DESC_ATTACH, orders, [])? is .UnhandledPerformative { .. }
+    let .Described(_, flow) = serviceblood.amqp_links.encode_flow(serviceblood.amqp_links.Flow {
         incoming_window: 100,
         next_outgoing_id: 0,
         outgoing_window: 100,
         handle: .Some(1),
         link_credit: .Some(1),
     }) else { assert false; return }
-    assert state.handle_link_performative(channel, DESC_FLOW, flow, [])? is .UnhandledPerformative { .. }
+    assert state.handle_link_performative(channel, serviceblood.amqp_links.DESC_FLOW, flow, [])? is .UnhandledPerformative { .. }
 }
 
 test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
@@ -2763,38 +2417,38 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 assert serviceblood.amqp_transport.decode_performative(begin_reply.body, limits)? is .Begin(_)
 
                 // 4. Attach $cbs sender (handle 0) -> Attach + Flow
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Attach(serviceblood.amqp_links.Attach {
                     name: "cbs-tx",
                     handle: 0,
-                    role: ROLE_SENDER,
-                    target_address: .Some("$$cbs"),
+                    role: serviceblood.amqp_links.ROLE_SENDER,
+                    target: opt_target(.Some("$$cbs")),
                     initial_delivery_count: .Some(0),
-                }), [])?)?
+                }))?)?
                 let cbs_tx_attach = test_recv_one_frame(cli, mut dec)?
                 let (d1, v1, _) = test_decode_amqp_frame(cbs_tx_attach.body, limits)?
-                assert d1 == DESC_ATTACH
-                let tx_a = decode_attach(v1)?
-                assert tx_a.target_address == .Some("$$cbs")
-                assert tx_a.role == ROLE_RECEIVER
+                assert d1 == serviceblood.amqp_links.DESC_ATTACH
+                let tx_a = decode_attach_value(v1)?
+                assert (tx_a.target is .Some(t) && t.address == .Some("$$cbs"))
+                assert tx_a.role == serviceblood.amqp_links.ROLE_RECEIVER
                 let cbs_tx_flow = test_recv_one_frame(cli, mut dec)?
                 let (df, vf, _) = test_decode_amqp_frame(cbs_tx_flow.body, limits)?
-                assert df == DESC_FLOW
-                let flow_v = decode_flow(vf)?
+                assert df == serviceblood.amqp_links.DESC_FLOW
+                let flow_v = decode_flow_value(vf)?
                 assert (flow_v.link_credit ?? 0) > 0
 
                 // 5. Attach $cbs receiver (handle 1) -> Attach
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Attach(serviceblood.amqp_links.Attach {
                     name: "cbs-rx",
                     handle: 1,
-                    role: ROLE_RECEIVER,
-                    source_address: .Some("$$cbs"),
-                }), [])?)?
+                    role: serviceblood.amqp_links.ROLE_RECEIVER,
+                    source: opt_source(.Some("$$cbs")),
+                }))?)?
                 let cbs_rx_attach = test_recv_one_frame(cli, mut dec)?
                 let (d2, v2, _) = test_decode_amqp_frame(cbs_rx_attach.body, limits)?
-                assert d2 == DESC_ATTACH
-                let rx_a = decode_attach(v2)?
-                assert rx_a.source_address == .Some("$$cbs")
-                assert rx_a.role == ROLE_SENDER
+                assert d2 == serviceblood.amqp_links.DESC_ATTACH
+                let rx_a = decode_attach_value(v2)?
+                assert (rx_a.source is .Some(s) && s.address == .Some("$$cbs"))
+                assert rx_a.role == serviceblood.amqp_links.ROLE_SENDER
 
                 // 6. Send CBS put-token Transfer -> Disposition(accepted) + 202 response Transfer
                 let cbs_payload = test_build_cbs_put_token(
@@ -2805,35 +2459,37 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                     .Some("amqp://127.0.0.1:5672/orders"),
                     secret_token,
                 )?
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_transfer(Transfer {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Transfer(serviceblood.amqp_links.Transfer {
                     handle: 0,
                     delivery_id: .Some(0),
                     delivery_tag: .Some([0x01u8]),
                     message_format: .Some(0),
                     settled: .Some(false),
-                    more: .Some(false),
-                }), cbs_payload)?)?
+                    more: false,
+                    payload: move cbs_payload,
+                }))?)?
                 let disp_frame = test_recv_one_frame(cli, mut dec)?
                 let (dd, vd, _) = test_decode_amqp_frame(disp_frame.body, limits)?
-                assert dd == DESC_DISPOSITION
-                let disp = decode_disposition(vd)?
-                assert disp.accepted
-                assert disp.settled == .Some(true)
+                assert dd == serviceblood.amqp_links.DESC_DISPOSITION
+                let .List(d_fields) = vd else { assert false; return }
+                let disp = try { serviceblood.amqp_links.decode_disposition(d_fields)? } catch { _ => { assert false; return } }
+                assert disp.state is .Some(.Accepted)
+                assert disp.settled
                 assert disp.first == 0
 
                 // The response remains queued until the receiving link grants credit.
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_flow(Flow {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Flow(serviceblood.amqp_links.Flow {
                     incoming_window: 100,
                     next_outgoing_id: 1,
                     outgoing_window: 100,
                     handle: .Some(1),
                     delivery_count: .Some(0),
                     link_credit: .Some(1),
-                }), [])?)?
+                }))?)?
                 let cbs_resp_frame = test_recv_one_frame(cli, mut dec)?
                 let (dx, vx, cbs_resp_payload) = test_decode_amqp_frame(cbs_resp_frame.body, limits)?
-                assert dx == DESC_TRANSFER
-                let cbs_xfer = decode_transfer(vx)?
+                assert dx == serviceblood.amqp_links.DESC_TRANSFER
+                let cbs_xfer = decode_transfer_value(vx)?
                 assert cbs_xfer.handle == rx_a.handle
                 let resp_sections = serviceblood.amqp_codec.decode_message(move cbs_resp_payload, limits)?
                 let .Properties(.List(rp)) = resp_sections[0] else { assert false; return }
@@ -2846,69 +2502,69 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 ]
 
                 // 7. Attach sender link for "orders" (handle 2) -> Attach + Flow
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Attach(serviceblood.amqp_links.Attach {
                     name: "orders-sender",
                     handle: 2,
-                    role: ROLE_SENDER,
-                    target_address: .Some("orders"),
+                    role: serviceblood.amqp_links.ROLE_SENDER,
+                    target: opt_target(.Some("orders")),
                     initial_delivery_count: .Some(0),
-                }), [])?)?
+                }))?)?
                 let os_frame = test_recv_one_frame(cli, mut dec)?
                 let (dos, vos, _) = test_decode_amqp_frame(os_frame.body, limits)?
-                assert dos == DESC_ATTACH
-                let os_attach = decode_attach(vos)?
-                assert os_attach.target_address == .Some("orders")
-                assert os_attach.role == ROLE_RECEIVER
+                assert dos == serviceblood.amqp_links.DESC_ATTACH
+                let os_attach = decode_attach_value(vos)?
+                assert (os_attach.target is .Some(t) && t.address == .Some("orders"))
+                assert os_attach.role == serviceblood.amqp_links.ROLE_RECEIVER
                 let os_flow = test_recv_one_frame(cli, mut dec)?
                 let (dof, _, _) = test_decode_amqp_frame(os_flow.body, limits)?
-                assert dof == DESC_FLOW
+                assert dof == serviceblood.amqp_links.DESC_FLOW
 
                 // 8. Attach receiver link for "orders" (handle 3) -> Attach
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Attach(serviceblood.amqp_links.Attach {
                     name: "orders-receiver",
                     handle: 3,
-                    role: ROLE_RECEIVER,
-                    source_address: .Some("orders"),
-                }), [])?)?
+                    role: serviceblood.amqp_links.ROLE_RECEIVER,
+                    source: opt_source(.Some("orders")),
+                }))?)?
                 let or_frame = test_recv_one_frame(cli, mut dec)?
                 let (dor, vor, _) = test_decode_amqp_frame(or_frame.body, limits)?
-                assert dor == DESC_ATTACH
-                let or_attach = decode_attach(vor)?
-                assert or_attach.source_address == .Some("orders")
-                assert or_attach.role == ROLE_SENDER
+                assert dor == serviceblood.amqp_links.DESC_ATTACH
+                let or_attach = decode_attach_value(vor)?
+                assert (or_attach.source is .Some(s) && s.address == .Some("orders"))
+                assert or_attach.role == serviceblood.amqp_links.ROLE_SENDER
 
                 // 9. Attach unknown entity "missing-queue" (handle 4) -> Attach(target=Null) + Detach(amqp:not-found)
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Attach(serviceblood.amqp_links.Attach {
                     name: "missing-sender",
                     handle: 4,
-                    role: ROLE_SENDER,
-                    target_address: .Some("missing-queue"),
+                    role: serviceblood.amqp_links.ROLE_SENDER,
+                    target: opt_target(.Some("missing-queue")),
                     initial_delivery_count: .Some(0),
-                }), [])?)?
+                }))?)?
                 let bad_attach_frame = test_recv_one_frame(cli, mut dec)?
                 let (dba, vba, _) = test_decode_amqp_frame(bad_attach_frame.body, limits)?
-                assert dba == DESC_ATTACH
-                let bad_a = decode_attach(vba)?
-                assert bad_a.target_address.is_none()
+                assert dba == serviceblood.amqp_links.DESC_ATTACH
+                let bad_a = decode_attach_value(vba)?
+                assert bad_a.target.is_none()
                 let bad_detach_frame = test_recv_one_frame(cli, mut dec)?
                 let (dbd, vbd, _) = test_decode_amqp_frame(bad_detach_frame.body, limits)?
-                assert dbd == DESC_DETACH
-                let bad_d = decode_detach(vbd)?
+                assert dbd == serviceblood.amqp_links.DESC_DETACH
+                let bad_d = decode_detach_value(vbd)?
                 assert bad_d.closed
                 assert bad_d.handle == bad_a.handle
                 let .Some(err_cond) = bad_d.error else { assert false; return }
                 assert err_cond.condition == ERR_NOT_FOUND
 
                 // 10. Healthy orders links still detach cleanly, then End and Close
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_detach(Detach { handle: 2, closed: true }), [])?)?
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Detach(serviceblood.amqp_links.Detach { handle: 2, closed: true }))?)?
                 let d_os = test_recv_one_frame(cli, mut dec)?
                 let (ddos, _, _) = test_decode_amqp_frame(d_os.body, limits)?
-                assert ddos == DESC_DETACH
+                assert ddos == serviceblood.amqp_links.DESC_DETACH
 
-                std.sys.Net.send(cli, encode_link_frame(ch, encode_detach(Detach { handle: 3, closed: true }), [])?)?
+                std.sys.Net.send(cli, encode_auth_link_frame(ch, .Detach(serviceblood.amqp_links.Detach { handle: 3, closed: true }))?)?
                 let d_or = test_recv_one_frame(cli, mut dec)?
                 let (ddor, _, _) = test_decode_amqp_frame(d_or.body, limits)?
-                assert ddor == DESC_DETACH
+                assert ddor == serviceblood.amqp_links.DESC_DETACH
 
                 std.sys.Net.send(cli, serviceblood.amqp_transport.encode_performative(ch, .End(serviceblood.amqp_transport.End {}))?)?
                 let end_reply = test_recv_one_frame(cli, mut dec)?

@@ -780,123 +780,64 @@ pub struct DecodedMessage {
     pub sequence_number: Option<i64>,
 }
 
-fn section_code_from_descriptor(desc: serviceblood.amqp_codec.AmqpValue) -> u64 fails { LinkError } {
-    match desc {
-        .ULong(n) => n,
-        .Symbol(name) => {
-            if name == "amqp:header:list" { DESC_HEADER }
-            else if name == "amqp:delivery-annotations:map" { DESC_DELIVERY_ANNOTATIONS }
-            else if name == "amqp:message-annotations:map" { DESC_MESSAGE_ANNOTATIONS }
-            else if name == "amqp:properties:list" { DESC_PROPERTIES }
-            else if name == "amqp:application-properties:map" { DESC_APPLICATION_PROPERTIES }
-            else if name == "amqp:data:binary" { DESC_DATA }
-            else if name == "amqp:amqp-sequence:list" { DESC_AMQP_SEQUENCE }
-            else if name == "amqp:amqp-value:*" { DESC_AMQP_VALUE }
-            else if name == "amqp:footer:map" { DESC_FOOTER }
-            else { fail .InvalidMessage }
-        },
-        _ => { fail .InvalidMessage },
-    }
-}
-
 /// Decodes an incoming AMQP 1.0 message, supporting all standard sections (`0x70`..`0x78`),
 /// extracting `Data` binary bytes, optional `Properties.message-id`, and broker annotations.
 pub fn decode_incoming_message(
     move payload: Vec<u8>,
     limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> DecodedMessage fails { LinkError } {
-    let decoder = try {
-        serviceblood.amqp_codec.Decoder.new(move payload, limits)?
+    let full = try {
+        serviceblood.amqp_batch.decode_full_message(move payload, limits)?
     } catch {
-        err => { fail .Codec(err) },
+        serviceblood.amqp_batch.BatchCodecError.Codec(err) => { fail .Codec(err) },
+        _ => { fail .InvalidMessage },
     }
-    let body = Vec.new<u8>()
-    let saw_data = false
-    let saw_value = false
-    let message_id: Option<str> = .None
-    let prior_delivery_count: u32 = 0
+    let prior_delivery_count: u32 = match full.header {
+        .Some(h) => h.delivery_count ?? 0u32,
+        .None => 0u32,
+    }
     let locked_until_ms: Option<i64> = .None
     let sequence_number: Option<i64> = .None
-    let prev_code: u64 = 0
-
-    while decoder.remaining() > 0 {
-        let item = try {
-            decoder.check_elements(1)?
-            decoder.elements = decoder.elements + 1
-            serviceblood.amqp_codec.decode_inner(mut decoder, 0)?
-        } catch {
-            err => { fail .Codec(err) },
-        }
-        let .Described(desc, inner) = move item else { fail .InvalidMessage }
-        let code = section_code_from_descriptor(desc)?
-        if code < DESC_HEADER || code > DESC_FOOTER { fail .InvalidMessage }
-        if code < prev_code || (code == prev_code && code != DESC_DATA && code != DESC_AMQP_SEQUENCE) {
-            fail .InvalidMessage
-        }
-        if prev_code == DESC_DATA && code == DESC_AMQP_VALUE { fail .InvalidMessage }
-        prev_code = code
-
-        if code == DESC_HEADER {
-            let .List(fields) = move inner else { fail .InvalidMessage }
-            if fields.len() > 4 {
-                match fields[4] {
-                    .Null => {},
-                    .UInt(n) => { prior_delivery_count = n },
-                    _ => { fail .InvalidMessage },
+    for pair in full.message_annotations {
+        match pair.0 {
+            .Symbol(key) => {
+                if key == serviceblood.amqp_batch.ANN_LOCKED_UNTIL {
+                    if pair.1 is .Timestamp(ts) { locked_until_ms = .Some(ts) }
+                } else if key == serviceblood.amqp_batch.ANN_SEQUENCE_NUMBER {
+                    if pair.1 is .Long(seq) { sequence_number = .Some(seq) }
                 }
-            }
-        } else if code == DESC_MESSAGE_ANNOTATIONS {
-            let .Map(entries) = move inner else { fail .InvalidMessage }
-            let idx: u64 = 0
-            while idx + 1 < entries.len() {
-                match entries[idx] {
-                    .Symbol(key) => {
-                        if key == "x-opt-locked-until" {
-                            match entries[idx + 1] {
-                                .Timestamp(ts) => { locked_until_ms = .Some(ts) },
-                                _ => {},
-                            }
-                        } else if key == "x-opt-sequence-number" {
-                            match entries[idx + 1] {
-                                .Long(seq) => { sequence_number = .Some(seq) },
-                                _ => {},
-                            }
-                        }
-                    },
-                    _ => {},
-                }
-                idx = idx + 2
-            }
-        } else if code == DESC_PROPERTIES {
-            let .List(fields) = move inner else { fail .InvalidMessage }
-            if !fields.is_empty() {
-                match fields[0] {
-                    .Null => { message_id = .None },
-                    .String(s) => { message_id = .Some(s.clone()) },
-                    _ => { fail .InvalidMessage },
-                }
-            }
-        } else if code == DESC_DATA {
-            let .Binary(bytes) = move inner else { fail .InvalidMessage }
-            saw_data = true
-            for b in bytes { body.push(b) }
-        } else if code == DESC_AMQP_VALUE {
-            if saw_data { fail .InvalidMessage }
-            match inner {
-                .Binary(bytes) => {
-                    saw_value = true
-                    for b in bytes { body.push(b) }
-                },
-                _ => { fail .InvalidMessage },
-            }
-        } else if code == DESC_DELIVERY_ANNOTATIONS || code == DESC_APPLICATION_PROPERTIES || code == DESC_FOOTER {
-            if !(inner is .Map(_)) { fail .InvalidMessage }
-        } else if code == DESC_AMQP_SEQUENCE {
-            if !(inner is .List(_)) { fail .InvalidMessage }
+            },
+            _ => {},
         }
     }
-
-    if !saw_data && !saw_value { fail .InvalidMessage }
+    let message_id: Option<str> = match full.properties {
+        .Some(p) => match p.message_id {
+            .Null => .None,
+            .String(s) => .Some(s.clone()),
+            _ => { fail .InvalidMessage },
+        },
+        .None => .None,
+    }
+    let body: Vec<u8> = match full.body {
+        .Empty => { fail .InvalidMessage },
+        .Data(chunks) => {
+            if chunks.is_empty() {
+                Vec.new<u8>()
+            } else if chunks.len() == 1 {
+                let mut_chunks = move chunks
+                std.mem.take(mut mut_chunks[0])
+            } else {
+                let total: u64 = 0
+                for chunk in chunks { total = total + chunk.len() }
+                let out = Vec.with_capacity<u8>(total)
+                for chunk in chunks { out.append_copy(chunk) }
+                out
+            }
+        },
+        .AmqpValue(.Binary(bytes)) => move bytes,
+        .AmqpValue(_) => { fail .InvalidMessage },
+        .AmqpSequence(_) => { fail .InvalidMessage },
+    }
     DecodedMessage {
         body: move body,
         message_id,
@@ -908,14 +849,12 @@ pub fn decode_incoming_message(
 
 /// Computes Unix-epoch milliseconds corresponding to a monotonic `locked_until_ns` deadline.
 pub fn locked_until_wall_ms(locked_until_ns: u64) -> i64 needs { std.sys.Clock } {
-    let now_mono = std.sys.Clock.now()
-    let now_wall_ms = std.sys.Clock.wall().ns / 1_000_000
-    let remaining_ms = if locked_until_ns > now_mono {
-        ((locked_until_ns - now_mono) / 1_000_000).to_i64()
+    let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
+    if locked_until_ns > snap.mono_ns {
+        snap.mono_ns_to_wall_ms(locked_until_ns)
     } else {
-        0i64
+        snap.wall_ms
     }
-    now_wall_ms + remaining_ms
 }
 
 /// Encodes a `LockedDelivery` as an AMQP 1.0 message ready for `Azure.Messaging.ServiceBus`:
@@ -927,60 +866,23 @@ pub fn encode_servicebus_message(
     delivery: serviceblood.LockedDelivery,
     locked_until_ms: i64,
 ) -> Vec<u8> needs { std.sys.Clock } fails { LinkError } {
-    let out = std.bytes.Bytes.new()
-    let now_mono = std.sys.Clock.now()
-    let age_ms = if now_mono > delivery.message.enqueued_at_ns {
-        ((now_mono - delivery.message.enqueued_at_ns) / 1_000_000).to_i64()
-    } else {
-        0i64
-    }
-    let enqueued_ms = std.sys.Clock.wall().ns / 1_000_000 - age_ms
     let prior_attempts: u32 = if delivery.delivery_count > 0 {
         (delivery.delivery_count - 1).to_u32()
     } else {
         0u32
     }
+    let snap = serviceblood.amqp_batch.ClockSnapshot.capture()
     try {
-        // Header (0x70): [durable, priority, ttl, first-acquirer, delivery-count]
-        let header = serviceblood.amqp_codec.AmqpValue.Described(
-            .ULong(DESC_HEADER),
-            .List([.Null, .Null, .Null, .Null, .UInt(prior_attempts)]),
-        )
-        serviceblood.amqp_codec.encode_primitive(header, mut out)?
-
-        // MessageAnnotations (0x72)
-        let annotations = serviceblood.amqp_codec.AmqpValue.Described(
-            .ULong(DESC_MESSAGE_ANNOTATIONS),
-            .Map([
-                .Symbol("x-opt-locked-until"),
-                .Timestamp(locked_until_ms),
-                .Symbol("x-opt-sequence-number"),
-                .Long(delivery.message.sequence_number.to_i64()),
-                .Symbol("x-opt-enqueued-time"),
-                .Timestamp(enqueued_ms),
-            ]),
-        )
-        serviceblood.amqp_codec.encode_primitive(annotations, mut out)?
-
-        // Properties (0x73) when message-id is present
-        if delivery.message.message_id is .Some(mid) {
-            let props = serviceblood.amqp_codec.AmqpValue.Described(
-                .ULong(DESC_PROPERTIES),
-                .List([.String(mid.clone())]),
-            )
-            serviceblood.amqp_codec.encode_primitive(props, mut out)?
-        }
-
-        // Data (0x75)
-        let data = serviceblood.amqp_codec.AmqpValue.Described(
-            .ULong(DESC_DATA),
-            .Binary(delivery.message.body.clone()),
-        )
-        serviceblood.amqp_codec.encode_primitive(data, mut out)?
+        serviceblood.amqp_batch.encode_queued_message_full(
+            delivery.message,
+            prior_attempts,
+            .Some(locked_until_ms),
+            snap,
+        )?
     } catch {
-        err => { fail .Codec(err) },
+        serviceblood.amqp_batch.BatchCodecError.Codec(err) => { fail .Codec(err) },
+        _ => { fail .InvalidMessage },
     }
-    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Encodes a simple AMQP message containing optional `Properties.message-id` and a binary `Data` body.
