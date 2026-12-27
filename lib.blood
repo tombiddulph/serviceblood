@@ -1,0 +1,17 @@
+namespace servicebus_blood
+
+fn now() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+test "arithmetic sanity" {
+    assert 1u64 + 1 == 2
+}
+
+test "clock advances deterministically" {
+    provide { std.sys.Clock.Test } {
+        assert now() == 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 42 })
+        assert now() == 42
+    }
+}

@@ -1,0 +1,32 @@
+name: Blood
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Check native toolchain
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+          clang --version
+          ld.lld --version
+      - name: Install pinned Blood
+        run: |
+          ./scripts/install-blood.sh
+          echo "$GITHUB_WORKSPACE/.blood/toolchain/0.0.25" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
