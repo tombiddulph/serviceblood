@@ -1,0 +1,198 @@
+namespace servicebus_blood.http_health
+
+/// Maximum request header size, including the terminating CRLF.
+pub const MAX_REQUEST_BYTES: u64 = 4096
+
+pub struct HealthConfig {
+    pub host: str = "127.0.0.1",
+    pub port: u16 = 0,
+    pub allow_non_loopback: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HealthError {
+    InvalidConfig,
+}
+
+/// Only the explicit wildcard opt-in permits a non-loopback address.
+pub fn validate_health_config(cfg: HealthConfig) -> () fails { HealthError } {
+    if cfg.host == "127.0.0.1" || cfg.host == "localhost" { return }
+    if cfg.host == "0.0.0.0" && cfg.allow_non_loopback { return }
+    fail .InvalidConfig
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpResponse {
+    Healthy,
+    HealthyHead,
+    BadRequest,
+    TooLarge,
+    NotFound,
+    MethodNotAllowed,
+}
+
+fn equal_text(bytes: [u8], text: str) -> bool {
+    let expected = std.bytes.of_str(text)
+    bytes == expected
+}
+
+/// Parse a complete HTTP/1.1 request header without copying the request.
+pub fn parse_health_request(raw: [u8]) -> HttpResponse {
+    if raw.len() > MAX_REQUEST_BYTES { return .TooLarge }
+    if raw.len() < 4 { return .BadRequest }
+    let end: u64 = raw.len()
+    if raw[end - 4] != 13 || raw[end - 3] != 10 || raw[end - 2] != 13 || raw[end - 1] != 10 {
+        return .BadRequest
+    }
+    let line_end: u64 = 0
+    while line_end + 1 < end && !(raw[line_end] == 13 && raw[line_end + 1] == 10) {
+        line_end = line_end + 1
+    }
+    if line_end + 1 >= end { return .BadRequest }
+    let first: u64 = 0
+    while first < line_end && raw[first] != 32 { first = first + 1 }
+    if first == 0 || first >= line_end { return .BadRequest }
+    let second = first + 1
+    while second < line_end && raw[second] != 32 { second = second + 1 }
+    if second == first + 1 || second >= line_end { return .BadRequest }
+    if !equal_text(raw[(second + 1)..line_end], "HTTP/1.1") { return .BadRequest }
+    for i in 0..line_end {
+        if raw[i] < 32 || raw[i] > 126 { return .BadRequest }
+    }
+    let method = raw[0..first]
+    let path = raw[(first + 1)..second]
+    let get = equal_text(method, "GET")
+    let head = equal_text(method, "HEAD")
+    if !get && !head { return .MethodNotAllowed }
+    if !equal_text(path, "/health") { return .NotFound }
+    if head { .HealthyHead } else { .Healthy }
+}
+
+fn response_wire(response: HttpResponse) -> str {
+    match response {
+        .Healthy => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{\"status\":\"healthy\"}",
+        .HealthyHead => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n",
+        .BadRequest => "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .TooLarge => "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .NotFound => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        .MethodNotAllowed => "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    }
+}
+
+/// Bind the configured address and return the owned listener and actual port.
+pub fn bind_health_listener(cfg: HealthConfig) -> (std.os.Fd, u16)
+    needs { std.sys.Net } fails { HealthError, std.sys.IoError } {
+    validate_health_config(cfg)?
+    let addr = if cfg.host == "0.0.0.0" {
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: cfg.port }
+    } else {
+        std.sys.SocketAddr.localhost(cfg.port)
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    (move listener, port)
+}
+
+fn serve_health_connection(move fd: std.os.Fd) -> () needs { std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let result = try {
+        let buf = std.bytes.Bytes.with_capacity(MAX_REQUEST_BYTES)
+        let response = HttpResponse.BadRequest
+        while true {
+            let remaining = MAX_REQUEST_BYTES - buf.len()
+            if remaining == 0 {
+                response = .TooLarge
+                break
+            }
+            let n = std.sys.Net.recv_upto(fd, mut buf, remaining)?
+            if n == 0 { break }
+            let raw = buf.view_of()
+            let len = raw.len()
+            if len >= 4 && raw[len - 4] == 13 && raw[len - 3] == 10
+                && raw[len - 2] == 13 && raw[len - 1] == 10 {
+                response = parse_health_request(raw)
+                break
+            }
+        }
+        std.sys.Net.send(fd, std.bytes.of_str(response_wire(response)))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = result
+}
+
+/// Serve until the enclosing task is cancelled; owns and closes the listener.
+pub fn serve_health_listener(move listener: std.os.Fd) -> ()
+    needs { std.sys.Net, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    scope {
+        let token = std.tasks.scope_token()
+        while !token.is_cancelled() {
+            match try std.sys.Net.accept(listener) {
+                .Ok(fd) => serve_health_connection(move fd),
+                .Err(_) => break,
+            }
+        }
+    }
+}
+
+test "health config restricts binding" {
+    assert (try validate_health_config(HealthConfig {})) is .Ok(_)
+    assert (try validate_health_config(HealthConfig { host: "localhost" })) is .Ok(_)
+    assert (try validate_health_config(HealthConfig { host: "0.0.0.0" })) is .Err(.InvalidConfig)
+    assert (try validate_health_config(HealthConfig { host: "0.0.0.0", allow_non_loopback: true })) is .Ok(_)
+    assert (try validate_health_config(HealthConfig { host: "example.com", allow_non_loopback: true })) is .Err(.InvalidConfig)
+}
+
+test "health request parsing" {
+    assert parse_health_request(std.bytes.of_str("GET /health HTTP/1.1\r\n\r\n")) == .Healthy
+    assert parse_health_request(std.bytes.of_str("HEAD /health HTTP/1.1\r\n\r\n")) == .HealthyHead
+    assert parse_health_request(std.bytes.of_str("GET /unknown HTTP/1.1\r\n\r\n")) == .NotFound
+    assert parse_health_request(std.bytes.of_str("POST /health HTTP/1.1\r\n\r\n")) == .MethodNotAllowed
+    assert parse_health_request(std.bytes.of_str("junk\r\n\r\n")) == .BadRequest
+    assert parse_health_request(Vec.filled<u8>(4097, 65)) == .TooLarge
+}
+
+fn request(port: u16, text: str) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+    let buf = std.bytes.Bytes.with_capacity(512)
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 512)?
+        if n == 0 { break }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "live health listener survives malformed requests and shuts down" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let (listener, port) = bind_health_listener(HealthConfig {})?
+        assert port > 0
+        let ch = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move ch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match ch.try_send(move listener) {
+            .Ok(()) => {},
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                std.sys.Net.close_quiet(move item)
+                assert false
+            },
+        }
+        std.sync.Channel.close(ch)
+        scope {
+            let server = fork {
+                match try ch.recv() {
+                    .Ok(fd) => serve_health_listener(move fd),
+                    .Err(_) => {},
+                }
+            }
+            defer std.tasks.Task.cancel(move server)
+            assert request(port, "GET /health HTTP/1.1\r\n\r\n")? == std.bytes.of_str(response_wire(.Healthy))
+            assert request(port, "GET /nope HTTP/1.1\r\n\r\n")? == std.bytes.of_str(response_wire(.NotFound))
+            assert request(port, "junk\r\n\r\n")? == std.bytes.of_str(response_wire(.BadRequest))
+            assert request(port, "GET /health HTTP/1.1\r\n\r\n")? == std.bytes.of_str(response_wire(.Healthy))
+        }
+    }
+}
