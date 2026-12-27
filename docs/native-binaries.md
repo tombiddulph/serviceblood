@@ -36,16 +36,11 @@ listening port. Without `SB_PORT`, the broker selects an ephemeral port.
 The provided `Dockerfile` uses a non-root distroless runtime; it has no shell or
 in-image healthcheck utility. `docker compose up --build` expects an official
 emulator `Config.json` in the working directory and mounts it read-only at
-`/config/Config.json`. Both host ports bind to loopback by default. Once the
-broker integrates container binding, configuration loading and health serving,
-`SB_CONFIG_PATH=/config/Config.json` selects that file and
-`curl -f http://127.0.0.1:5300/health` checks readiness. Standalone users will
-likewise be able to set `SB_CONFIG_PATH=/path/to/Config.json`.
-
-**Current limitation:** on the current main branch those integrations are not
-wired into the broker. It rejects `SB_HOST=0.0.0.0`, ignores `SB_CONFIG_PATH`
-and does not serve `/health`; consequently this container configuration will
-not start successfully until the corresponding broker changes land.
+`/config/Config.json`. Both host ports bind to loopback by default.
+`SB_CONFIG_PATH=/config/Config.json` selects the configuration file, and
+`curl -f http://127.0.0.1:5300/health` checks readiness. Standalone users can
+also set `SB_CONFIG_PATH=/path/to/Config.json`. Non-loopback broker binding
+requires `SB_CONTAINER_BIND=true`; `SB_HEALTH_PORT` controls the health port.
 
 The installer verifies the pinned Blood compiler, and the build uses frozen
 dependencies. Runner images, compiler dependencies and archive metadata are

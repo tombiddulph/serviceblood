@@ -1408,6 +1408,10 @@ pub struct HandshakeConfig {
     pub max_links: u32 = 64,
     /// Delegate queue links to a separate link engine.
     pub queue_passthrough: bool = false,
+    /// When `queue_passthrough` is also true, delegate every non-`$cbs` link
+    /// (including topics, subscriptions, DLQs, `$management`, coordinator `0x30`,
+    /// and unknown entities) to the caller's link engine.
+    pub passthrough_all: bool = false,
 }
 
 /// Active link tracked within a session during handshake and CBS exchange.
@@ -1723,6 +1727,35 @@ fn HandshakeState.handle_attach(
     .Send(std.bytes.Bytes.into_vec(move out))
 }
 
+fn is_cbs_attach_value(value: servicebus_blood.amqp_codec.AmqpValue) -> bool {
+    let .List(fields) = value else { return false }
+    if fields.len() < 3 { return false }
+    let .Bool(role) = fields[2] else { return false }
+    let addr_opt: Option<str> = if role == ROLE_SENDER {
+        if fields.len() > 6 {
+            match try decode_terminus_address(fields[6].clone(), DESC_TARGET, "amqp:target:list") {
+                .Ok(a) => a,
+                .Err(_) => return false,
+            }
+        } else {
+            .None
+        }
+    } else {
+        if fields.len() > 5 {
+            match try decode_terminus_address(fields[5].clone(), DESC_SOURCE, "amqp:source:list") {
+                .Ok(a) => a,
+                .Err(_) => return false,
+            }
+        } else {
+            .None
+        }
+    }
+    match addr_opt {
+        .Some(addr) => normalize_entity_address(addr) == .Some(CBS_ADDRESS),
+        .None => false,
+    }
+}
+
 fn HandshakeState.handle_link_performative(
     mut state: HandshakeState,
     channel: u16,
@@ -1732,13 +1765,17 @@ fn HandshakeState.handle_link_performative(
 ) -> HandshakeAction fails { AuthError } {
     if state.config.queue_passthrough {
         let pass = if descriptor == DESC_ATTACH {
-            let attach = decode_attach(value)?
-            let address = if attach.role == ROLE_SENDER {
-                attach.target_address ?? ""
+            if state.config.passthrough_all {
+                !is_cbs_attach_value(value)
             } else {
-                attach.source_address ?? ""
+                let attach = decode_attach(value)?
+                let address = if attach.role == ROLE_SENDER {
+                    attach.target_address ?? ""
+                } else {
+                    attach.source_address ?? ""
+                }
+                resolve_entity(address, state.config.queues) is .Queue(_)
             }
-            resolve_entity(address, state.config.queues) is .Queue(_)
         } else if descriptor == DESC_FLOW {
             let flow = decode_flow(value)?
             match flow.handle {
