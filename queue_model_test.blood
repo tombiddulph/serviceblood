@@ -1,4 +1,4 @@
-namespace servicebus_blood
+namespace serviceblood
 
 // Bounded model checking for PeekLock ownership, stale-token rejection,
 // completion permanence, exclusive state membership, and replay against Queue.

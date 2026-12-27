@@ -1,4 +1,4 @@
-namespace servicebus_blood.registry
+namespace serviceblood.registry
 
 /// Maximum number of automatic forwarding hops (matches Azure Service Bus limit).
 pub const MAX_FORWARD_HOPS: u64 = 4
@@ -66,10 +66,10 @@ pub enum RegistryError {
     EntityNotFound { path: str },
     CannotSendToTarget { path: str },
     InvalidOperation { path: str, message: str },
-    Settlement(servicebus_blood.SettlementError),
-    InvalidFilter { topic: str, subscription: str, rule: str, error: servicebus_blood.filters.FilterError },
-    InvalidAction { topic: str, subscription: str, rule: str, error: servicebus_blood.filters.FilterError },
-    RuleEvaluationFailed { topic: str, subscription: str, rule: str, error: servicebus_blood.filters.FilterError },
+    Settlement(serviceblood.SettlementError),
+    InvalidFilter { topic: str, subscription: str, rule: str, error: serviceblood.filters.FilterError },
+    InvalidAction { topic: str, subscription: str, rule: str, error: serviceblood.filters.FilterError },
+    RuleEvaluationFailed { topic: str, subscription: str, rule: str, error: serviceblood.filters.FilterError },
 }
 
 /// Formats a `RegistryError` into a human-readable diagnostic message.
@@ -95,16 +95,16 @@ pub fn RegistryError.format(err: RegistryError) -> str {
 
 struct CompiledRule {
     name: str,
-    filter: servicebus_blood.filters.Filter,
-    action: Option<servicebus_blood.filters.SqlRuleAction>,
+    filter: serviceblood.filters.Filter,
+    action: Option<serviceblood.filters.SqlRuleAction>,
 }
 
 struct ManagedEntity {
     id: u64,
     path: str,
     is_subscription: bool,
-    main: servicebus_blood.Queue,
-    dlq: servicebus_blood.Queue,
+    main: serviceblood.Queue,
+    dlq: serviceblood.Queue,
     main_hops: Map<u64, u64>,
     dlq_hops: Map<u64, u64>,
     lock_duration_ns: u64,
@@ -140,7 +140,7 @@ struct TopicEntry {
     dedup_front_index: u64,
     dedup_next_index: u64,
     next_sequence: u64,
-    scheduled: servicebus_blood.Queue,
+    scheduled: serviceblood.Queue,
     sub_names: Vec<str>,
     sub_index: Map<str, u64>,
     subscriptions: Vec<SubscriptionEntry>,
@@ -151,7 +151,7 @@ struct ForwardJob {
     target_path: str,
     body: Vec<u8>,
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     hop: u64,
 }
 
@@ -161,13 +161,13 @@ struct PendingSubDelivery {
     forward_to: Option<str>,
     body: Vec<u8>,
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
 }
 
 struct DlqForwardItem {
     body: Vec<u8>,
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     hop: u64,
     dest_path: str,
     source_entity_id: u64,
@@ -318,7 +318,7 @@ fn is_window_expired(seen_at_ns: u64, window_ns: u64, now: u64) -> bool {
 // Metadata & Filter Conversion Helpers
 // ============================================================================
 
-fn clone_queue_prop(v: servicebus_blood.QueuePropValue) -> servicebus_blood.QueuePropValue {
+fn clone_queue_prop(v: serviceblood.QueuePropValue) -> serviceblood.QueuePropValue {
     match v {
         .Null => .Null,
         .Bool(b) => .Bool(b),
@@ -328,9 +328,9 @@ fn clone_queue_prop(v: servicebus_blood.QueuePropValue) -> servicebus_blood.Queu
 }
 
 fn clone_app_props(
-    props: Vec<(str, servicebus_blood.QueuePropValue)>,
-) -> Vec<(str, servicebus_blood.QueuePropValue)> {
-    let out = Vec.new<(str, servicebus_blood.QueuePropValue)>()
+    props: Vec<(str, serviceblood.QueuePropValue)>,
+) -> Vec<(str, serviceblood.QueuePropValue)> {
+    let out = Vec.new<(str, serviceblood.QueuePropValue)>()
     for i in 0..props.len() {
         let (k, v) = props[i]
         out.push((k.clone(), clone_queue_prop(v)))
@@ -338,8 +338,8 @@ fn clone_app_props(
     out
 }
 
-fn clone_metadata(meta: servicebus_blood.MessageMetadata) -> servicebus_blood.MessageMetadata {
-    servicebus_blood.MessageMetadata {
+fn clone_metadata(meta: serviceblood.MessageMetadata) -> serviceblood.MessageMetadata {
+    serviceblood.MessageMetadata {
         content_type: meta.content_type.clone(),
         correlation_id: meta.correlation_id.clone(),
         subject: meta.subject.clone(),
@@ -355,11 +355,11 @@ fn clone_metadata(meta: servicebus_blood.MessageMetadata) -> servicebus_blood.Me
 }
 
 fn set_app_prop_str(
-    props: Vec<(str, servicebus_blood.QueuePropValue)>,
+    props: Vec<(str, serviceblood.QueuePropValue)>,
     key: str,
     val: str,
-) -> Vec<(str, servicebus_blood.QueuePropValue)> {
-    let out = Vec.new<(str, servicebus_blood.QueuePropValue)>()
+) -> Vec<(str, serviceblood.QueuePropValue)> {
+    let out = Vec.new<(str, serviceblood.QueuePropValue)>()
     let replaced = false
     for i in 0..props.len() {
         let (k, v) = props[i]
@@ -377,13 +377,13 @@ fn set_app_prop_str(
 }
 
 fn enrich_dlq_metadata(
-    meta: servicebus_blood.MessageMetadata,
+    meta: serviceblood.MessageMetadata,
     reason: str,
     source_path: str,
-) -> servicebus_blood.MessageMetadata {
+) -> serviceblood.MessageMetadata {
     let props = set_app_prop_str(meta.application_properties, DEAD_LETTER_REASON_PROP, reason)
     let props2 = set_app_prop_str(props, DEAD_LETTER_SOURCE_PROP, source_path)
-    servicebus_blood.MessageMetadata {
+    serviceblood.MessageMetadata {
         content_type: meta.content_type.clone(),
         correlation_id: meta.correlation_id.clone(),
         subject: meta.subject.clone(),
@@ -399,8 +399,8 @@ fn enrich_dlq_metadata(
 }
 
 fn queue_prop_to_filter_prop(
-    v: servicebus_blood.QueuePropValue,
-) -> servicebus_blood.filters.PropertyValue {
+    v: serviceblood.QueuePropValue,
+) -> serviceblood.filters.PropertyValue {
     match v {
         .Null => .Null,
         .Bool(b) => .Bool(b),
@@ -410,8 +410,8 @@ fn queue_prop_to_filter_prop(
 }
 
 fn filter_prop_to_queue_prop(
-    v: servicebus_blood.filters.PropertyValue,
-) -> servicebus_blood.QueuePropValue {
+    v: serviceblood.filters.PropertyValue,
+) -> serviceblood.QueuePropValue {
     match v {
         .Null => .Null,
         .Bool(b) => .Bool(b),
@@ -423,11 +423,11 @@ fn filter_prop_to_queue_prop(
 
 fn build_message_context(
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     sequence_number: u64,
     now_ns: u64,
-) -> servicebus_blood.filters.MessageContext {
-    let ctx = servicebus_blood.filters.MessageContext.new()
+) -> serviceblood.filters.MessageContext {
+    let ctx = serviceblood.filters.MessageContext.new()
     ctx.message_id = message_id.clone()
     ctx.correlation_id = metadata.correlation_id.clone()
     ctx.content_type = metadata.content_type.clone()
@@ -452,10 +452,10 @@ fn build_message_context(
 }
 
 fn context_to_metadata(
-    ctx: servicebus_blood.filters.MessageContext,
-    orig: servicebus_blood.MessageMetadata,
-) -> (Option<str>, servicebus_blood.MessageMetadata) {
-    let props = Vec.new<(str, servicebus_blood.QueuePropValue)>()
+    ctx: serviceblood.filters.MessageContext,
+    orig: serviceblood.MessageMetadata,
+) -> (Option<str>, serviceblood.MessageMetadata) {
+    let props = Vec.new<(str, serviceblood.QueuePropValue)>()
     let keys = ctx.user_properties.keys_view()
     for i in 0..keys.len() {
         let k = keys[i].clone()
@@ -463,7 +463,7 @@ fn context_to_metadata(
             props.push((move k, filter_prop_to_queue_prop(v)))
         }
     }
-    let meta = servicebus_blood.MessageMetadata {
+    let meta = serviceblood.MessageMetadata {
         content_type: ctx.content_type.clone(),
         correlation_id: ctx.correlation_id.clone(),
         subject: ctx.subject.clone(),
@@ -480,20 +480,20 @@ fn context_to_metadata(
 }
 
 fn apply_default_ttl(
-    meta: servicebus_blood.MessageMetadata,
+    meta: serviceblood.MessageMetadata,
     default_ttl_ns: u64,
-) -> servicebus_blood.MessageMetadata {
+) -> serviceblood.MessageMetadata {
     match meta.time_to_live_ns {
         .Some(t) => if t > 0 { clone_metadata(meta) } else {
             let copied = clone_metadata(meta)
-            servicebus_blood.MessageMetadata {
+            serviceblood.MessageMetadata {
                 time_to_live_ns: if default_ttl_ns > 0 { .Some(default_ttl_ns) } else { .None },
                 ..copied
             }
         },
         .None => {
             let copied = clone_metadata(meta)
-            servicebus_blood.MessageMetadata {
+            serviceblood.MessageMetadata {
                 time_to_live_ns: if default_ttl_ns > 0 { .Some(default_ttl_ns) } else { .None },
                 ..copied
             }
@@ -504,11 +504,11 @@ fn apply_default_ttl(
 fn compile_rule(
     topic_name: str,
     sub_name: str,
-    rule: servicebus_blood.config.RuleConfig,
+    rule: serviceblood.config.RuleConfig,
 ) -> Result<CompiledRule, RegistryError> {
-    let filter: servicebus_blood.filters.Filter = match rule.filter {
-        .True => .True(servicebus_blood.filters.TrueFilter {}),
-        .False => .False(servicebus_blood.filters.FalseFilter {}),
+    let filter: serviceblood.filters.Filter = match rule.filter {
+        .True => .True(serviceblood.filters.TrueFilter {}),
+        .False => .False(serviceblood.filters.FalseFilter {}),
         .Correlation {
             content_type,
             correlation_id,
@@ -520,7 +520,7 @@ fn compile_rule(
             to,
             properties,
         } => {
-            let cf = servicebus_blood.filters.CorrelationFilter.new()
+            let cf = serviceblood.filters.CorrelationFilter.new()
             cf.content_type = content_type.clone()
             cf.correlation_id = correlation_id.clone()
             cf.label = label.clone()
@@ -536,8 +536,8 @@ fn compile_rule(
             .Correlation(move cf)
         },
         .Sql { expression } => {
-            let parsed: Result<servicebus_blood.filters.SqlFilter, RegistryError> = try {
-                .Ok(servicebus_blood.filters.SqlFilter.parse(expression)?)
+            let parsed: Result<serviceblood.filters.SqlFilter, RegistryError> = try {
+                .Ok(serviceblood.filters.SqlFilter.parse(expression)?)
             } catch {
                 err => .Err(.InvalidFilter {
                     topic: topic_name.clone(),
@@ -553,11 +553,11 @@ fn compile_rule(
         },
     }
 
-    let action: Option<servicebus_blood.filters.SqlRuleAction> = match rule.action {
+    let action: Option<serviceblood.filters.SqlRuleAction> = match rule.action {
         .None => .None,
         .Some(act) => {
-            let parsed: Result<servicebus_blood.filters.SqlRuleAction, RegistryError> = try {
-                .Ok(servicebus_blood.filters.SqlRuleAction.parse(act.expression)?)
+            let parsed: Result<serviceblood.filters.SqlRuleAction, RegistryError> = try {
+                .Ok(serviceblood.filters.SqlRuleAction.parse(act.expression)?)
             } catch {
                 err => .Err(.InvalidAction {
                     topic: topic_name.clone(),
@@ -590,7 +590,7 @@ priv fn new_managed_entity(
     forward_to: Option<str>,
     forward_dead_lettered_messages_to: Option<str>,
 ) -> ManagedEntity {
-    let main_opts = servicebus_blood.QueueOptions {
+    let main_opts = serviceblood.QueueOptions {
         lock_duration_ns,
         max_delivery_count,
         default_message_ttl_ns,
@@ -598,7 +598,7 @@ priv fn new_managed_entity(
         requires_duplicate_detection,
         duplicate_detection_window_ns,
     }
-    let dlq_opts = servicebus_blood.QueueOptions {
+    let dlq_opts = serviceblood.QueueOptions {
         lock_duration_ns,
         max_delivery_count: DLQ_MAX_DELIVERY_COUNT,
         default_message_ttl_ns: 0,
@@ -610,8 +610,8 @@ priv fn new_managed_entity(
         id,
         path: path.clone(),
         is_subscription,
-        main: servicebus_blood.Queue.with_options(main_opts),
-        dlq: servicebus_blood.Queue.with_options(dlq_opts),
+        main: serviceblood.Queue.with_options(main_opts),
+        dlq: serviceblood.Queue.with_options(dlq_opts),
         main_hops: Map.new<u64, u64>(),
         dlq_hops: Map.new<u64, u64>(),
         lock_duration_ns,
@@ -635,7 +635,7 @@ priv fn new_managed_entity(
 /// Subscriptions with zero configured rules receive an implicit default `TrueFilter`
 /// rule matching Azure Service Bus behavior.
 pub fn EntityRegistry.from_config(
-    cfg: servicebus_blood.config.BrokerConfig,
+    cfg: serviceblood.config.BrokerConfig,
 ) -> Result<EntityRegistry, RegistryError> {
     if cfg.namespaces.is_empty() {
         return .Err(.EmptyConfig)
@@ -730,7 +730,7 @@ pub fn EntityRegistry.from_config(
             if scfg.rules.is_empty() {
                 rules.push(CompiledRule {
                     name: "$$Default",
-                    filter: .True(servicebus_blood.filters.TrueFilter {}),
+                    filter: .True(serviceblood.filters.TrueFilter {}),
                     action: .None,
                 })
             } else {
@@ -768,7 +768,7 @@ pub fn EntityRegistry.from_config(
             dedup_front_index: 1,
             dedup_next_index: 1,
             next_sequence: 1,
-            scheduled: servicebus_blood.Queue.new(),
+            scheduled: serviceblood.Queue.new(),
             sub_names: move sub_names,
             sub_index: move sub_index,
             subscriptions: move subscriptions,
@@ -1037,7 +1037,7 @@ fn ManagedEntity.enqueue_dlq_direct(
     mut entity: ManagedEntity,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     reason: str,
     hop: u64,
 ) needs { std.sys.Clock } {
@@ -1163,7 +1163,7 @@ pub fn EntityRegistry.pump_dead_letter_forwards(
             if reg.entities.remove(eid) is .Some(entity) {
                 entity.sync_dlq()
                 if entity.forward_dead_lettered_messages_to is .Some(dest) && !entity.dlq.is_empty() {
-                    let keep_msgs = Vec.new<(Vec<u8>, Option<str>, servicebus_blood.MessageMetadata, u64)>()
+                    let keep_msgs = Vec.new<(Vec<u8>, Option<str>, serviceblood.MessageMetadata, u64)>()
                     while entity.dlq.receive() is .Some(msg) {
                         let hop = match entity.dlq_hops.remove(msg.sequence_number) {
                             .Some(h) => h,
@@ -1268,7 +1268,7 @@ fn EntityRegistry.send_with_hop_handle(
     initial_path: str,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     initial_hop: u64,
 ) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
     // Fast path for direct non-forwarding queue sends (zero worklist allocation, zero extra clones).
@@ -1518,7 +1518,7 @@ fn EntityRegistry.send_with_hop_handle(
                         if is_match {
                             matched = true
                             if rule.action is .Some(act) {
-                                let act_res: Result<servicebus_blood.filters.MessageContext, RegistryError> = try {
+                                let act_res: Result<serviceblood.filters.MessageContext, RegistryError> = try {
                                     .Ok(act.apply(base_ctx)?)
                                 } catch {
                                     err => .Err(.RuleEvaluationFailed {
@@ -1670,7 +1670,7 @@ pub fn EntityRegistry.send_to_handle(
     handle: ResolvedEntity,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
 ) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
     match reg.pump_topic_schedules() {
         .Ok(_) => {},
@@ -1697,7 +1697,7 @@ pub fn EntityRegistry.send_to_entity(
     path: str,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
 ) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
     let handle = match reg.resolve_handle(path) {
         .Ok(h) => h,
@@ -1751,7 +1751,7 @@ pub fn EntityRegistry.receive_peek_lock_by_id(
     mut reg: EntityRegistry,
     id: u64,
     is_dlq: bool,
-) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
     match reg.pump_topic_schedules() {
         .Ok(_) => {},
         .Err(e) => return .Err(e),
@@ -1778,7 +1778,7 @@ pub fn EntityRegistry.receive_peek_lock_by_id(
 pub fn EntityRegistry.receive_peek_lock(
     mut reg: EntityRegistry,
     path: str,
-) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -1791,7 +1791,7 @@ pub fn EntityRegistry.receive_destructive_by_id(
     mut reg: EntityRegistry,
     id: u64,
     is_dlq: bool,
-) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
     match reg.pump_topic_schedules() {
         .Ok(_) => {},
         .Err(e) => return .Err(e),
@@ -1803,7 +1803,7 @@ pub fn EntityRegistry.receive_destructive_by_id(
     let .Some(entity) = reg.entities.remove(id) else {
         return .Err(.EntityNotFound { path: "#$id" })
     }
-    let result: Option<servicebus_blood.QueuedMessage> = if is_dlq {
+    let result: Option<serviceblood.QueuedMessage> = if is_dlq {
         entity.sync_dlq()
         match entity.dlq.receive() {
             .Some(msg) => {
@@ -1830,7 +1830,7 @@ pub fn EntityRegistry.receive_destructive_by_id(
 pub fn EntityRegistry.receive_destructive(
     mut reg: EntityRegistry,
     path: str,
-) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -2017,7 +2017,7 @@ pub fn EntityRegistry.receive_deferred(
     mut reg: EntityRegistry,
     path: str,
     sequence_number: u64,
-) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -2044,7 +2044,7 @@ pub fn EntityRegistry.receive_deferred_destructive(
     mut reg: EntityRegistry,
     path: str,
     sequence_number: u64,
-) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -2056,7 +2056,7 @@ pub fn EntityRegistry.receive_deferred_destructive(
     let .Some(entity) = reg.entities.remove(entity_id) else {
         return .Err(.EntityNotFound { path: path.clone() })
     }
-    let res: Option<servicebus_blood.QueuedMessage> = if is_dlq {
+    let res: Option<serviceblood.QueuedMessage> = if is_dlq {
         entity.sync_dlq()
         match entity.dlq.receive_deferred_destructive(sequence_number) {
             .Some(msg) => {
@@ -2139,7 +2139,7 @@ pub fn EntityRegistry.schedule_message(
     path: str,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     enqueue_at_ns: u64,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
     let handle = match reg.resolve_handle(path) {
@@ -2226,7 +2226,7 @@ pub fn EntityRegistry.cancel_scheduled(
 pub fn EntityRegistry.peek(
     reg: EntityRegistry,
     path: str,
-) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -2248,7 +2248,7 @@ pub fn EntityRegistry.peek_from(
     path: str,
     from_sequence_number: u64,
     max_count: u64,
-) -> Result<Vec<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+) -> Result<Vec<serviceblood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
     let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -2372,7 +2372,7 @@ pub fn EntityRegistry.dead_letter_len(
 // Unit Tests
 // ============================================================================
 
-fn find_prop_str(props: Vec<(str, servicebus_blood.QueuePropValue)>, key: str) -> Option<str> {
+fn find_prop_str(props: Vec<(str, serviceblood.QueuePropValue)>, key: str) -> Option<str> {
     for i in 0..props.len() {
         let (k, v) = props[i]
         if k == key {
@@ -2384,7 +2384,7 @@ fn find_prop_str(props: Vec<(str, servicebus_blood.QueuePropValue)>, key: str) -
     .None
 }
 
-fn find_prop_int(props: Vec<(str, servicebus_blood.QueuePropValue)>, key: str) -> Option<i64> {
+fn find_prop_int(props: Vec<(str, serviceblood.QueuePropValue)>, key: str) -> Option<i64> {
     for i in 0..props.len() {
         let (k, v) = props[i]
         if k == key {
@@ -2439,7 +2439,7 @@ test "resolve_path handles all 5 entity shapes case-insensitively and rejects in
         ]
       }
     }"#
-    let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+    let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
     let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
     assert reg.namespace_name() == "sbemulatorns"
@@ -2513,17 +2513,17 @@ test "multi-queue isolation and requires_session metadata preserved from Config.
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         assert expect_bool(reg.requires_session("orders"), true)
         assert expect_bool(reg.requires_session("billing"), false)
 
-        let .Ok(r1) = reg.send_to_entity("orders", [1u8, 2u8], .Some("o-1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(r1) = reg.send_to_entity("orders", [1u8, 2u8], .Some("o-1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert r1 == .Enqueued { target: "orders", sequence_number: 1 }
 
-        let .Ok(r2) = reg.send_to_entity("BILLING", [9u8], .Some("b-1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(r2) = reg.send_to_entity("BILLING", [9u8], .Some("b-1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert r2 == .Enqueued { target: "billing", sequence_number: 1 }
 
@@ -2600,7 +2600,7 @@ test "topic fan-out evaluates default TrueFilter, CorrelationFilter, SqlFilter a
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         assert expect_bool(reg.requires_session("events/Subscriptions/sub-sql"), true)
@@ -2608,19 +2608,19 @@ test "topic fan-out evaluates default TrueFilter, CorrelationFilter, SqlFilter a
 
         // Cannot receive directly from topic or send directly to subscription/DLQ
         assert reg.receive_peek_lock("events") is .Err(.InvalidOperation { .. })
-        assert reg.send_to_entity("events/Subscriptions/sub-all", [1u8], .None, servicebus_blood.MessageMetadata.empty())
+        assert reg.send_to_entity("events/Subscriptions/sub-all", [1u8], .None, serviceblood.MessageMetadata.empty())
             is .Err(.CannotSendToTarget { .. })
-        assert reg.send_to_entity("events/Subscriptions/sub-all/$$deadletterqueue", [1u8], .None, servicebus_blood.MessageMetadata.empty())
+        assert reg.send_to_entity("events/Subscriptions/sub-all/$$deadletterqueue", [1u8], .None, serviceblood.MessageMetadata.empty())
             is .Err(.CannotSendToTarget { .. })
 
         // Message 1: matches all 3 subscriptions
-        let meta1 = servicebus_blood.MessageMetadata {
+        let meta1 = serviceblood.MessageMetadata {
             subject: .Some("order"),
             application_properties: [
                 ("region", .String("west")),
                 ("priority", .Int(5)),
             ],
-            ..servicebus_blood.MessageMetadata.empty()
+            ..serviceblood.MessageMetadata.empty()
         }
         let .Ok(pub1) = reg.send_to_entity("events", [1u8], .Some("m-1"), meta1)
             else { assert false; return }
@@ -2632,13 +2632,13 @@ test "topic fan-out evaluates default TrueFilter, CorrelationFilter, SqlFilter a
         assert dup == .DuplicateIgnored { target: "events", sequence_number: 1 }
 
         // Message 2: matches only default TrueFilter subscription
-        let meta2 = servicebus_blood.MessageMetadata {
+        let meta2 = serviceblood.MessageMetadata {
             subject: .Some("audit"),
             application_properties: [
                 ("region", .String("east")),
                 ("priority", .Int(1)),
             ],
-            ..servicebus_blood.MessageMetadata.empty()
+            ..serviceblood.MessageMetadata.empty()
         }
         let .Ok(pub2) = reg.send_to_entity("events", [2u8], .Some("m-2"), meta2)
             else { assert false; return }
@@ -2691,11 +2691,11 @@ test "DLQ PeekLock (complete + abandon) and ReceiveAndDelete on queue and subscr
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         // Dead-letter a queue message explicitly
-        let .Ok(_) = reg.send_to_entity("work", [7u8], .Some("q-dlq"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("work", [7u8], .Some("q-dlq"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         let .Ok(.Some(d1)) = reg.receive_peek_lock("work") else { assert false; return }
         assert reg.dead_letter("work", d1.lock_token, "BadPayload") is .Ok(())
@@ -2717,7 +2717,7 @@ test "DLQ PeekLock (complete + abandon) and ReceiveAndDelete on queue and subscr
         assert expect_u64(reg.dead_letter_len("work"), 0)
 
         // ReceiveAndDelete on subscription DLQ
-        let .Ok(_) = reg.send_to_entity("t1", [42u8], .Some("s-dlq"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("t1", [42u8], .Some("s-dlq"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         let sub_path = "t1/Subscriptions/s1"
         let .Ok(.Some(sd)) = reg.receive_peek_lock(sub_path) else { assert false; return }
@@ -2760,25 +2760,25 @@ test "ForwardTo chains, subscription forwarding, and cycle hop limit protection"
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         // Queue A -> Queue B
-        let .Ok(ra) = reg.send_to_entity("qa", [10u8], .Some("f-1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(ra) = reg.send_to_entity("qa", [10u8], .Some("f-1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert ra == .Enqueued { target: "qb", sequence_number: 1 }
         assert expect_u64(reg.active_len("qa"), 0)
         assert expect_u64(reg.active_len("qb"), 1)
 
         // Subscription -> Queue C
-        let .Ok(_) = reg.send_to_entity("fwd-topic", [20u8], .Some("f-2"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("fwd-topic", [20u8], .Some("f-2"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert expect_u64(reg.active_len("fwd-topic/Subscriptions/fwd-sub"), 0)
         let .Ok(.Some(mc)) = reg.receive_destructive("qc") else { assert false; return }
         assert mc.body == [20u8]
 
         // Cycle loop-a -> loop-b -> loop-a hits MAX_FORWARD_HOPS = 4 and dead-letters cleanly
-        let .Ok(rl) = reg.send_to_entity("loop-a", [30u8], .Some("f-loop"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(rl) = reg.send_to_entity("loop-a", [30u8], .Some("f-loop"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert rl == .ForwardDeadLettered {
             source: "loop-a",
@@ -2816,11 +2816,11 @@ test "ForwardDeadLetteredMessagesTo fires on explicit dead_letter and delivery e
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         // Case 1: explicit dead_letter
-        let .Ok(_) = reg.send_to_entity("src", [1u8], .Some("e-1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("src", [1u8], .Some("e-1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         let .Ok(.Some(d1)) = reg.receive_peek_lock("src") else { assert false; return }
         assert reg.dead_letter("src", d1.lock_token, "ManualDlq") is .Ok(())
@@ -2832,7 +2832,7 @@ test "ForwardDeadLetteredMessagesTo fires on explicit dead_letter and delivery e
             == .Some("ManualDlq")
 
         // Case 2: MaxDeliveryCount = 1 + abandon -> auto-forwarded to dlq-sink
-        let .Ok(_) = reg.send_to_entity("src", [2u8], .Some("e-2"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("src", [2u8], .Some("e-2"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         let .Ok(.Some(d2)) = reg.receive_peek_lock("src") else { assert false; return }
         assert d2.delivery_count == 1
@@ -2842,7 +2842,7 @@ test "ForwardDeadLetteredMessagesTo fires on explicit dead_letter and delivery e
         let .Ok(.Some(sink2)) = reg.receive_destructive("dlq-sink") else { assert false; return }
         assert sink2.body == [2u8]
         assert find_prop_str(sink2.metadata.application_properties, DEAD_LETTER_REASON_PROP)
-            == .Some(servicebus_blood.MAX_DELIVERY_COUNT_EXCEEDED_REASON)
+            == .Some(serviceblood.MAX_DELIVERY_COUNT_EXCEEDED_REASON)
     }
 }
 
@@ -2868,10 +2868,10 @@ test "ForwardDeadLetteredMessagesTo fires on TTL expiration with DeadLetteringOn
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
-        let .Ok(_) = reg.send_to_entity("ttl-src", [5u8], .Some("ttl-1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("ttl-src", [5u8], .Some("ttl-1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         std.sys.Clock.Test.advance(std.time.Duration { ns: 2_000_000_000 })
         assert reg.reclaim("ttl-src") is .Ok(())
@@ -2880,7 +2880,7 @@ test "ForwardDeadLetteredMessagesTo fires on TTL expiration with DeadLetteringOn
         let .Ok(.Some(exp)) = reg.receive_destructive("expired-sink") else { assert false; return }
         assert exp.body == [5u8]
         assert find_prop_str(exp.metadata.application_properties, DEAD_LETTER_REASON_PROP)
-            == .Some(servicebus_blood.TTL_EXPIRED_REASON)
+            == .Some(serviceblood.TTL_EXPIRED_REASON)
     }
 }
 
@@ -2898,12 +2898,12 @@ test "defer, receive_deferred, renew_lock, schedule, cancel, and peek_from work 
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
-        let .Ok(_) = reg.send_to_entity("q", [1u8], .Some("m1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("q", [1u8], .Some("m1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
-        let .Ok(_) = reg.send_to_entity("q", [2u8], .Some("m2"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_entity("q", [2u8], .Some("m2"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
 
         let .Ok(peeked) = reg.peek_from("q", 1, 2) else { assert false; return }
@@ -2930,7 +2930,7 @@ test "defer, receive_deferred, renew_lock, schedule, cancel, and peek_from work 
             "q",
             [3u8],
             .Some("s1"),
-            servicebus_blood.MessageMetadata.empty(),
+            serviceblood.MessageMetadata.empty(),
             10_000_000_000,
         ) else { assert false; return }
         assert expect_u64(reg.scheduled_len("q"), 1)
@@ -2965,7 +2965,7 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
             ]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         let .Ok(orders_h) = reg.resolve_handle("/ORDERS") else { assert false; return }
@@ -2992,15 +2992,15 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
 
         // Invalid / rejected handle targets match path-based API errors
         assert reg.resolve_handle("missing") is .Err(.EntityNotFound { .. })
-        assert reg.send_to_handle(orders_dlq_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+        assert reg.send_to_handle(orders_dlq_h, [1u8], .None, serviceblood.MessageMetadata.empty())
             is .Err(.CannotSendToTarget { .. })
-        assert reg.send_to_handle(sub_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+        assert reg.send_to_handle(sub_h, [1u8], .None, serviceblood.MessageMetadata.empty())
             is .Err(.CannotSendToTarget { .. })
-        assert reg.send_to_handle(sub_dlq_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+        assert reg.send_to_handle(sub_dlq_h, [1u8], .None, serviceblood.MessageMetadata.empty())
             is .Err(.CannotSendToTarget { .. })
 
         // Queue fast path: send, peek-lock, defer, receive_deferred, abandon, complete
-        let .Ok(sr1) = reg.send_to_handle(orders_h, [1u8, 2u8], .Some("o1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(sr1) = reg.send_to_handle(orders_h, [1u8, 2u8], .Some("o1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert sr1 == .Enqueued { target: "orders", sequence_number: 1 }
 
@@ -3023,14 +3023,14 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
         assert expect_u64(reg.dead_letter_len("orders"), 0)
 
         // ForwardTo via send_to_handle
-        let .Ok(fr) = reg.send_to_handle(fwd_src_h, [9u8], .Some("f1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(fr) = reg.send_to_handle(fwd_src_h, [9u8], .Some("f1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert fr == .Enqueued { target: "fwd-dst", sequence_number: 1 }
         let .Ok(.Some(fm)) = reg.receive_destructive_by_id(fwd_dst_id, false) else { assert false; return }
         assert fm.body == [9u8]
 
         // DLQ forwarding via dead_letter_by_id
-        let .Ok(_) = reg.send_to_handle(dlq_fwd_src_h, [5u8], .Some("df1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(_) = reg.send_to_handle(dlq_fwd_src_h, [5u8], .Some("df1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         let .Ok(.Some(dfd)) = reg.receive_peek_lock_by_id(dlq_fwd_src_id, false) else { assert false; return }
         assert reg.dead_letter_by_id(dlq_fwd_src_id, false, dfd.lock_token, "Boom") is .Ok(())
@@ -3040,7 +3040,7 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
         assert find_prop_str(dfm.metadata.application_properties, DEAD_LETTER_REASON_PROP) == .Some("Boom")
 
         // Topic fan-out via send_to_handle + subscription & subscription DLQ by ID
-        let .Ok(tr) = reg.send_to_handle(topic_h, [42u8], .Some("t1"), servicebus_blood.MessageMetadata.empty())
+        let .Ok(tr) = reg.send_to_handle(topic_h, [42u8], .Some("t1"), serviceblood.MessageMetadata.empty())
             else { assert false; return }
         assert tr == .TopicPublished { topic: "events", sequence_number: 1, matched_subscriptions: 1 }
         let .Ok(.Some(sd)) = reg.receive_peek_lock_by_id(sub_id, false) else { assert false; return }
@@ -3054,7 +3054,7 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
             "events",
             [7u8],
             .Some("ts-cancel"),
-            servicebus_blood.MessageMetadata.empty(),
+            serviceblood.MessageMetadata.empty(),
             5_000_000_000,
         ) else { assert false; return }
         assert expect_bool(reg.cancel_scheduled("events", tsched_cancel), true)
@@ -3064,7 +3064,7 @@ test "resolve_handle and *_by_id fast paths match path-based APIs across queues,
             "events",
             [8u8],
             .Some("ts-due"),
-            servicebus_blood.MessageMetadata.empty(),
+            serviceblood.MessageMetadata.empty(),
             1_000_000_000,
         ) else { assert false; return }
         assert reg.scheduled_topic_count == 1
@@ -3100,7 +3100,7 @@ test "5000 orders send/receive/complete on 12-entity parity-like registry with D
             }]
           }
         }"#
-        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(cfg) = serviceblood.config.parse_config(json) else { assert false; return }
         let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
 
         assert reg.dlq_forward_entity_ids.len() == 1
@@ -3110,7 +3110,7 @@ test "5000 orders send/receive/complete on 12-entity parity-like registry with D
         let .Queue { id: orders_id, is_dlq: false } = orders_h else { assert false; return }
 
         let payload = [1u8, 2u8, 3u8, 4u8]
-        let empty_meta = servicebus_blood.MessageMetadata.empty()
+        let empty_meta = serviceblood.MessageMetadata.empty()
         let count: u64 = 5_000
         let i: u64 = 0
         while i < count {

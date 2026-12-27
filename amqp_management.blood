@@ -1,4 +1,4 @@
-namespace servicebus_blood.amqp_management
+namespace serviceblood.amqp_management
 
 // =============================================================================
 // Constants (Azure Service Bus AMQP $management protocol)
@@ -56,7 +56,7 @@ const NS_PER_MS: u64 = 1_000_000
 
 @derive(Copy, Eq, Show)
 pub enum ManagementError {
-    Codec(servicebus_blood.amqp_codec.CodecError),
+    Codec(serviceblood.amqp_codec.CodecError),
     InvalidMessage,
     InvalidRequest,
     InvalidResponse,
@@ -65,22 +65,22 @@ pub enum ManagementError {
 /// Decoded `$management` request message envelope.
 @derive(Eq)
 pub struct ManagementRequest {
-    pub message_id: servicebus_blood.amqp_codec.AmqpValue,
+    pub message_id: serviceblood.amqp_codec.AmqpValue,
     pub reply_to: Option<str>,
     pub operation: str,
     pub associated_link_name: Option<str>,
-    pub body: Vec<servicebus_blood.amqp_codec.AmqpValue>,
+    pub body: Vec<serviceblood.amqp_codec.AmqpValue>,
 }
 
 /// Structured `$management` response message envelope.
 /// Uses Service Bus camelCase `statusCode` and `statusDescription` application properties.
 @derive(Eq)
 pub struct ManagementResponse {
-    pub correlation_id: servicebus_blood.amqp_codec.AmqpValue,
+    pub correlation_id: serviceblood.amqp_codec.AmqpValue,
     pub to: Option<str>,
     pub status_code: i32,
     pub status_description: str,
-    pub body: servicebus_blood.amqp_codec.AmqpValue,
+    pub body: serviceblood.amqp_codec.AmqpValue,
 }
 
 // =============================================================================
@@ -141,7 +141,7 @@ pub struct UpdateDispositionRequest {
     pub disposition_status: DispositionStatus,
     pub dead_letter_reason: Option<str>,
     pub dead_letter_description: Option<str>,
-    pub properties_to_modify: Vec<(str, servicebus_blood.amqp_codec.AmqpValue)>,
+    pub properties_to_modify: Vec<(str, serviceblood.amqp_codec.AmqpValue)>,
     pub session_id: Option<str>,
 }
 
@@ -261,8 +261,8 @@ pub fn parse_management_path(raw: str) -> Option<str> {
 // Internal AMQP Map & Value Helpers
 // =============================================================================
 
-fn clone_value_vec(items: [servicebus_blood.amqp_codec.AmqpValue]) -> Vec<servicebus_blood.amqp_codec.AmqpValue> {
-    let out = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(items.len())
+fn clone_value_vec(items: [serviceblood.amqp_codec.AmqpValue]) -> Vec<serviceblood.amqp_codec.AmqpValue> {
+    let out = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(items.len())
     for item in items {
         out.push(item.clone())
     }
@@ -270,9 +270,9 @@ fn clone_value_vec(items: [servicebus_blood.amqp_codec.AmqpValue]) -> Vec<servic
 }
 
 fn map_lookup(
-    entries: [servicebus_blood.amqp_codec.AmqpValue],
+    entries: [serviceblood.amqp_codec.AmqpValue],
     key: str,
-) -> Option<servicebus_blood.amqp_codec.AmqpValue> {
+) -> Option<serviceblood.amqp_codec.AmqpValue> {
     let i: u64 = 0
     while i + 1 < entries.len() {
         let matched = match entries[i] {
@@ -288,7 +288,7 @@ fn map_lookup(
     .None
 }
 
-fn map_lookup_string(entries: [servicebus_blood.amqp_codec.AmqpValue], key: str) -> Option<str> {
+fn map_lookup_string(entries: [serviceblood.amqp_codec.AmqpValue], key: str) -> Option<str> {
     match map_lookup(entries, key) {
         .Some(.String(v)) => .Some(v.clone()),
         .Some(.Symbol(v)) => .Some(v.clone()),
@@ -296,7 +296,7 @@ fn map_lookup_string(entries: [servicebus_blood.amqp_codec.AmqpValue], key: str)
     }
 }
 
-fn value_to_u64(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<u64> {
+fn value_to_u64(val: serviceblood.amqp_codec.AmqpValue) -> Option<u64> {
     match val {
         .UByte(n) => .Some(n.to_u64()),
         .UShort(n) => .Some(n.to_u64()),
@@ -308,7 +308,7 @@ fn value_to_u64(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<u64> {
     }
 }
 
-fn value_to_i64(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<i64> {
+fn value_to_i64(val: serviceblood.amqp_codec.AmqpValue) -> Option<i64> {
     match val {
         .UByte(n) => .Some(n.to_i64()),
         .UShort(n) => .Some(n.to_i64()),
@@ -321,7 +321,7 @@ fn value_to_i64(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<i64> {
     }
 }
 
-fn value_to_i32(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<i32> {
+fn value_to_i32(val: serviceblood.amqp_codec.AmqpValue) -> Option<i32> {
     match val {
         .Int(n) => .Some(n),
         .UByte(n) => .Some(n.to_i32()),
@@ -331,7 +331,7 @@ fn value_to_i32(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<i32> {
     }
 }
 
-fn value_to_seq_items(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<Vec<servicebus_blood.amqp_codec.AmqpValue>> {
+fn value_to_seq_items(val: serviceblood.amqp_codec.AmqpValue) -> Option<Vec<serviceblood.amqp_codec.AmqpValue>> {
     match val {
         .List(items) => .Some(clone_value_vec(items)),
         .Array { constructor: _, values } => .Some(clone_value_vec(values)),
@@ -339,7 +339,7 @@ fn value_to_seq_items(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<Vec<
     }
 }
 
-fn parse_u64_sequence(val: servicebus_blood.amqp_codec.AmqpValue) -> Vec<u64> fails { ManagementError } {
+fn parse_u64_sequence(val: serviceblood.amqp_codec.AmqpValue) -> Vec<u64> fails { ManagementError } {
     let .Some(items) = value_to_seq_items(val) else { fail .InvalidRequest }
     let out = Vec.with_capacity<u64>(items.len())
     for item in items {
@@ -349,22 +349,22 @@ fn parse_u64_sequence(val: servicebus_blood.amqp_codec.AmqpValue) -> Vec<u64> fa
     out
 }
 
-fn parse_lock_tokens(val: servicebus_blood.amqp_codec.AmqpValue) -> Vec<Option<u64>> fails { ManagementError } {
+fn parse_lock_tokens(val: serviceblood.amqp_codec.AmqpValue) -> Vec<Option<u64>> fails { ManagementError } {
     let .Some(items) = value_to_seq_items(val) else { fail .InvalidRequest }
     let out = Vec.with_capacity<Option<u64>>(items.len())
     for item in items {
         match item {
             .Uuid(bytes) => {
-                if bytes.len() != servicebus_blood.amqp_links.LOCK_TOKEN_TAG_LEN {
+                if bytes.len() != serviceblood.amqp_links.LOCK_TOKEN_TAG_LEN {
                     fail .InvalidRequest
                 }
-                out.push(servicebus_blood.amqp_links.decode_lock_token_tag(bytes))
+                out.push(serviceblood.amqp_links.decode_lock_token_tag(bytes))
             },
             .Binary(bytes) => {
-                if bytes.len() != servicebus_blood.amqp_links.LOCK_TOKEN_TAG_LEN {
+                if bytes.len() != serviceblood.amqp_links.LOCK_TOKEN_TAG_LEN {
                     fail .InvalidRequest
                 }
-                out.push(servicebus_blood.amqp_links.decode_lock_token_tag(bytes))
+                out.push(serviceblood.amqp_links.decode_lock_token_tag(bytes))
             },
             _ => { fail .InvalidRequest },
         }
@@ -425,19 +425,19 @@ pub fn wall_ms_to_mono_ns(wall_ms: i64) -> u64 needs { std.sys.Clock } {
 // Full AMQP Section Decoding / Encoding (supports 0x70..0x78 including 0x72)
 // =============================================================================
 
-fn section_code_from_descriptor(desc: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { ManagementError } {
+fn section_code_from_descriptor(desc: serviceblood.amqp_codec.AmqpValue) -> u64 fails { ManagementError } {
     match desc {
         .ULong(n) => n,
         .Symbol(name) => {
-            if name == "amqp:header:list" { servicebus_blood.amqp_links.DESC_HEADER }
-            else if name == "amqp:delivery-annotations:map" { servicebus_blood.amqp_links.DESC_DELIVERY_ANNOTATIONS }
-            else if name == "amqp:message-annotations:map" { servicebus_blood.amqp_links.DESC_MESSAGE_ANNOTATIONS }
-            else if name == "amqp:properties:list" { servicebus_blood.amqp_links.DESC_PROPERTIES }
-            else if name == "amqp:application-properties:map" { servicebus_blood.amqp_links.DESC_APPLICATION_PROPERTIES }
-            else if name == "amqp:data:binary" { servicebus_blood.amqp_links.DESC_DATA }
-            else if name == "amqp:amqp-sequence:list" { servicebus_blood.amqp_links.DESC_AMQP_SEQUENCE }
-            else if name == "amqp:amqp-value:*" { servicebus_blood.amqp_links.DESC_AMQP_VALUE }
-            else if name == "amqp:footer:map" { servicebus_blood.amqp_links.DESC_FOOTER }
+            if name == "amqp:header:list" { serviceblood.amqp_links.DESC_HEADER }
+            else if name == "amqp:delivery-annotations:map" { serviceblood.amqp_links.DESC_DELIVERY_ANNOTATIONS }
+            else if name == "amqp:message-annotations:map" { serviceblood.amqp_links.DESC_MESSAGE_ANNOTATIONS }
+            else if name == "amqp:properties:list" { serviceblood.amqp_links.DESC_PROPERTIES }
+            else if name == "amqp:application-properties:map" { serviceblood.amqp_links.DESC_APPLICATION_PROPERTIES }
+            else if name == "amqp:data:binary" { serviceblood.amqp_links.DESC_DATA }
+            else if name == "amqp:amqp-sequence:list" { serviceblood.amqp_links.DESC_AMQP_SEQUENCE }
+            else if name == "amqp:amqp-value:*" { serviceblood.amqp_links.DESC_AMQP_VALUE }
+            else if name == "amqp:footer:map" { serviceblood.amqp_links.DESC_FOOTER }
             else { fail .InvalidMessage }
         },
         _ => { fail .InvalidMessage },
@@ -447,11 +447,11 @@ fn section_code_from_descriptor(desc: servicebus_blood.amqp_codec.AmqpValue) -> 
 struct ParsedRawMessage {
     body: Vec<u8>,
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     scheduled_enqueue_time_ms: Option<i64>,
 }
 
-fn amqp_to_queue_prop(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<servicebus_blood.QueuePropValue> {
+fn amqp_to_queue_prop(val: serviceblood.amqp_codec.AmqpValue) -> Option<serviceblood.QueuePropValue> {
     match val {
         .Null => .Some(.Null),
         .Bool(b) => .Some(.Bool(b)),
@@ -468,7 +468,7 @@ fn amqp_to_queue_prop(val: servicebus_blood.amqp_codec.AmqpValue) -> Option<serv
     }
 }
 
-fn queue_prop_to_amqp(val: servicebus_blood.QueuePropValue) -> servicebus_blood.amqp_codec.AmqpValue {
+fn queue_prop_to_amqp(val: serviceblood.QueuePropValue) -> serviceblood.amqp_codec.AmqpValue {
     match val {
         .Null => .Null,
         .Bool(b) => .Bool(b),
@@ -479,17 +479,17 @@ fn queue_prop_to_amqp(val: servicebus_blood.QueuePropValue) -> servicebus_blood.
 
 fn decode_raw_message(
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> ParsedRawMessage fails { ManagementError } {
     let input = message_bytes.to_vec()
     let decoder = try {
-        servicebus_blood.amqp_codec.Decoder.new(move input, limits)?
+        serviceblood.amqp_codec.Decoder.new(move input, limits)?
     } catch {
         err => { fail .Codec(err) },
     }
     let body = Vec.new<u8>()
     let message_id: Option<str> = .None
-    let metadata = servicebus_blood.MessageMetadata.empty()
+    let metadata = serviceblood.MessageMetadata.empty()
     let scheduled_enqueue_time_ms: Option<i64> = .None
     let saw_data = false
     let prev_code: u64 = 0
@@ -498,24 +498,24 @@ fn decode_raw_message(
         let item = try {
             decoder.check_elements(1)?
             decoder.elements = decoder.elements + 1
-            servicebus_blood.amqp_codec.decode_inner(mut decoder, 0)?
+            serviceblood.amqp_codec.decode_inner(mut decoder, 0)?
         } catch {
             err => { fail .Codec(err) },
         }
         let .Described(desc, inner) = move item else { fail .InvalidMessage }
         let code = section_code_from_descriptor(desc)?
-        if code < servicebus_blood.amqp_links.DESC_HEADER || code > servicebus_blood.amqp_links.DESC_FOOTER {
+        if code < serviceblood.amqp_links.DESC_HEADER || code > serviceblood.amqp_links.DESC_FOOTER {
             fail .InvalidMessage
         }
-        if code < prev_code || (code == prev_code && code != servicebus_blood.amqp_links.DESC_DATA && code != servicebus_blood.amqp_links.DESC_AMQP_SEQUENCE) {
+        if code < prev_code || (code == prev_code && code != serviceblood.amqp_links.DESC_DATA && code != serviceblood.amqp_links.DESC_AMQP_SEQUENCE) {
             fail .InvalidMessage
         }
-        if prev_code == servicebus_blood.amqp_links.DESC_DATA && code == servicebus_blood.amqp_links.DESC_AMQP_VALUE {
+        if prev_code == serviceblood.amqp_links.DESC_DATA && code == serviceblood.amqp_links.DESC_AMQP_VALUE {
             fail .InvalidMessage
         }
         prev_code = code
 
-        if code == servicebus_blood.amqp_links.DESC_HEADER {
+        if code == serviceblood.amqp_links.DESC_HEADER {
             let .List(fields) = move inner else { fail .InvalidMessage }
             if fields.len() > 2 {
                 match fields[2] {
@@ -528,7 +528,7 @@ fn decode_raw_message(
                     _ => { fail .InvalidMessage },
                 }
             }
-        } else if code == servicebus_blood.amqp_links.DESC_MESSAGE_ANNOTATIONS {
+        } else if code == serviceblood.amqp_links.DESC_MESSAGE_ANNOTATIONS {
             let .Map(entries) = move inner else { fail .InvalidMessage }
             match map_lookup(entries, ANN_SCHEDULED_ENQUEUE_TIME) {
                 .Some(val) => {
@@ -540,7 +540,7 @@ fn decode_raw_message(
                 .Some(pk) => { metadata.partition_key = .Some(pk) },
                 .None => {},
             }
-        } else if code == servicebus_blood.amqp_links.DESC_PROPERTIES {
+        } else if code == serviceblood.amqp_links.DESC_PROPERTIES {
             let .List(fields) = move inner else { fail .InvalidMessage }
             if fields.len() > 0 {
                 match fields[0] {
@@ -592,7 +592,7 @@ fn decode_raw_message(
                     _ => {},
                 }
             }
-        } else if code == servicebus_blood.amqp_links.DESC_APPLICATION_PROPERTIES {
+        } else if code == serviceblood.amqp_links.DESC_APPLICATION_PROPERTIES {
             let .Map(entries) = move inner else { fail .InvalidMessage }
             let i: u64 = 0
             while i + 1 < entries.len() {
@@ -608,11 +608,11 @@ fn decode_raw_message(
                 }
                 i = i + 2
             }
-        } else if code == servicebus_blood.amqp_links.DESC_DATA {
+        } else if code == serviceblood.amqp_links.DESC_DATA {
             let .Binary(bytes) = move inner else { fail .InvalidMessage }
             saw_data = true
             for b in bytes { body.push(b) }
-        } else if code == servicebus_blood.amqp_links.DESC_AMQP_VALUE {
+        } else if code == serviceblood.amqp_links.DESC_AMQP_VALUE {
             if saw_data { fail .InvalidMessage }
             match inner {
                 .Binary(bytes) => {
@@ -620,9 +620,9 @@ fn decode_raw_message(
                 },
                 _ => {},
             }
-        } else if code == servicebus_blood.amqp_links.DESC_DELIVERY_ANNOTATIONS || code == servicebus_blood.amqp_links.DESC_FOOTER {
+        } else if code == serviceblood.amqp_links.DESC_DELIVERY_ANNOTATIONS || code == serviceblood.amqp_links.DESC_FOOTER {
             if !(inner is .Map(_)) { fail .InvalidMessage }
-        } else if code == servicebus_blood.amqp_links.DESC_AMQP_SEQUENCE {
+        } else if code == serviceblood.amqp_links.DESC_AMQP_SEQUENCE {
             if !(inner is .List(_)) { fail .InvalidMessage }
         }
     }
@@ -635,7 +635,7 @@ fn decode_raw_message(
     }
 }
 
-fn opt_str_to_amqp(opt: Option<str>) -> servicebus_blood.amqp_codec.AmqpValue {
+fn opt_str_to_amqp(opt: Option<str>) -> serviceblood.amqp_codec.AmqpValue {
     match opt {
         .Some(s) => .String(s.clone()),
         .None => .Null,
@@ -643,7 +643,7 @@ fn opt_str_to_amqp(opt: Option<str>) -> servicebus_blood.amqp_codec.AmqpValue {
 }
 
 fn encode_queued_message_amqp(
-    msg: servicebus_blood.QueuedMessage,
+    msg: serviceblood.QueuedMessage,
     prior_delivery_count: u32,
     locked_until_ms: Option<i64>,
 ) -> Vec<u8> needs { std.sys.Clock } fails { ManagementError } {
@@ -651,18 +651,18 @@ fn encode_queued_message_amqp(
     let enqueued_ms = mono_ns_to_wall_ms(msg.enqueued_at_ns)
     try {
         // Header (0x70): [durable, priority, ttl, first-acquirer, delivery-count]
-        let ttl_val: servicebus_blood.amqp_codec.AmqpValue = match msg.metadata.time_to_live_ns {
+        let ttl_val: serviceblood.amqp_codec.AmqpValue = match msg.metadata.time_to_live_ns {
             .Some(ns) => if ns > 0 { .UInt((ns / NS_PER_MS).to_u32()) } else { .Null },
             .None => .Null,
         }
-        let header = servicebus_blood.amqp_codec.AmqpValue.Described(
-            .ULong(servicebus_blood.amqp_links.DESC_HEADER),
+        let header = serviceblood.amqp_codec.AmqpValue.Described(
+            .ULong(serviceblood.amqp_links.DESC_HEADER),
             .List([.Null, .Null, ttl_val, .Null, .UInt(prior_delivery_count)]),
         )
-        servicebus_blood.amqp_codec.encode_primitive(header, mut out)?
+        serviceblood.amqp_codec.encode_primitive(header, mut out)?
 
         // MessageAnnotations (0x72)
-        let ann_entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+        let ann_entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
         if locked_until_ms is .Some(ts) {
             ann_entries.push(.Symbol(ANN_LOCKED_UNTIL))
             ann_entries.push(.Timestamp(ts))
@@ -679,14 +679,14 @@ fn encode_queued_message_amqp(
             ann_entries.push(.Symbol(ANN_PARTITION_KEY))
             ann_entries.push(.String(pk.clone()))
         }
-        let annotations = servicebus_blood.amqp_codec.AmqpValue.Described(
-            .ULong(servicebus_blood.amqp_links.DESC_MESSAGE_ANNOTATIONS),
+        let annotations = serviceblood.amqp_codec.AmqpValue.Described(
+            .ULong(serviceblood.amqp_links.DESC_MESSAGE_ANNOTATIONS),
             .Map(move ann_entries),
         )
-        servicebus_blood.amqp_codec.encode_primitive(annotations, mut out)?
+        serviceblood.amqp_codec.encode_primitive(annotations, mut out)?
 
         // Properties (0x73)
-        let ct_val: servicebus_blood.amqp_codec.AmqpValue = match msg.metadata.content_type {
+        let ct_val: serviceblood.amqp_codec.AmqpValue = match msg.metadata.content_type {
             .Some(ct) => .String(ct.clone()),
             .None => .Null,
         }
@@ -699,8 +699,8 @@ fn encode_queued_message_amqp(
             || msg.metadata.session_id.is_some()
             || msg.metadata.reply_to_session_id.is_some()
         if has_props {
-            let props = servicebus_blood.amqp_codec.AmqpValue.Described(
-                .ULong(servicebus_blood.amqp_links.DESC_PROPERTIES),
+            let props = serviceblood.amqp_codec.AmqpValue.Described(
+                .ULong(serviceblood.amqp_links.DESC_PROPERTIES),
                 .List([
                     opt_str_to_amqp(msg.message_id),       // 0: message-id
                     .Null,                                 // 1: user-id
@@ -717,12 +717,12 @@ fn encode_queued_message_amqp(
                     opt_str_to_amqp(msg.metadata.reply_to_session_id), // 12: reply-to-group-id
                 ]),
             )
-            servicebus_blood.amqp_codec.encode_primitive(props, mut out)?
+            serviceblood.amqp_codec.encode_primitive(props, mut out)?
         }
 
         // ApplicationProperties (0x74)
         if !msg.metadata.application_properties.is_empty() {
-            let app_entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+            let app_entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
             let i: u64 = 0
             while i < msg.metadata.application_properties.len() {
                 let (k, v) = msg.metadata.application_properties[i]
@@ -730,19 +730,19 @@ fn encode_queued_message_amqp(
                 app_entries.push(queue_prop_to_amqp(v))
                 i = i + 1
             }
-            let app_props = servicebus_blood.amqp_codec.AmqpValue.Described(
-                .ULong(servicebus_blood.amqp_links.DESC_APPLICATION_PROPERTIES),
+            let app_props = serviceblood.amqp_codec.AmqpValue.Described(
+                .ULong(serviceblood.amqp_links.DESC_APPLICATION_PROPERTIES),
                 .Map(move app_entries),
             )
-            servicebus_blood.amqp_codec.encode_primitive(app_props, mut out)?
+            serviceblood.amqp_codec.encode_primitive(app_props, mut out)?
         }
 
         // Data (0x75)
-        let data = servicebus_blood.amqp_codec.AmqpValue.Described(
-            .ULong(servicebus_blood.amqp_links.DESC_DATA),
+        let data = serviceblood.amqp_codec.AmqpValue.Described(
+            .ULong(serviceblood.amqp_links.DESC_DATA),
             .Binary(msg.body.clone()),
         )
-        servicebus_blood.amqp_codec.encode_primitive(data, mut out)?
+        serviceblood.amqp_codec.encode_primitive(data, mut out)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -759,32 +759,32 @@ pub fn encode_scheduled_inner_message(
 ) -> Vec<u8> fails { ManagementError } {
     let out = std.bytes.Bytes.new()
     try {
-        let ann_entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+        let ann_entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
         ann_entries.push(.Symbol(ANN_SCHEDULED_ENQUEUE_TIME))
         ann_entries.push(.Timestamp(scheduled_enqueue_time_ms))
         if partition_key is .Some(pk) {
             ann_entries.push(.Symbol(ANN_PARTITION_KEY))
             ann_entries.push(.String(pk.clone()))
         }
-        let annotations = servicebus_blood.amqp_codec.AmqpValue.Described(
-            .ULong(servicebus_blood.amqp_links.DESC_MESSAGE_ANNOTATIONS),
+        let annotations = serviceblood.amqp_codec.AmqpValue.Described(
+            .ULong(serviceblood.amqp_links.DESC_MESSAGE_ANNOTATIONS),
             .Map(move ann_entries),
         )
-        servicebus_blood.amqp_codec.encode_primitive(annotations, mut out)?
+        serviceblood.amqp_codec.encode_primitive(annotations, mut out)?
 
         if message_id is .Some(mid) {
-            let props = servicebus_blood.amqp_codec.AmqpValue.Described(
-                .ULong(servicebus_blood.amqp_links.DESC_PROPERTIES),
+            let props = serviceblood.amqp_codec.AmqpValue.Described(
+                .ULong(serviceblood.amqp_links.DESC_PROPERTIES),
                 .List([.String(mid.clone())]),
             )
-            servicebus_blood.amqp_codec.encode_primitive(props, mut out)?
+            serviceblood.amqp_codec.encode_primitive(props, mut out)?
         }
 
-        let data = servicebus_blood.amqp_codec.AmqpValue.Described(
-            .ULong(servicebus_blood.amqp_links.DESC_DATA),
+        let data = serviceblood.amqp_codec.AmqpValue.Described(
+            .ULong(serviceblood.amqp_links.DESC_DATA),
             .Binary(body.to_vec()),
         )
-        servicebus_blood.amqp_codec.encode_primitive(data, mut out)?
+        serviceblood.amqp_codec.encode_primitive(data, mut out)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -797,28 +797,28 @@ pub fn encode_scheduled_inner_message(
 
 /// Encodes a `ManagementRequest` into an AMQP 1.0 message.
 pub fn encode_management_request(req: ManagementRequest) -> Vec<u8> fails { ManagementError } {
-    let reply_to_val: servicebus_blood.amqp_codec.AmqpValue = opt_str_to_amqp(req.reply_to)
-    let props = servicebus_blood.amqp_codec.AmqpValue.List([
+    let reply_to_val: serviceblood.amqp_codec.AmqpValue = opt_str_to_amqp(req.reply_to)
+    let props = serviceblood.amqp_codec.AmqpValue.List([
         req.message_id.clone(), // 0: message-id
         .Null,                  // 1: user-id
         .Null,                  // 2: to
         .Null,                  // 3: subject
         move reply_to_val,      // 4: reply-to
     ])
-    let app_entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+    let app_entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
     app_entries.push(.String(PROP_OPERATION))
     app_entries.push(.String(req.operation.clone()))
     if req.associated_link_name is .Some(link_name) {
         app_entries.push(.String(PROP_ASSOCIATED_LINK_NAME))
         app_entries.push(.String(link_name.clone()))
     }
-    let sections: Vec<servicebus_blood.amqp_codec.MessageSection> = [
+    let sections: Vec<serviceblood.amqp_codec.MessageSection> = [
         .Properties(move props),
         .ApplicationProperties(.Map(move app_entries)),
         .AmqpValue(.Map(clone_value_vec(req.body))),
     ]
     try {
-        servicebus_blood.amqp_codec.encode_message(sections)?
+        serviceblood.amqp_codec.encode_message(sections)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -827,18 +827,18 @@ pub fn encode_management_request(req: ManagementRequest) -> Vec<u8> fails { Mana
 /// Decodes an incoming `$management` request AMQP 1.0 message.
 pub fn decode_management_request(
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> ManagementRequest fails { ManagementError } {
     let sections = try {
-        servicebus_blood.amqp_codec.decode_message(message_bytes.to_vec(), limits)?
+        serviceblood.amqp_codec.decode_message(message_bytes.to_vec(), limits)?
     } catch {
         err => { fail .Codec(err) },
     }
-    let message_id: servicebus_blood.amqp_codec.AmqpValue = .Null
+    let message_id: serviceblood.amqp_codec.AmqpValue = .Null
     let reply_to: Option<str> = .None
     let operation: Option<str> = .None
     let associated_link_name: Option<str> = .None
-    let body = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+    let body = Vec.new<serviceblood.amqp_codec.AmqpValue>()
 
     for section in sections {
         match section {
@@ -864,7 +864,7 @@ pub fn decode_management_request(
             .AmqpValue(val) => {
                 match val {
                     .Map(entries) => { body = clone_value_vec(entries) },
-                    .Null => { body = Vec.new<servicebus_blood.amqp_codec.AmqpValue>() },
+                    .Null => { body = Vec.new<serviceblood.amqp_codec.AmqpValue>() },
                     _ => { fail .InvalidRequest },
                 }
             },
@@ -887,7 +887,7 @@ pub fn decode_management_request(
 /// `statusCode` and `statusDescription` application properties.
 pub fn encode_management_response(resp: ManagementResponse) -> Vec<u8> fails { ManagementError } {
     let to_val = opt_str_to_amqp(resp.to)
-    let props = servicebus_blood.amqp_codec.AmqpValue.List([
+    let props = serviceblood.amqp_codec.AmqpValue.List([
         .Null,                      // 0: message-id
         .Null,                      // 1: user-id
         move to_val,                // 2: to
@@ -895,20 +895,20 @@ pub fn encode_management_response(resp: ManagementResponse) -> Vec<u8> fails { M
         .Null,                      // 4: reply-to
         resp.correlation_id.clone(),// 5: correlation-id
     ])
-    let app_props = servicebus_blood.amqp_codec.AmqpValue.Map([
+    let app_props = serviceblood.amqp_codec.AmqpValue.Map([
         .String(PROP_STATUS_CODE),
         .Int(resp.status_code),
         .String(PROP_STATUS_DESCRIPTION),
         .String(resp.status_description.clone()),
     ])
-    let sections = Vec.new<servicebus_blood.amqp_codec.MessageSection>()
+    let sections = Vec.new<serviceblood.amqp_codec.MessageSection>()
     sections.push(.Properties(move props))
     sections.push(.ApplicationProperties(move app_props))
     if !(resp.body is .Null) {
         sections.push(.AmqpValue(resp.body.clone()))
     }
     try {
-        servicebus_blood.amqp_codec.encode_message(sections)?
+        serviceblood.amqp_codec.encode_message(sections)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -917,18 +917,18 @@ pub fn encode_management_response(resp: ManagementResponse) -> Vec<u8> fails { M
 /// Decodes a `$management` response AMQP 1.0 message.
 pub fn decode_management_response(
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> ManagementResponse fails { ManagementError } {
     let sections = try {
-        servicebus_blood.amqp_codec.decode_message(message_bytes.to_vec(), limits)?
+        serviceblood.amqp_codec.decode_message(message_bytes.to_vec(), limits)?
     } catch {
         err => { fail .Codec(err) },
     }
-    let correlation_id: servicebus_blood.amqp_codec.AmqpValue = .Null
+    let correlation_id: serviceblood.amqp_codec.AmqpValue = .Null
     let to: Option<str> = .None
     let status_code: Option<i32> = .None
     let status_description: Option<str> = .None
-    let body: servicebus_blood.amqp_codec.AmqpValue = .Null
+    let body: serviceblood.amqp_codec.AmqpValue = .Null
 
     for section in sections {
         match section {
@@ -980,7 +980,7 @@ pub fn make_response(
     req: ManagementRequest,
     status_code: i32,
     status_description: str,
-    body: servicebus_blood.amqp_codec.AmqpValue,
+    body: serviceblood.amqp_codec.AmqpValue,
 ) -> ManagementResponse {
     ManagementResponse {
         correlation_id: req.message_id.clone(),
@@ -996,7 +996,7 @@ pub fn make_response(
 // =============================================================================
 
 pub fn parse_peek_message_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> PeekMessageRequest fails { ManagementError } {
     let .Some(from_val) = map_lookup(body, "from-sequence-number") else { fail .InvalidRequest }
     let .Some(from_seq) = value_to_u64(from_val) else { fail .InvalidRequest }
@@ -1012,7 +1012,7 @@ pub fn parse_peek_message_request(
 }
 
 pub fn parse_renew_lock_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> RenewLockRequest fails { ManagementError } {
     let .Some(tokens_val) = map_lookup(body, "lock-tokens") else { fail .InvalidRequest }
     let lock_tokens = parse_lock_tokens(tokens_val)?
@@ -1021,7 +1021,7 @@ pub fn parse_renew_lock_request(
 }
 
 pub fn parse_schedule_message_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> ScheduleMessageRequest fails { ManagementError } {
     let .Some(msgs_val) = map_lookup(body, "messages") else { fail .InvalidRequest }
     let .Some(items) = value_to_seq_items(msgs_val) else { fail .InvalidRequest }
@@ -1041,7 +1041,7 @@ pub fn parse_schedule_message_request(
 }
 
 pub fn parse_cancel_scheduled_message_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> CancelScheduledMessageRequest fails { ManagementError } {
     let .Some(seqs_val) = map_lookup(body, "sequence-numbers") else { fail .InvalidRequest }
     let sequence_numbers = parse_u64_sequence(seqs_val)?
@@ -1050,7 +1050,7 @@ pub fn parse_cancel_scheduled_message_request(
 }
 
 pub fn parse_receive_by_sequence_number_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> ReceiveBySequenceNumberRequest fails { ManagementError } {
     let .Some(seqs_val) = map_lookup(body, "sequence-numbers") else { fail .InvalidRequest }
     let sequence_numbers = parse_u64_sequence(seqs_val)?
@@ -1076,7 +1076,7 @@ pub fn parse_receive_by_sequence_number_request(
 }
 
 pub fn parse_update_disposition_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> UpdateDispositionRequest fails { ManagementError } {
     let .Some(tokens_val) = map_lookup(body, "lock-tokens") else { fail .InvalidRequest }
     let lock_tokens = parse_lock_tokens(tokens_val)?
@@ -1085,7 +1085,7 @@ pub fn parse_update_disposition_request(
     let .Some(disposition_status) = parse_disposition_status(status_str) else { fail .InvalidRequest }
     let dead_letter_reason = map_lookup_string(body, "deadletter-reason")
     let dead_letter_description = map_lookup_string(body, "deadletter-description")
-    let properties_to_modify = Vec.new<(str, servicebus_blood.amqp_codec.AmqpValue)>()
+    let properties_to_modify = Vec.new<(str, serviceblood.amqp_codec.AmqpValue)>()
     if map_lookup(body, "properties-to-modify") is .Some(.Map(mod_entries)) {
         let i: u64 = 0
         while i + 1 < mod_entries.len() {
@@ -1112,7 +1112,7 @@ pub fn parse_update_disposition_request(
 }
 
 pub fn parse_get_session_state_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> GetSessionStateRequest fails { ManagementError } {
     let .Some(session_id) = map_lookup_string(body, "session-id") else { fail .InvalidRequest }
     if session_id.is_empty() { fail .InvalidRequest }
@@ -1120,7 +1120,7 @@ pub fn parse_get_session_state_request(
 }
 
 pub fn parse_set_session_state_request(
-    body: [servicebus_blood.amqp_codec.AmqpValue],
+    body: [serviceblood.amqp_codec.AmqpValue],
 ) -> SetSessionStateRequest fails { ManagementError } {
     let .Some(session_id) = map_lookup_string(body, "session-id") else { fail .InvalidRequest }
     if session_id.is_empty() { fail .InvalidRequest }
@@ -1163,8 +1163,8 @@ pub fn parse_management_operation(req: ManagementRequest) -> ManagementOperation
 // Typed Response Builders / Decoders (for all 8 operations)
 // =============================================================================
 
-pub fn build_peek_response_body(encoded_messages: [Vec<u8>]) -> servicebus_blood.amqp_codec.AmqpValue {
-    let items = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(encoded_messages.len())
+pub fn build_peek_response_body(encoded_messages: [Vec<u8>]) -> serviceblood.amqp_codec.AmqpValue {
+    let items = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(encoded_messages.len())
     for msg_bytes in encoded_messages {
         items.push(.Map([
             .String("message"),
@@ -1195,8 +1195,8 @@ pub fn decode_peek_response_messages(resp: ManagementResponse) -> Vec<Vec<u8>> f
     out
 }
 
-pub fn build_renew_lock_response_body(expirations_ms: [i64]) -> servicebus_blood.amqp_codec.AmqpValue {
-    let values = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(expirations_ms.len())
+pub fn build_renew_lock_response_body(expirations_ms: [i64]) -> serviceblood.amqp_codec.AmqpValue {
+    let values = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(expirations_ms.len())
     for ts in expirations_ms {
         values.push(.Timestamp(ts))
     }
@@ -1222,8 +1222,8 @@ pub fn decode_renew_lock_expirations(resp: ManagementResponse) -> Vec<i64> fails
 }
 
 /// Builds the `schedule-message` response body using an OASIS AMQP Array of `Long` (`0x81`).
-pub fn build_schedule_response_body(sequence_numbers: [i64]) -> servicebus_blood.amqp_codec.AmqpValue {
-    let values = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(sequence_numbers.len())
+pub fn build_schedule_response_body(sequence_numbers: [i64]) -> serviceblood.amqp_codec.AmqpValue {
+    let values = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(sequence_numbers.len())
     for seq in sequence_numbers {
         values.push(.Long(seq))
     }
@@ -1250,13 +1250,13 @@ pub fn decode_schedule_sequence_numbers(resp: ManagementResponse) -> Vec<i64> fa
 
 pub fn build_receive_deferred_response_body(
     items: [ReceiveDeferredItem],
-) -> servicebus_blood.amqp_codec.AmqpValue {
-    let list_items = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(items.len())
+) -> serviceblood.amqp_codec.AmqpValue {
+    let list_items = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(items.len())
     for item in items {
-        let entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+        let entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
         if item.lock_token is .Some(tok) {
             entries.push(.String("lock-token"))
-            entries.push(.Uuid(servicebus_blood.amqp_links.encode_lock_token_tag(tok)))
+            entries.push(.Uuid(serviceblood.amqp_links.encode_lock_token_tag(tok)))
         }
         entries.push(.String("message"))
         entries.push(.Binary(item.message_bytes.clone()))
@@ -1281,8 +1281,8 @@ pub fn decode_receive_deferred_items(
         let .Map(msg_map) = item else { fail .InvalidResponse }
         let .Some(.Binary(msg_bytes)) = map_lookup(msg_map, "message") else { fail .InvalidResponse }
         let lock_token: Option<u64> = match map_lookup(msg_map, "lock-token") {
-            .Some(.Uuid(tag)) => servicebus_blood.amqp_links.decode_lock_token_tag(tag),
-            .Some(.Binary(tag)) => servicebus_blood.amqp_links.decode_lock_token_tag(tag),
+            .Some(.Uuid(tag)) => serviceblood.amqp_links.decode_lock_token_tag(tag),
+            .Some(.Binary(tag)) => serviceblood.amqp_links.decode_lock_token_tag(tag),
             .None => .None,
             _ => { fail .InvalidResponse },
         }
@@ -1298,7 +1298,7 @@ pub fn build_get_session_state_response(
     req: ManagementRequest,
     session_state: Option<[u8]>,
 ) -> ManagementResponse {
-    let state_val: servicebus_blood.amqp_codec.AmqpValue = match session_state {
+    let state_val: serviceblood.amqp_codec.AmqpValue = match session_state {
         .Some(bytes) => .Binary(bytes.to_vec()),
         .None => .Null,
     }
@@ -1331,7 +1331,7 @@ pub fn build_set_session_state_response(req: ManagementRequest) -> ManagementRes
 
 /// Encodes a `get-session-state` request envelope.
 pub fn make_get_session_state_request(
-    message_id: servicebus_blood.amqp_codec.AmqpValue,
+    message_id: serviceblood.amqp_codec.AmqpValue,
     reply_to: Option<str>,
     session_id: str,
 ) -> ManagementRequest {
@@ -1349,12 +1349,12 @@ pub fn make_get_session_state_request(
 
 /// Encodes a `set-session-state` request envelope.
 pub fn make_set_session_state_request(
-    message_id: servicebus_blood.amqp_codec.AmqpValue,
+    message_id: serviceblood.amqp_codec.AmqpValue,
     reply_to: Option<str>,
     session_id: str,
     session_state: Option<[u8]>,
 ) -> ManagementRequest {
-    let state_val: servicebus_blood.amqp_codec.AmqpValue = match session_state {
+    let state_val: serviceblood.amqp_codec.AmqpValue = match session_state {
         .Some(bytes) => .Binary(bytes.to_vec()),
         .None => .Null,
     }
@@ -1384,9 +1384,9 @@ pub fn make_set_session_state_request(
 /// should dispatch them via `parse_get_session_state_request` /
 /// `parse_set_session_state_request` and `build_*_session_state_response`.
 pub fn execute_management_request(
-    mut q: servicebus_blood.Queue,
+    mut q: serviceblood.Queue,
     req: ManagementRequest,
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> ManagementResponse needs { std.sys.Clock } {
     if req.operation == OP_PEEK_MESSAGE {
         let peek_req = match try parse_peek_message_request(req.body) {
@@ -1529,7 +1529,7 @@ pub fn execute_management_request(
             let .Some(tok) = tok_opt else {
                 return make_response(req, STATUS_GONE, ERR_MESSAGE_LOCK_LOST, .Null)
             }
-            let result: Result<(), servicebus_blood.SettlementError> = match disp_req.disposition_status {
+            let result: Result<(), serviceblood.SettlementError> = match disp_req.disposition_status {
                 .Completed => q.complete(tok),
                 .Abandoned => q.abandon(tok),
                 .Suspended => q.dead_letter(tok, reason),
@@ -1555,9 +1555,9 @@ pub fn execute_management_request(
 /// Decodes a raw `$management` AMQP request message, executes it against `Queue`,
 /// and returns both the structured `ManagementResponse` and encoded AMQP response bytes.
 pub fn handle_management_message(
-    mut q: servicebus_blood.Queue,
+    mut q: serviceblood.Queue,
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> (ManagementResponse, Vec<u8>) needs { std.sys.Clock } fails { ManagementError } {
     let req = decode_management_request(message_bytes, limits)?
     let resp = execute_management_request(mut q, req, limits)
@@ -1569,12 +1569,12 @@ pub fn handle_management_message(
 // Tests
 // =============================================================================
 
-fn default_limits() -> servicebus_blood.amqp_codec.DecodeLimits {
-    servicebus_blood.amqp_codec.DecodeLimits {}
+fn default_limits() -> serviceblood.amqp_codec.DecodeLimits {
+    serviceblood.amqp_codec.DecodeLimits {}
 }
 
 fn round_trip_queue_op(
-    mut q: servicebus_blood.Queue,
+    mut q: serviceblood.Queue,
     req: ManagementRequest,
 ) -> ManagementResponse needs { std.sys.Clock } fails { ManagementError } {
     let req_bytes = encode_management_request(req)?
@@ -1604,7 +1604,7 @@ test "parse_management_path accepts valid entity paths and rejects others" {
 
 test "correlation-id, reply-to, and unknown operation return 400" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.new()
+        let q = serviceblood.Queue.new()
         let req = ManagementRequest {
             message_id: .String("req-42"),
             reply_to: .Some("reply-queue-a"),
@@ -1622,7 +1622,7 @@ test "correlation-id, reply-to, and unknown operation return 400" {
 
 test "peek-message returns 204 when empty and 200 with encoded messages when non-empty" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.new()
+        let q = serviceblood.Queue.new()
         let empty_req = ManagementRequest {
             message_id: .String("peek-0"),
             reply_to: .Some("mgmt-reply"),
@@ -1640,7 +1640,7 @@ test "peek-message returns 204 when empty and 200 with encoded messages when non
         assert empty_resp.to == .Some("mgmt-reply")
         assert decode_peek_response_messages(empty_resp)?.is_empty()
 
-        let meta = servicebus_blood.MessageMetadata.empty()
+        let meta = serviceblood.MessageMetadata.empty()
         meta.content_type = .Some("application/json")
         meta.partition_key = .Some("pk-1")
         let _ = q.enqueue_message([1u8, 2, 3], .Some("m1"), meta)
@@ -1677,10 +1677,10 @@ test "peek-message returns 204 when empty and 200 with encoded messages when non
 
 test "renew-lock extends active lock and returns 410 for expired or unknown token" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.with_lock_duration(10_000_000_000)
+        let q = serviceblood.Queue.with_lock_duration(10_000_000_000)
         let _ = q.enqueue([9u8, 8, 7])
         let .Some(delivery) = q.receive_peek_lock() else { assert false; return }
-        let tag = servicebus_blood.amqp_links.encode_lock_token_tag(delivery.lock_token)
+        let tag = serviceblood.amqp_links.encode_lock_token_tag(delivery.lock_token)
         let initial_exp_ms = mono_ns_to_wall_ms(delivery.locked_until_ns)
 
         std.sys.Clock.Test.advance(std.time.Duration { ns: 4_000_000_000 })
@@ -1737,7 +1737,7 @@ test "renew-lock extends active lock and returns 410 for expired or unknown toke
 
 test "schedule-message hides message until due time and cancel-scheduled-message cancels or 404s" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.new()
+        let q = serviceblood.Queue.new()
         let base_ms = std.sys.Clock.wall().ns / 1_000_000
         let due1_ms = base_ms + 5000
         let due2_ms = base_ms + 8000
@@ -1825,7 +1825,7 @@ test "schedule-message hides message until due time and cancel-scheduled-message
 
 test "receive-by-sequence-number supports PeekLock, ReceiveAndDelete, and 404 on non-deferred" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.new()
+        let q = serviceblood.Queue.new()
         let seq1 = q.enqueue_with_id([10u8, 20], .Some("d1"))
         let seq2 = q.enqueue_with_id([30u8, 40], .Some("d2"))
         let seq_active = q.enqueue_with_id([50u8], .Some("active"))
@@ -1897,7 +1897,7 @@ test "receive-by-sequence-number supports PeekLock, ReceiveAndDelete, and 404 on
 
 test "update-disposition handles completed, abandoned, suspended, defered, and 410" {
     provide { std.sys.Clock.Test } {
-        let q = servicebus_blood.Queue.with_lock_duration(10_000_000_000)
+        let q = serviceblood.Queue.with_lock_duration(10_000_000_000)
         let _ = q.enqueue_with_id([1u8], .Some("c"))
         let _ = q.enqueue_with_id([2u8], .Some("a"))
         let _ = q.enqueue_with_id([3u8], .Some("s"))
@@ -1905,7 +1905,7 @@ test "update-disposition handles completed, abandoned, suspended, defered, and 4
 
         // completed
         let .Some(d1) = q.receive_peek_lock() else { assert false; return }
-        let tag1 = servicebus_blood.amqp_links.encode_lock_token_tag(d1.lock_token)
+        let tag1 = serviceblood.amqp_links.encode_lock_token_tag(d1.lock_token)
         let r1 = round_trip_queue_op(mut q, ManagementRequest {
             message_id: .String("u-1"),
             reply_to: .Some("r"),
@@ -1935,7 +1935,7 @@ test "update-disposition handles completed, abandoned, suspended, defered, and 4
 
         // abandoned
         let .Some(d2) = q.receive_peek_lock() else { assert false; return }
-        let tag2 = servicebus_blood.amqp_links.encode_lock_token_tag(d2.lock_token)
+        let tag2 = serviceblood.amqp_links.encode_lock_token_tag(d2.lock_token)
         let r2 = round_trip_queue_op(mut q, ManagementRequest {
             message_id: .String("u-2"),
             reply_to: .Some("r"),
@@ -1954,7 +1954,7 @@ test "update-disposition handles completed, abandoned, suspended, defered, and 4
 
         // suspended -> dead-letter queue with reason
         let .Some(d3) = q.receive_peek_lock() else { assert false; return }
-        let tag3 = servicebus_blood.amqp_links.encode_lock_token_tag(d3.lock_token)
+        let tag3 = serviceblood.amqp_links.encode_lock_token_tag(d3.lock_token)
         let r3 = round_trip_queue_op(mut q, ManagementRequest {
             message_id: .String("u-3"),
             reply_to: .Some("r"),
@@ -1975,7 +1975,7 @@ test "update-disposition handles completed, abandoned, suspended, defered, and 4
 
         // defered (exact Service Bus spelling)
         let .Some(d4) = q.receive_peek_lock() else { assert false; return }
-        let tag4 = servicebus_blood.amqp_links.encode_lock_token_tag(d4.lock_token)
+        let tag4 = serviceblood.amqp_links.encode_lock_token_tag(d4.lock_token)
         let r4 = round_trip_queue_op(mut q, ManagementRequest {
             message_id: .String("u-4"),
             reply_to: .Some("r"),

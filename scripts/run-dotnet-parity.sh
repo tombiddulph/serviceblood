@@ -16,7 +16,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-blood build --frozen servicebus_blood.broker.main -o "$work/broker"
+blood build --frozen serviceblood.broker.main -o "$work/broker"
 SB_HOST=127.0.0.1 SB_PORT=0 SB_HEALTH_PORT=0 \
   SB_CONFIG_PATH=tests/dotnet-parity/Config.parity.json \
   "$work/broker" >"$work/broker.log" 2>&1 &

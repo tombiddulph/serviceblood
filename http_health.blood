@@ -1,4 +1,4 @@
-namespace servicebus_blood.http_health
+namespace serviceblood.http_health
 
 /// Maximum request header size, including the terminating CRLF.
 pub const MAX_REQUEST_BYTES: u64 = 4096

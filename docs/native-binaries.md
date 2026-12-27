@@ -12,8 +12,8 @@ Choose a published tag and target, for example:
 ```sh
 version=0.1.0
 target=macos-arm64 # or linux-x86_64, linux-arm64
-base="https://github.com/tombiddulph/servicebus-blood/releases/download/v${version}"
-archive="servicebus-blood-${version}-${target}.tar.gz"
+base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
+archive="serviceblood-${version}-${target}.tar.gz"
 curl -fLO "$base/$archive"
 curl -fLO "$base/SHA256SUMS.txt"
 # Verify only the archive you downloaded:
@@ -25,9 +25,9 @@ tar -xzf "$archive"
 
 On macOS, Gatekeeper may block an unsigned binary downloaded from the internet.
 After verifying its checksum and origin, use Finder's Open confirmation or
-remove its quarantine attribute with `xattr -d com.apple.quarantine ./servicebus-blood`.
+remove its quarantine attribute with `xattr -d com.apple.quarantine ./serviceblood`.
 
-Run `SB_HOST=127.0.0.1 SB_PORT=5672 ./servicebus-blood`. The default queue is
+Run `SB_HOST=127.0.0.1 SB_PORT=5672 ./serviceblood`. The default queue is
 `orders`; `SB_QUEUE` selects another queue. The `READY` line reports the
 listening port. Without `SB_PORT`, the broker selects an ephemeral port.
 

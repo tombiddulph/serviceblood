@@ -1,5 +1,6 @@
 services:
-  servicebus:
+  serviceblood:
+    container_name: serviceblood
     build: .
     environment:
       SB_CONFIG_PATH: /config/Config.json

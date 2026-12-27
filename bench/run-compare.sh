@@ -7,11 +7,11 @@ mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/broker-bench.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
-blood build --frozen --opt=3 --lto=full servicebus_blood.broker.main -o "$work/blood"
+blood build --frozen --opt=3 --lto=full serviceblood.broker.main -o "$work/serviceblood"
 dotnet build bench/BrokerBench.csproj -c Release
 runner=(dotnet "$root/bench/bin/Release/net8.0/BrokerBench.dll")
 common=(--warmup "${WARMUP:-50}" --messages "${MESSAGES:-500}" --payload-bytes "${PAYLOAD_BYTES:-256}" --concurrency "${CONCURRENCY:-1,4}" --startup-runs "${STARTUP_RUNS:-5}")
-"${runner[@]}" --name blood --command "$work/blood" --port "${BLOOD_PORT:-25673}" --env SB_HOST=127.0.0.1 --env "SB_PORT=${BLOOD_PORT:-25673}" --env SB_QUEUE=orders --readiness-mode stdout --revision "$(git rev-parse HEAD)" --build-flags '--opt=3 --lto=full --frozen' --output "$out/blood" "${common[@]}"
+"${runner[@]}" --name serviceblood --command "$work/serviceblood" --port "${BLOOD_PORT:-25673}" --env SB_HOST=127.0.0.1 --env "SB_PORT=${BLOOD_PORT:-25673}" --env SB_QUEUE=orders --readiness-mode stdout --revision "$(git rev-parse HEAD)" --build-flags '--opt=3 --lto=full --frozen' --output "$out/serviceblood" "${common[@]}"
 if [[ -n "${SERVICEBUS_LITE_BIN:-}" ]]; then
   : "${SERVICEBUS_LITE_REVISION:?Set SERVICEBUS_LITE_REVISION to the Lite source revision}"
   : "${SERVICEBUS_LITE_BUILD_FLAGS:?Set SERVICEBUS_LITE_BUILD_FLAGS to its actual build flags}"
@@ -20,7 +20,7 @@ fi
 python3 - "$out" <<'PY'
 import json, pathlib, statistics, sys
 p = pathlib.Path(sys.argv[1])
-names = ['blood'] + (['lite'] if __import__('os').environ.get('SERVICEBUS_LITE_BIN') else [])
+names = ['serviceblood'] + (['lite'] if __import__('os').environ.get('SERVICEBUS_LITE_BIN') else [])
 lines = ['# Broker comparison', '', '| Broker | Concurrency | Startup median ms | Idle median KiB | Peak loaded KiB | msg/s | p50 ms | p95 ms | p99 ms | Errors |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
 for name in names:
     d = json.loads((p / (name + '.json')).read_text())

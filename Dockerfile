@@ -6,10 +6,10 @@ COPY . .
 RUN ./scripts/install-blood.sh
 ENV PATH="/src/.blood/toolchain/0.0.25:${PATH}"
 RUN blood pkg fetch && blood build --frozen --opt=3 --lto=full \
-    servicebus_blood.broker.main -o /servicebus-blood
+    serviceblood.broker.main -o /serviceblood
 
 FROM gcr.io/distroless/base-debian12:nonroot
-COPY --from=builder /servicebus-blood /servicebus-blood
+COPY --from=builder /serviceblood /serviceblood
 ENV SB_HOST=0.0.0.0 SB_CONTAINER_BIND=true SB_PORT=5672 SB_HEALTH_PORT=5300
 EXPOSE 5672 5300
-ENTRYPOINT ["/servicebus-blood"]
+ENTRYPOINT ["/serviceblood"]

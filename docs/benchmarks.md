@@ -25,6 +25,37 @@ The script builds Blood with `--frozen --opt=3 --lto=full`, runs both brokers se
 
 For an existing process use `dotnet run --project bench/BrokerBench.csproj -- --name lite --host 127.0.0.1 --port 25672 --readiness-mode tcp --revision <revision> --build-flags <flags> --output bench-result`. For spawned processes use `--command`, optional `--args` and repeated `--env KEY=VALUE`; HTTP readiness uses `--admin-port`, and `--timeout-seconds` bounds readiness and individual operations. The process is forcefully terminated after each sample, including on errors. Avoid wrappers: memory covers only the launched process. A pre-started run does not measure startup or RSS.
 
+## Verified Apple M1 Max comparison (macOS ARM64)
+
+Side-by-side benchmark run using the official `Azure.Messaging.ServiceBus` **7.21.0** `.NET` SDK driver (`bench/run-compare.sh`):
+
+- **Hardware**: MacBook Pro (`MacBookPro18,4`), Apple M1 Max, 10 cores, 64 GiB RAM, macOS 27.4
+- **Workload**: 5 startup runs, 50 warmups, 500 measured send/PeekLock receive/complete operations, 256-byte payloads, queue `orders`, 0 errors on both brokers
+- **Revisions**: ServiceBlood `--opt=3 --lto=full` (commit `188b52d`) vs ServiceBus Lite Native AOT (commit `e77a7c0`)
+
+| Metric | ServiceBlood (`--opt=3 --lto=full`) | ServiceBus Lite (Native AOT) |
+| --- | ---: | ---: |
+| Executable size | `1,345,099` B (1.28 MB) | `24,240,992` B (23.1 MB)* |
+| Startup median | `45.956 ms` | `72.974 ms` |
+| Startup range | `44.095–200.813 ms` | `69.720–663.470 ms` |
+| Idle RSS | `2,112 KiB` (`2.06 MiB`) | `38,688 KiB` (`37.78 MiB`) |
+| Loaded peak RSS | `3,136 KiB` (`3.06 MiB`) | `41,200 KiB` (`40.23 MiB`) |
+| `c=1` throughput | `2,755.024 msg/s` | `2,113.512 msg/s` |
+| `c=1` latency (p50 / p95 / p99) | `0.290 / 0.666 / 1.498 ms` | `0.356 / 0.952 / 2.127 ms` |
+| `c=4` throughput | `13,594.197 msg/s` | `9,689.998 msg/s` |
+| `c=4` latency (p50 / p95 / p99) | `0.278 / 0.381 / 0.414 ms` | `0.365 / 0.606 / 1.419 ms` |
+| Errors | `0` | `0` |
+
+\*Excludes the accompanying `libe_sqlite3.dylib`.
+
+## Raw AMQP 1.0 smoke measurements (Linux x64, separate from `.NET` SDK benchmark)
+
+The following measurements are raw cross-connection AMQP 1.0 peer smoke tests on a Homelab Linux x64 host. They exclude the `.NET` SDK client overhead and are **not** directly comparable to the official `.NET` SDK benchmark above:
+
+- PeekLock + Complete RTT (p50): `36.6 µs`
+- PeekLock + Complete throughput: `71,640 msg/s`
+- ReceiveAndDelete throughput: `249,078 msg/s`
+
 ## Verified Windows baseline
 
 The checked-in [JSON report](../bench/lite-baseline.json) and [complete output](../bench/lite-baseline.md) are a Windows ServiceBus Lite-only observation on the recorded machine, from revision `1ad76bf567b25825790ba744ba364af850272250`. It used the existing Release published `ServiceBusLite.Tool.exe`; its AOT status was not verified, so this is **not** a Native AOT comparison. Five readiness samples were 599.853, 557.130, 549.481, 549.733 and 555.855 ms; idle working sets were 60064, 59036, 58964, 59316 and 59264 KiB. The measured results were:
@@ -34,4 +65,4 @@ The checked-in [JSON report](../bench/lite-baseline.json) and [complete output](
 | 1 | 500 | 0 | 2409.257 | 0.387 | 0.540 | 0.746 | 71324 |
 | 4 | 500 | 0 | 8096.550 | 0.441 | 0.582 | 2.625 | 78856 |
 
-Both load phases followed 50 warm-ups. The launched process exited after the run. Side-by-side optimized Blood and ServiceBus Lite Native AOT numbers remain to be captured on macOS or Linux; this Windows run does not establish a comparison.
+Both load phases followed 50 warm-ups. The launched process exited after the run.

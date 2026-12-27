@@ -1,12 +1,41 @@
-# ServiceBus Blood
+# ServiceBlood
 
-Can a small broker written in [Blood](https://blood-lang.org/) handle a message from an unmodified Azure Service Bus client? This experiment starts with one in-memory queue and a clock we can advance in tests.
+A compact, native-binary Azure Service Bus emulator written in [Blood](https://blood-lang.org/), implementing AMQP 1.0 and HTTP health endpoints with full Tier 1 + Tier 2 parity verified against the unmodified official `Azure.Messaging.ServiceBus` .NET SDK (**7.21.0**).
 
-**Status: experimental local MVP.** The official .NET client scenario exercises a runnable Blood broker with an in-memory queue. This is an independent side project, separate from [ServiceBus Lite](https://github.com/tombiddulph/servicebus-lite) and unaffiliated with Microsoft.
+**Status: Tier 1 + Tier 2 parity verified in CI.** All 10 official `.NET` SDK suites (`core`, `batch`, `topics`, `management`, `ttl`, `dedup`, `forward`, `sessions`, `transactions`, `health`) run against a fresh ServiceBlood broker on every push and pull request. Native release archives (`linux-x86_64`, `linux-arm64`, `macos-arm64`) and a non-root distroless container image are included. This is an independent side project, separate from [ServiceBus Lite](https://github.com/tombiddulph/servicebus-lite) and unaffiliated with Microsoft.
 
 For the pinned compiler, setup and test instructions, see [Blood toolchain](docs/blood-toolchain.md).
 
-## Reproduce the round trip
+## Verified feature set
+
+- **Core AMQP 1.0 queues & settlement (`core`)**: PeekLock, ReceiveAndDelete, Complete, Abandon, Defer, DeadLetter, delivery counts, lock expiry, stale-token rejection, and bounded model checking (`queue_model_test.blood`, `sessions_model_test.blood`).
+- **Batching (`batch`)**: AMQP batch envelopes and multi-message transfers.
+- **Topics, subscriptions & filters (`topics`)**: Topic fan-out, subscription isolation, True/False/Correlation/SQL rule evaluation, and SQL actions.
+- **Management (`management`)**: `$management` request/response operations (peek, receive deferred, schedule/cancel, renew lock, update disposition).
+- **TTL & dead-lettering (`ttl`)**: Message expiration and dead-letter queue routing (`/$deadletterqueue`).
+- **Duplicate detection (`dedup`)**: History time windows keyed by message ID.
+- **Entity forwarding (`forward`)**: `ForwardTo` and `ForwardDeadLetteredMessagesTo` chaining.
+- **Sessions (`sessions`)**: Session-enabled queues/subscriptions with exclusive locking, session state, and ordered delivery.
+- **Local transactions (`transactions`)**: Coordinator attach, declare, transactional send/disposition, discharge (commit/rollback).
+- **HTTP health & emulator config (`health`)**: `Config.json` compatibility (`UserConfig.Namespaces`, queues, topics, subscriptions, rules) and `/health` endpoint on `SB_HEALTH_PORT`.
+- **Native binaries & containers**: Standalone optimized binaries (`--opt=3 --lto=full`, ~1.28 MB on macOS ARM64) and a non-root distroless `Dockerfile` / `docker-compose.yml`.
+
+## Benchmarks
+
+On Apple M1 Max (macOS ARM64), side-by-side against **ServiceBus Lite (Native AOT)** using the official `.NET` SDK (`50` warmups, `500` messages, `256`-byte payloads, `0` errors on both):
+
+| Metric | ServiceBlood (`--opt=3 --lto=full`) | ServiceBus Lite (Native AOT) |
+| --- | ---: | ---: |
+| Executable size | 1.28 MB (`1,345,099` B) | 23.1 MB (`24,240,992` B)* |
+| Startup median | 45.956 ms | 72.974 ms |
+| Idle RSS | 2.06 MiB (`2,112` KiB) | 37.78 MiB (`38,688` KiB) |
+| Loaded peak RSS | 3.06 MiB (`3,136` KiB) | 40.23 MiB (`41,200` KiB) |
+| Throughput (`c=1`) | 2,755.024 msg/s (p50 0.290 ms) | 2,113.512 msg/s (p50 0.356 ms) |
+| Throughput (`c=4`) | 13,594.197 msg/s (p50 0.278 ms) | 9,689.998 msg/s (p50 0.365 ms) |
+
+\*Excludes accompanying `libe_sqlite3.dylib`. See [docs/benchmarks.md](docs/benchmarks.md) for full methodology, percentiles, commit SHAs, and hardware details.
+
+## Reproduce locally
 
 Install .NET 8 or later and the native build prerequisites in [Blood toolchain](docs/blood-toolchain.md), then from a clean checkout:
 
@@ -18,44 +47,40 @@ blood check --frozen
 blood test --frozen
 blood lint
 ./scripts/run-dotnet-roundtrip.sh
+./scripts/run-dotnet-parity.sh
 ```
 
-The runner builds a fresh broker, binds an ephemeral loopback port, waits up to
-15 seconds for readiness, runs the client and stops the broker on exit. The
-scenario uses `Azure.Messaging.ServiceBus` **7.21.0**. Tested locally on macOS
-ARM64 with Blood **0.0.25 (store vintage #e480e909)** and .NET SDK **11.0.101**
-targeting .NET 8; CI is configured with the .NET 8 SDK on Ubuntu.
+Both runners build a fresh broker, bind ephemeral loopback ports, wait up to
+15 seconds for readiness, run the official `.NET` client (`Azure.Messaging.ServiceBus`
+**7.21.0**), and stop the broker on exit.
 
-The scenario closes the receiver after its empty, timed-out check and uses a new
-receiver for the abandonment case. This avoids leftover AMQP credit from the
-timed-out receive releasing a subsequent delivery before that case starts.
+### Native binaries & container
 
-### What the scenario checks
+See [Native binaries](docs/native-binaries.md) for prebuilt release archives
+(`linux-x86_64`, `linux-arm64`, `macos-arm64`), SHA-256 verification, and
+`Dockerfile` / `docker-compose.yml` usage.
 
-1. Start the broker on loopback with an empty `orders` queue.
-2. Send a message using the official .NET client over AMQP 1.0.
-3. Receive it under a lock, verify the payload and complete it.
-4. Wait beyond the lock duration and check that the message stays gone.
-5. Send another binary message, abandon its first delivery, verify redelivery
-   count 2, and complete it.
+## Documentation
 
-Queue-level tests also cover expired and stale locks; the client scenario does
-not independently exercise expiry redelivery or stale settlement.
-
-## Roadmap
-
-Follow the [milestones](../../milestones) and [open issues](../../issues) for the work and acceptance criteria. The first demonstration excludes persistence, topics, sessions and management APIs. Compatibility claims will be limited to tested scenarios and client versions.
+- [Blood toolchain](docs/blood-toolchain.md)
+- [Native binaries](docs/native-binaries.md)
+- [Emulator `Config.json` format](docs/config-format.md)
+- [Benchmarks](docs/benchmarks.md)
+- [AMQP 1.0 links & settlement](docs/amqp-links.md)
+- [Simulated local auth (`$cbs` & SASL)](docs/simulated-auth.md)
+- [Bounded model checking](docs/queue-model-checking.md)
+- [Lifecycle comparison](docs/lifecycle-comparison.md)
+- [Protocol requirements](docs/protocol-requirements.md)
 
 ## Scope and safety
 
-For local experiments with synthetic data only. The broker is plaintext and
-loopback-only, with simulated SASL/CBS authentication and dummy credentials; it
-does not validate tokens and must not be exposed to untrusted clients. It
-provides one in-memory queue (`orders` by default) and bounded single-frame
-transfers, with no persistence, topics, Service Bus sessions, transactions or
-management APIs. It is not an Azure Service Bus replacement. Keep real
-connection strings, raw traffic captures and private infrastructure details
-out of issues, logs and fixtures.
+For local development and testing with synthetic data only. The broker is
+plaintext and loopback-only by default (`SB_CONTAINER_BIND=true` is required for
+non-loopback binds), with simulated SASL/CBS authentication and dummy
+credentials; it does not validate tokens or provide TLS and must not be exposed
+to untrusted clients. It is in-memory only and is not a production Azure Service
+Bus replacement. Keep real connection strings, raw traffic captures and private
+infrastructure details out of issues, logs and fixtures.
 
 `blood-lint.json` suppresses the compiler's `unwired_export` rule: this package
 exports a reusable library and test helpers alongside its executable, so that

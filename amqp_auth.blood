@@ -1,4 +1,4 @@
-namespace servicebus_blood.amqp_auth
+namespace serviceblood.amqp_auth
 
 
 // =============================================================================
@@ -62,8 +62,8 @@ pub enum AuthError {
     InvalidCbsMessage,
     InvalidLinkFrame,
     LinkLimit,
-    Codec(servicebus_blood.amqp_codec.CodecError),
-    Frame(servicebus_blood.amqp_transport.FrameError),
+    Codec(serviceblood.amqp_codec.CodecError),
+    Frame(serviceblood.amqp_transport.FrameError),
 }
 
 // =============================================================================
@@ -299,18 +299,18 @@ fn is_valid_sasl_code(code: u8) -> bool {
 }
 
 /// Encodes `sasl-mechanisms` with `sasl-server-mechanisms` as an AMQP Symbol Array (`0xe0 ... 0xa3`).
-pub fn encode_sasl_mechanisms(mechs: SaslMechanisms) -> servicebus_blood.amqp_codec.AmqpValue {
-    let symbols = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(mechs.mechanisms.len())
+pub fn encode_sasl_mechanisms(mechs: SaslMechanisms) -> serviceblood.amqp_codec.AmqpValue {
+    let symbols = Vec.with_capacity<serviceblood.amqp_codec.AmqpValue>(mechs.mechanisms.len())
     for name in mechs.mechanisms {
         symbols.push(.Symbol(name.clone()))
     }
-    let arr = servicebus_blood.amqp_codec.AmqpValue.Array { constructor: 0xa3, values: move symbols }
+    let arr = serviceblood.amqp_codec.AmqpValue.Array { constructor: 0xa3, values: move symbols }
     .Described(.ULong(DESC_SASL_MECHANISMS), .List([move arr]))
 }
 
 /// Encodes `sasl-init` (`0x41`).
-pub fn encode_sasl_init(init: SaslInit) -> servicebus_blood.amqp_codec.AmqpValue {
-    let fields = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+pub fn encode_sasl_init(init: SaslInit) -> serviceblood.amqp_codec.AmqpValue {
+    let fields = Vec.new<serviceblood.amqp_codec.AmqpValue>()
     fields.push(.Symbol(init.mechanism.clone()))
     match init.initial_response {
         .None => {
@@ -334,11 +334,11 @@ pub fn encode_sasl_init(init: SaslInit) -> servicebus_blood.amqp_codec.AmqpValue
 }
 
 /// Encodes `sasl-outcome` (`0x44`).
-pub fn encode_sasl_outcome(outcome: SaslOutcome) -> servicebus_blood.amqp_codec.AmqpValue fails { AuthError } {
+pub fn encode_sasl_outcome(outcome: SaslOutcome) -> serviceblood.amqp_codec.AmqpValue fails { AuthError } {
     if !is_valid_sasl_code(outcome.code) {
         fail .InvalidSaslCode
     }
-    let fields = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+    let fields = Vec.new<serviceblood.amqp_codec.AmqpValue>()
     fields.push(.UByte(outcome.code))
     match outcome.additional_data {
         .Some(data) => fields.push(.Binary(data.clone())),
@@ -355,18 +355,18 @@ pub fn encode_sasl_frame(perf: SaslPerformative) -> Vec<u8> fails { AuthError } 
         .Outcome(o) => encode_sasl_outcome(o)?,
     }
     let body = try {
-        servicebus_blood.amqp_codec.encode(described)?
+        serviceblood.amqp_codec.encode(described)?
     } catch {
         err => { fail .Codec(err) },
     }
     try {
-        servicebus_blood.amqp_transport.encode_frame(servicebus_blood.amqp_transport.FRAME_TYPE_SASL, 0, body)?
+        serviceblood.amqp_transport.encode_frame(serviceblood.amqp_transport.FRAME_TYPE_SASL, 0, body)?
     } catch {
         err => { fail .Frame(err) },
     }
 }
 
-fn sasl_descriptor_code(descriptor: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { AuthError } {
+fn sasl_descriptor_code(descriptor: serviceblood.amqp_codec.AmqpValue) -> u64 fails { AuthError } {
     match descriptor {
         .ULong(n) => n,
         .Symbol(name) => {
@@ -379,7 +379,7 @@ fn sasl_descriptor_code(descriptor: servicebus_blood.amqp_codec.AmqpValue) -> u6
     }
 }
 
-fn decode_sasl_mechanisms_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> SaslMechanisms fails { AuthError } {
+fn decode_sasl_mechanisms_fields(fields: [serviceblood.amqp_codec.AmqpValue]) -> SaslMechanisms fails { AuthError } {
     if fields.is_empty() {
         fail .InvalidSaslFrame
     }
@@ -404,7 +404,7 @@ fn decode_sasl_mechanisms_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]
     SaslMechanisms { mechanisms }
 }
 
-fn decode_sasl_init_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> SaslInit fails { AuthError } {
+fn decode_sasl_init_fields(fields: [serviceblood.amqp_codec.AmqpValue]) -> SaslInit fails { AuthError } {
     if fields.is_empty() {
         fail .InvalidSaslFrame
     }
@@ -433,7 +433,7 @@ fn decode_sasl_init_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> S
     SaslInit { mechanism, initial_response, hostname }
 }
 
-fn decode_sasl_outcome_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]) -> SaslOutcome fails { AuthError } {
+fn decode_sasl_outcome_fields(fields: [serviceblood.amqp_codec.AmqpValue]) -> SaslOutcome fails { AuthError } {
     if fields.is_empty() {
         fail .InvalidSaslFrame
     }
@@ -459,12 +459,12 @@ fn decode_sasl_outcome_fields(fields: [servicebus_blood.amqp_codec.AmqpValue]) -
 /// Decodes a SASL performative from a frame body.
 pub fn decode_sasl_performative(
     body: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> SaslPerformative fails { AuthError } {
     let input = Vec.with_capacity<u8>(body.len())
     for b in body { input.push(b) }
     let value = try {
-        servicebus_blood.amqp_codec.decode(move input, limits)?
+        serviceblood.amqp_codec.decode(move input, limits)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -484,10 +484,10 @@ pub fn decode_sasl_performative(
 
 /// Validates frame type (`0x01`) and channel (`0`) before decoding a SASL frame.
 pub fn decode_sasl_frame(
-    frame: servicebus_blood.amqp_transport.Frame,
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    frame: serviceblood.amqp_transport.Frame,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> SaslPerformative fails { AuthError } {
-    if frame.frame_type != servicebus_blood.amqp_transport.FRAME_TYPE_SASL {
+    if frame.frame_type != serviceblood.amqp_transport.FRAME_TYPE_SASL {
         fail .InvalidFrameType
     }
     if frame.channel != 0 {
@@ -546,7 +546,7 @@ pub fn SaslState.is_mechanism_supported(state: SaslState, mechanism: str) -> boo
 /// and immediately sending `SaslMechanisms(["MSSBCBS", "ANONYMOUS"])`.
 pub fn SaslState.handle_protocol_header(
     mut state: SaslState,
-    header: servicebus_blood.amqp_transport.ProtocolHeader,
+    header: serviceblood.amqp_transport.ProtocolHeader,
 ) -> SaslAction fails { AuthError } {
     if state.phase != .AwaitHeader {
         state.diagnostics.push(.ProtocolError { code: "unexpected-sasl-header" })
@@ -555,7 +555,7 @@ pub fn SaslState.handle_protocol_header(
     match header {
         .Sasl => {
             let reply = std.bytes.Bytes.new()
-            reply.push_bytes(servicebus_blood.amqp_transport.encode_protocol_header(.Sasl))
+            reply.push_bytes(serviceblood.amqp_transport.encode_protocol_header(.Sasl))
             let mechs_frame = encode_sasl_frame(.Mechanisms(SaslMechanisms {
                 mechanisms: state.supported_mechanisms.clone(),
             }))?
@@ -578,8 +578,8 @@ pub fn SaslState.handle_protocol_header(
 /// Never copies or emits `initial_response` in any diagnostic or error.
 pub fn SaslState.handle_frame(
     mut state: SaslState,
-    frame: servicebus_blood.amqp_transport.Frame,
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    frame: serviceblood.amqp_transport.Frame,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> SaslAction fails { AuthError } {
     if state.phase != .AwaitInit {
         state.diagnostics.push(.ProtocolError { code: "invalid-sasl-phase" })
@@ -748,7 +748,7 @@ pub fn resolve_queue_entity(address: str, queue_name: str) -> EntityTarget {
 /// Parsed metadata from a `$cbs` `put-token` request.
 /// The message body (SAS token) is intentionally discarded and never stored here.
 pub struct CbsPutTokenRequest {
-    pub message_id: servicebus_blood.amqp_codec.AmqpValue,
+    pub message_id: serviceblood.amqp_codec.AmqpValue,
     pub reply_to: Option<str>,
     pub operation: Option<str>,
     pub token_type: Option<str>,
@@ -759,13 +759,13 @@ pub struct CbsPutTokenRequest {
 /// Structured CBS response metadata.
 @derive(Eq)
 pub struct CbsResponse {
-    pub correlation_id: servicebus_blood.amqp_codec.AmqpValue,
+    pub correlation_id: serviceblood.amqp_codec.AmqpValue,
     pub to: Option<str>,
     pub status_code: i32,
     pub status_description: str,
 }
 
-fn map_lookup_string(entries: [servicebus_blood.amqp_codec.AmqpValue], key: str) -> Option<str> {
+fn map_lookup_string(entries: [serviceblood.amqp_codec.AmqpValue], key: str) -> Option<str> {
     let i: u64 = 0
     while i + 1 < entries.len() {
         match entries[i] {
@@ -789,16 +789,16 @@ fn map_lookup_string(entries: [servicebus_blood.amqp_codec.AmqpValue], key: str)
 /// normalized `name`, and immediately discards the message body (SAS token).
 pub fn parse_cbs_request(
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
 ) -> CbsPutTokenRequest fails { AuthError } {
     let input = Vec.with_capacity<u8>(message_bytes.len())
     for b in message_bytes { input.push(b) }
     let sections = try {
-        servicebus_blood.amqp_codec.decode_message(move input, limits)?
+        serviceblood.amqp_codec.decode_message(move input, limits)?
     } catch {
         err => { fail .Codec(err) },
     }
-    let message_id: servicebus_blood.amqp_codec.AmqpValue = .Null
+    let message_id: serviceblood.amqp_codec.AmqpValue = .Null
     let reply_to: Option<str> = .None
     let operation: Option<str> = .None
     let token_type: Option<str> = .None
@@ -886,11 +886,11 @@ pub fn process_cbs_request(req: CbsPutTokenRequest) -> CbsResponse {
 
 /// Encodes a CBS response AMQP message (`Properties` + `ApplicationProperties`, body omitted).
 pub fn encode_cbs_response(resp: CbsResponse) -> Vec<u8> fails { AuthError } {
-    let to_val: servicebus_blood.amqp_codec.AmqpValue = match resp.to {
+    let to_val: serviceblood.amqp_codec.AmqpValue = match resp.to {
         .Some(addr) => .String(addr.clone()),
         .None => .Null,
     }
-    let props = servicebus_blood.amqp_codec.AmqpValue.List([
+    let props = serviceblood.amqp_codec.AmqpValue.List([
         .Null, // 0: message-id
         .Null, // 1: user-id
         move to_val, // 2: to
@@ -898,18 +898,18 @@ pub fn encode_cbs_response(resp: CbsResponse) -> Vec<u8> fails { AuthError } {
         .Null, // 4: reply-to
         resp.correlation_id.clone(), // 5: correlation-id
     ])
-    let app_props = servicebus_blood.amqp_codec.AmqpValue.Map([
+    let app_props = serviceblood.amqp_codec.AmqpValue.Map([
         .String("status-code"),
         .Int(resp.status_code),
         .String("status-description"),
         .String(resp.status_description.clone()),
     ])
-    let sections: Vec<servicebus_blood.amqp_codec.MessageSection> = [
+    let sections: Vec<serviceblood.amqp_codec.MessageSection> = [
         .Properties(move props),
         .ApplicationProperties(move app_props),
     ]
     try {
-        servicebus_blood.amqp_codec.encode_message(sections)?
+        serviceblood.amqp_codec.encode_message(sections)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -919,7 +919,7 @@ pub fn encode_cbs_response(resp: CbsResponse) -> Vec<u8> fails { AuthError } {
 /// encodes the CBS response for a `$cbs` request message.
 pub fn handle_cbs_message(
     message_bytes: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
+    limits: serviceblood.amqp_codec.DecodeLimits,
     mechanism: str,
     mut diagnostics: Vec<DiagnosticEvent>,
     mut authorizations: Vec<CbsAuthorization>,
@@ -981,9 +981,9 @@ pub struct Attach {
 @derive(Copy, Eq)
 pub struct Flow {
     pub next_incoming_id: Option<u32> = .None,
-    pub incoming_window: u32 = servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+    pub incoming_window: u32 = serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
     pub next_outgoing_id: u32 = 0,
-    pub outgoing_window: u32 = servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+    pub outgoing_window: u32 = serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
     pub handle: Option<u32> = .None,
     pub delivery_count: Option<u32> = .None,
     pub link_credit: Option<u32> = .None,
@@ -1015,39 +1015,39 @@ pub struct Disposition {
 pub struct Detach {
     pub handle: u32,
     pub closed: bool = false,
-    pub error: Option<servicebus_blood.amqp_transport.AmqpErrorCondition> = .None,
+    pub error: Option<serviceblood.amqp_transport.AmqpErrorCondition> = .None,
 }
 
-fn encode_terminus(descriptor: u64, address: Option<str>) -> servicebus_blood.amqp_codec.AmqpValue {
+fn encode_terminus(descriptor: u64, address: Option<str>) -> serviceblood.amqp_codec.AmqpValue {
     match address {
         .Some(addr) => .Described(.ULong(descriptor), .List([.String(addr.clone())])),
         .None => .Null,
     }
 }
 
-fn opt_u8_val(v: Option<u8>) -> servicebus_blood.amqp_codec.AmqpValue {
+fn opt_u8_val(v: Option<u8>) -> serviceblood.amqp_codec.AmqpValue {
     match v {
         .Some(n) => .UByte(n),
         .None => .Null,
     }
 }
 
-fn opt_u32_val(v: Option<u32>) -> servicebus_blood.amqp_codec.AmqpValue {
+fn opt_u32_val(v: Option<u32>) -> serviceblood.amqp_codec.AmqpValue {
     match v {
         .Some(n) => .UInt(n),
         .None => .Null,
     }
 }
 
-fn opt_bool_val(v: Option<bool>) -> servicebus_blood.amqp_codec.AmqpValue {
+fn opt_bool_val(v: Option<bool>) -> serviceblood.amqp_codec.AmqpValue {
     match v {
         .Some(b) => .Bool(b),
         .None => .Null,
     }
 }
 
-pub fn encode_attach(attach: Attach) -> servicebus_blood.amqp_codec.AmqpValue {
-    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+pub fn encode_attach(attach: Attach) -> serviceblood.amqp_codec.AmqpValue {
+    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
         .String(attach.name.clone()),
         .UInt(attach.handle),
         .Bool(attach.role),
@@ -1062,8 +1062,8 @@ pub fn encode_attach(attach: Attach) -> servicebus_blood.amqp_codec.AmqpValue {
     .Described(.ULong(DESC_ATTACH), .List(move fields))
 }
 
-pub fn encode_flow(flow: Flow) -> servicebus_blood.amqp_codec.AmqpValue {
-    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+pub fn encode_flow(flow: Flow) -> serviceblood.amqp_codec.AmqpValue {
+    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
         opt_u32_val(flow.next_incoming_id),
         .UInt(flow.incoming_window),
         .UInt(flow.next_outgoing_id),
@@ -1075,12 +1075,12 @@ pub fn encode_flow(flow: Flow) -> servicebus_blood.amqp_codec.AmqpValue {
     .Described(.ULong(DESC_FLOW), .List(move fields))
 }
 
-pub fn encode_transfer(xfer: Transfer) -> servicebus_blood.amqp_codec.AmqpValue {
-    let tag_val: servicebus_blood.amqp_codec.AmqpValue = match xfer.delivery_tag {
+pub fn encode_transfer(xfer: Transfer) -> serviceblood.amqp_codec.AmqpValue {
+    let tag_val: serviceblood.amqp_codec.AmqpValue = match xfer.delivery_tag {
         .Some(tag) => .Binary(tag.clone()),
         .None => .Null,
     }
-    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
         .UInt(xfer.handle),
         opt_u32_val(xfer.delivery_id),
         move tag_val,
@@ -1091,13 +1091,13 @@ pub fn encode_transfer(xfer: Transfer) -> servicebus_blood.amqp_codec.AmqpValue 
     .Described(.ULong(DESC_TRANSFER), .List(move fields))
 }
 
-pub fn encode_disposition(disp: Disposition) -> servicebus_blood.amqp_codec.AmqpValue {
-    let state_val: servicebus_blood.amqp_codec.AmqpValue = if disp.accepted {
+pub fn encode_disposition(disp: Disposition) -> serviceblood.amqp_codec.AmqpValue {
+    let state_val: serviceblood.amqp_codec.AmqpValue = if disp.accepted {
         .Described(.ULong(DESC_ACCEPTED), .List([]))
     } else {
         .Null
     }
-    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [
+    let fields: Vec<serviceblood.amqp_codec.AmqpValue> = [
         .Bool(disp.role),
         .UInt(disp.first),
         opt_u32_val(disp.last),
@@ -1107,26 +1107,26 @@ pub fn encode_disposition(disp: Disposition) -> servicebus_blood.amqp_codec.Amqp
     .Described(.ULong(DESC_DISPOSITION), .List(move fields))
 }
 
-pub fn encode_detach(detach: Detach) -> servicebus_blood.amqp_codec.AmqpValue {
-    let fields = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+pub fn encode_detach(detach: Detach) -> serviceblood.amqp_codec.AmqpValue {
+    let fields = Vec.new<serviceblood.amqp_codec.AmqpValue>()
     fields.push(.UInt(detach.handle))
     fields.push(.Bool(detach.closed))
     match detach.error {
-        .Some(err) => fields.push(servicebus_blood.amqp_transport.encode_error_condition(err)),
+        .Some(err) => fields.push(serviceblood.amqp_transport.encode_error_condition(err)),
         .None => {},
     }
     .Described(.ULong(DESC_DETACH), .List(move fields))
 }
 
-pub fn encode_link_frame(channel: u16, perf: servicebus_blood.amqp_codec.AmqpValue, payload: [u8]) -> Vec<u8> fails { AuthError } {
+pub fn encode_link_frame(channel: u16, perf: serviceblood.amqp_codec.AmqpValue, payload: [u8]) -> Vec<u8> fails { AuthError } {
     try {
-        servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, payload)?
+        serviceblood.amqp_transport.encode_amqp_performative(channel, perf, payload)?
     } catch {
         err => { fail .Frame(err) },
     }
 }
 
-fn decode_terminus_address(val: servicebus_blood.amqp_codec.AmqpValue, expected_desc: u64, expected_sym: str) -> Option<str> fails { AuthError } {
+fn decode_terminus_address(val: serviceblood.amqp_codec.AmqpValue, expected_desc: u64, expected_sym: str) -> Option<str> fails { AuthError } {
     match val {
         .Null => .None,
         .Described(desc, body) => {
@@ -1148,7 +1148,7 @@ fn decode_terminus_address(val: servicebus_blood.amqp_codec.AmqpValue, expected_
     }
 }
 
-fn decode_opt_u8(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<u8> fails { AuthError } {
+fn decode_opt_u8(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<u8> fails { AuthError } {
     if idx >= fields.len() { return .None }
     match fields[idx] {
         .Null => .None,
@@ -1157,7 +1157,7 @@ fn decode_opt_u8(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> O
     }
 }
 
-fn decode_opt_u32(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<u32> fails { AuthError } {
+fn decode_opt_u32(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<u32> fails { AuthError } {
     if idx >= fields.len() { return .None }
     match fields[idx] {
         .Null => .None,
@@ -1166,7 +1166,7 @@ fn decode_opt_u32(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> 
     }
 }
 
-fn decode_opt_bool(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<bool> fails { AuthError } {
+fn decode_opt_bool(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<bool> fails { AuthError } {
     if idx >= fields.len() { return .None }
     match fields[idx] {
         .Null => .None,
@@ -1175,7 +1175,7 @@ fn decode_opt_bool(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) ->
     }
 }
 
-fn decode_opt_binary(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<Vec<u8>> fails { AuthError } {
+fn decode_opt_binary(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<Vec<u8>> fails { AuthError } {
     if idx >= fields.len() { return .None }
     match fields[idx] {
         .Null => .None,
@@ -1184,7 +1184,7 @@ fn decode_opt_binary(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) 
     }
 }
 
-fn decode_opt_error(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Option<servicebus_blood.amqp_transport.AmqpErrorCondition> fails { AuthError } {
+fn decode_opt_error(fields: [serviceblood.amqp_codec.AmqpValue], idx: u64) -> Option<serviceblood.amqp_transport.AmqpErrorCondition> fails { AuthError } {
     if idx >= fields.len() { return .None }
     match fields[idx] {
         .Null => .None,
@@ -1210,13 +1210,13 @@ fn decode_opt_error(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -
             } else {
                 .None
             }
-            .Some(servicebus_blood.amqp_transport.AmqpErrorCondition { condition, description })
+            .Some(serviceblood.amqp_transport.AmqpErrorCondition { condition, description })
         },
         _ => { fail .InvalidLinkFrame },
     }
 }
 
-pub fn decode_attach(value: servicebus_blood.amqp_codec.AmqpValue) -> Attach fails { AuthError } {
+pub fn decode_attach(value: serviceblood.amqp_codec.AmqpValue) -> Attach fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
     if fields.len() < 3 { fail .InvalidLinkFrame }
     let name = match fields[0] {
@@ -1256,7 +1256,7 @@ pub fn decode_attach(value: servicebus_blood.amqp_codec.AmqpValue) -> Attach fai
     }
 }
 
-pub fn decode_flow(value: servicebus_blood.amqp_codec.AmqpValue) -> Flow fails { AuthError } {
+pub fn decode_flow(value: serviceblood.amqp_codec.AmqpValue) -> Flow fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
     if fields.len() < 4 { fail .InvalidLinkFrame }
     let next_incoming_id = decode_opt_u32(fields, 0)?
@@ -1286,7 +1286,7 @@ pub fn decode_flow(value: servicebus_blood.amqp_codec.AmqpValue) -> Flow fails {
     }
 }
 
-pub fn decode_transfer(value: servicebus_blood.amqp_codec.AmqpValue) -> Transfer fails { AuthError } {
+pub fn decode_transfer(value: serviceblood.amqp_codec.AmqpValue) -> Transfer fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
     if fields.is_empty() { fail .InvalidLinkFrame }
     let handle = match fields[0] {
@@ -1303,7 +1303,7 @@ pub fn decode_transfer(value: servicebus_blood.amqp_codec.AmqpValue) -> Transfer
     }
 }
 
-pub fn decode_disposition(value: servicebus_blood.amqp_codec.AmqpValue) -> Disposition fails { AuthError } {
+pub fn decode_disposition(value: serviceblood.amqp_codec.AmqpValue) -> Disposition fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
     if fields.len() < 2 { fail .InvalidLinkFrame }
     let role = match fields[0] {
@@ -1331,7 +1331,7 @@ pub fn decode_disposition(value: servicebus_blood.amqp_codec.AmqpValue) -> Dispo
     Disposition { role, first, last, settled, accepted }
 }
 
-pub fn decode_detach(value: servicebus_blood.amqp_codec.AmqpValue) -> Detach fails { AuthError } {
+pub fn decode_detach(value: serviceblood.amqp_codec.AmqpValue) -> Detach fails { AuthError } {
     let .List(fields) = value else { fail .InvalidLinkFrame }
     if fields.is_empty() { fail .InvalidLinkFrame }
     let handle = match fields[0] {
@@ -1376,7 +1376,7 @@ pub fn build_unknown_entity_rejection(
     let detach = Detach {
         handle: local_handle,
         closed: true,
-        error: .Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+        error: .Some(serviceblood.amqp_transport.AmqpErrorCondition {
             condition: ERR_NOT_FOUND,
             description: .Some(ERR_NOT_FOUND_DESC),
         }),
@@ -1403,7 +1403,7 @@ pub enum HandshakePhase {
 
 /// Configuration for `HandshakeState` and the loopback handshake server.
 pub struct HandshakeConfig {
-    pub connection: servicebus_blood.amqp_transport.ConnectionConfig,
+    pub connection: serviceblood.amqp_transport.ConnectionConfig,
     pub queues: Vec<str>,
     pub max_links: u32 = 64,
     /// Delegate queue links to a separate link engine.
@@ -1434,7 +1434,7 @@ pub enum HandshakeAction {
     None,
     Send(Vec<u8>),
     CloseWith(Vec<u8>),
-    UnhandledPerformative { channel: u16, performative: servicebus_blood.amqp_transport.Performative },
+    UnhandledPerformative { channel: u16, performative: serviceblood.amqp_transport.Performative },
 }
 
 /// Summary captured when a handshake connection finishes (safe for test assertions).
@@ -1452,7 +1452,7 @@ pub struct HandshakeState {
     pub config: HandshakeConfig,
     pub phase: HandshakePhase,
     pub sasl: SaslState,
-    pub conn: servicebus_blood.amqp_transport.ConnectionState,
+    pub conn: serviceblood.amqp_transport.ConnectionState,
     pub links: Map<u64, LinkEntry>,
     pub next_local_handle: u32,
     pub next_delivery_id: u32,
@@ -1486,7 +1486,7 @@ pub fn HandshakeState.release_channel(mut state: HandshakeState, channel: u16) {
 
 pub fn HandshakeState.new(config: HandshakeConfig) -> HandshakeState fails { AuthError } {
     let conn = try {
-        servicebus_blood.amqp_transport.ConnectionState.new(config.connection)?
+        serviceblood.amqp_transport.ConnectionState.new(config.connection)?
     } catch {
         err => { fail .Frame(err) },
     }
@@ -1517,7 +1517,7 @@ fn drain_sasl_diagnostics(mut state: HandshakeState) {
 /// Processes a protocol header in either the SASL stage or post-SASL AMQP stage.
 pub fn HandshakeState.handle_protocol_header(
     mut state: HandshakeState,
-    header: servicebus_blood.amqp_transport.ProtocolHeader,
+    header: serviceblood.amqp_transport.ProtocolHeader,
 ) -> HandshakeAction fails { AuthError } {
     if state.phase == .AwaitSaslHeader {
         let action = state.sasl.handle_protocol_header(header)?
@@ -1686,9 +1686,9 @@ fn HandshakeState.handle_attach(
     if attach.role == ROLE_SENDER {
         let flow = Flow {
             next_incoming_id: .Some(0),
-            incoming_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+            incoming_window: serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
             next_outgoing_id: state.next_delivery_id,
-            outgoing_window: servicebus_blood.amqp_transport.DEFAULT_SESSION_WINDOW,
+            outgoing_window: serviceblood.amqp_transport.DEFAULT_SESSION_WINDOW,
             handle: .Some(local_handle),
             delivery_count: .Some(0),
             link_credit: .Some(DEFAULT_LINK_CREDIT),
@@ -1727,7 +1727,7 @@ fn HandshakeState.handle_attach(
     .Send(std.bytes.Bytes.into_vec(move out))
 }
 
-fn is_cbs_attach_value(value: servicebus_blood.amqp_codec.AmqpValue) -> bool {
+fn is_cbs_attach_value(value: serviceblood.amqp_codec.AmqpValue) -> bool {
     let .List(fields) = value else { return false }
     if fields.len() < 3 { return false }
     let .Bool(role) = fields[2] else { return false }
@@ -1760,7 +1760,7 @@ fn HandshakeState.handle_link_performative(
     mut state: HandshakeState,
     channel: u16,
     descriptor: u64,
-    move value: servicebus_blood.amqp_codec.AmqpValue,
+    move value: serviceblood.amqp_codec.AmqpValue,
     move payload: Vec<u8>,
 ) -> HandshakeAction fails { AuthError } {
     if state.config.queue_passthrough {
@@ -1830,9 +1830,9 @@ fn HandshakeState.handle_link_performative(
         }
         if entry.entity is .Cbs && entry.server_role == ROLE_RECEIVER {
             let mech = state.active_mechanism()
-            let limits = servicebus_blood.amqp_codec.DecodeLimits {
+            let limits = serviceblood.amqp_codec.DecodeLimits {
                 max_bytes: state.conn.negotiated_max_frame_size.to_u64(),
-                ..servicebus_blood.amqp_codec.DecodeLimits {}
+                ..serviceblood.amqp_codec.DecodeLimits {}
             }
             let (_resp, resp_bytes) = handle_cbs_message(
                 payload,
@@ -1913,12 +1913,12 @@ fn HandshakeState.handle_link_performative(
 /// Processes a decoded frame in the current handshake phase.
 pub fn HandshakeState.handle_frame(
     mut state: HandshakeState,
-    move frame: servicebus_blood.amqp_transport.Frame,
+    move frame: serviceblood.amqp_transport.Frame,
 ) -> HandshakeAction fails { AuthError } {
     if state.phase == .AwaitSaslInit {
-        let limits = servicebus_blood.amqp_codec.DecodeLimits {
+        let limits = serviceblood.amqp_codec.DecodeLimits {
             max_bytes: state.config.connection.max_frame_size.to_u64(),
-            ..servicebus_blood.amqp_codec.DecodeLimits {}
+            ..serviceblood.amqp_codec.DecodeLimits {}
         }
         let action = state.sasl.handle_frame(frame, limits)?
         drain_sasl_diagnostics(mut state)
@@ -2012,10 +2012,10 @@ pub fn serve_handshake_connection(
     }
     let ok = true
     let res = try {
-        let sasl_hdr_reader = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
-        let amqp_hdr_reader = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
+        let sasl_hdr_reader = serviceblood.amqp_transport.ProtocolHeaderReader.new()
+        let amqp_hdr_reader = serviceblood.amqp_transport.ProtocolHeaderReader.new()
         let decoder = try {
-            servicebus_blood.amqp_transport.FrameDecoder.new(config.connection.max_frame_size)?
+            serviceblood.amqp_transport.FrameDecoder.new(config.connection.max_frame_size)?
         } catch {
             err => { fail AuthError.Frame(err) },
         }
@@ -2159,14 +2159,14 @@ fn test_recv_exact(
 
 fn test_recv_one_frame(
     fd: std.os.Fd,
-    mut decoder: servicebus_blood.amqp_transport.FrameDecoder,
-) -> servicebus_blood.amqp_transport.Frame needs { std.sys.Net } fails { std.sys.IoError, AuthError } {
+    mut decoder: serviceblood.amqp_transport.FrameDecoder,
+) -> serviceblood.amqp_transport.Frame needs { std.sys.Net } fails { std.sys.IoError, AuthError } {
     let tmp = std.bytes.Bytes.with_capacity(1024)
     while true {
         let need = if decoder.is_mid_frame() {
             1u64
         } else {
-            servicebus_blood.amqp_transport.FRAME_HEADER_LEN
+            serviceblood.amqp_transport.FRAME_HEADER_LEN
         }
         tmp.clear()
         let n = std.sys.Net.recv_upto(fd, mut tmp, need)?
@@ -2185,10 +2185,10 @@ fn test_recv_one_frame(
 
 fn test_decode_amqp_frame(
     body: [u8],
-    limits: servicebus_blood.amqp_codec.DecodeLimits,
-) -> (u64, servicebus_blood.amqp_codec.AmqpValue, Vec<u8>) fails { AuthError } {
+    limits: serviceblood.amqp_codec.DecodeLimits,
+) -> (u64, serviceblood.amqp_codec.AmqpValue, Vec<u8>) fails { AuthError } {
     let (val, payload) = try {
-        servicebus_blood.amqp_transport.decode_amqp_performative(body, limits)?
+        serviceblood.amqp_transport.decode_amqp_performative(body, limits)?
     } catch {
         err => { fail .Frame(err) },
     }
@@ -2201,25 +2201,25 @@ fn test_decode_amqp_frame(
 }
 
 fn test_build_cbs_put_token(
-    message_id: servicebus_blood.amqp_codec.AmqpValue,
+    message_id: serviceblood.amqp_codec.AmqpValue,
     reply_to: Option<str>,
     operation: Option<str>,
     token_type: Option<str>,
     name: Option<str>,
     token_body: str,
 ) -> Vec<u8> fails { AuthError } {
-    let reply_val: servicebus_blood.amqp_codec.AmqpValue = match reply_to {
+    let reply_val: serviceblood.amqp_codec.AmqpValue = match reply_to {
         .Some(r) => .String(r.clone()),
         .None => .Null,
     }
-    let props = servicebus_blood.amqp_codec.AmqpValue.List([
+    let props = serviceblood.amqp_codec.AmqpValue.List([
         message_id.clone(),
         .Null,
         .String(CBS_ADDRESS),
         .Null,
         move reply_val,
     ])
-    let map_entries = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+    let map_entries = Vec.new<serviceblood.amqp_codec.AmqpValue>()
     match operation {
         .Some(op) => {
             map_entries.push(.String("operation"))
@@ -2241,13 +2241,13 @@ fn test_build_cbs_put_token(
         },
         .None => {},
     }
-    let sections: Vec<servicebus_blood.amqp_codec.MessageSection> = [
+    let sections: Vec<serviceblood.amqp_codec.MessageSection> = [
         .Properties(move props),
         .ApplicationProperties(.Map(move map_entries)),
         .AmqpValue(.String(token_body.clone())),
     ]
     try {
-        servicebus_blood.amqp_codec.encode_message(sections)?
+        serviceblood.amqp_codec.encode_message(sections)?
     } catch {
         err => { fail .Codec(err) },
     }
@@ -2269,7 +2269,7 @@ fn test_connect_ephemeral(port: u16) -> std.os.Fd needs { std.sys.Net } fails { 
 
 fn test_handshake_config() -> HandshakeConfig {
     HandshakeConfig {
-        connection: servicebus_blood.amqp_transport.ConnectionConfig {
+        connection: serviceblood.amqp_transport.ConnectionConfig {
             container_id: "broker-auth-test",
             max_frame_size: 4096,
             channel_max: 16,
@@ -2356,7 +2356,7 @@ test "queue passthrough keeps CBS and queue links on the same session separate" 
 }
 
 test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
-    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    let limits = serviceblood.amqp_codec.DecodeLimits {}
 
     // sasl-mechanisms([Symbol("MSSBCBS"), Symbol("ANONYMOUS")])
     // 0x00 0x53 0x40 (described ulong 0x40)
@@ -2375,10 +2375,10 @@ test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
         mechanisms: [SASL_MECH_MSSBCBS, SASL_MECH_ANONYMOUS],
     })
     let mechs_frame_bytes = encode_sasl_frame(mechs_perf)?
-    let dec = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let mechs_frames = dec.feed(mechs_frame_bytes)?
     assert mechs_frames.len() == 1
-    assert mechs_frames[0].frame_type == servicebus_blood.amqp_transport.FRAME_TYPE_SASL
+    assert mechs_frames[0].frame_type == serviceblood.amqp_transport.FRAME_TYPE_SASL
     assert mechs_frames[0].channel == 0
     assert mechs_frames[0].body == expected_mechs_body
     assert decode_sasl_frame(mechs_frames[0].clone(), limits)? == mechs_perf
@@ -2400,9 +2400,9 @@ test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
         hostname: .Some("localhost"),
     })
     let init_bytes = encode_sasl_frame(init_perf)?
-    let dec2 = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec2 = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let init_frames = dec2.feed(init_bytes)?
-    assert init_frames[0].frame_type == servicebus_blood.amqp_transport.FRAME_TYPE_SASL
+    assert init_frames[0].frame_type == serviceblood.amqp_transport.FRAME_TYPE_SASL
     assert init_frames[0].channel == 0
     assert decode_sasl_frame(init_frames[0].clone(), limits)? == init_perf
 
@@ -2412,7 +2412,7 @@ test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
         additional_data: .None,
     })
     let ok_bytes = encode_sasl_frame(ok_outcome)?
-    let dec3 = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec3 = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let ok_frames = dec3.feed(ok_bytes)?
     assert ok_frames[0].body == [0x00u8, 0x53, 0x44, 0xc0, 0x03, 0x01, 0x50, 0x00]
     assert decode_sasl_frame(ok_frames[0].clone(), limits)? == ok_outcome
@@ -2423,7 +2423,7 @@ test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
         additional_data: .None,
     })
     let fail_bytes = encode_sasl_frame(fail_outcome)?
-    let dec4 = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec4 = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let fail_frames = dec4.feed(fail_bytes)?
     assert fail_frames[0].body == [0x00u8, 0x53, 0x44, 0xc0, 0x03, 0x01, 0x50, 0x01]
     assert decode_sasl_frame(fail_frames[0].clone(), limits)? == fail_outcome
@@ -2431,15 +2431,15 @@ test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
     // Invalid outcome code rejected
     assert (try encode_sasl_outcome(SaslOutcome { code: 5, additional_data: .None })) is .Err(.InvalidSaslCode)
     // Wrong frame type / non-zero channel rejected
-    let bad_type = servicebus_blood.amqp_transport.Frame {
-        frame_type: servicebus_blood.amqp_transport.FRAME_TYPE_AMQP,
+    let bad_type = serviceblood.amqp_transport.Frame {
+        frame_type: serviceblood.amqp_transport.FRAME_TYPE_AMQP,
         channel: 0,
         extended_header: [],
         body: ok_frames[0].body.clone(),
     }
     assert (try decode_sasl_frame(bad_type, limits)) is .Err(.InvalidFrameType)
-    let bad_chan = servicebus_blood.amqp_transport.Frame {
-        frame_type: servicebus_blood.amqp_transport.FRAME_TYPE_SASL,
+    let bad_chan = serviceblood.amqp_transport.Frame {
+        frame_type: serviceblood.amqp_transport.FRAME_TYPE_SASL,
         channel: 1,
         extended_header: [],
         body: ok_frames[0].body.clone(),
@@ -2476,7 +2476,7 @@ test "entity addressing resolves CBS, configured queues, and rejects unknowns" {
 }
 
 test "CBS put-token request and response handling" {
-    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    let limits = serviceblood.amqp_codec.DecodeLimits {}
     let diags = Vec.new<DiagnosticEvent>()
     let auths = Vec.new<CbsAuthorization>()
 
@@ -2505,7 +2505,7 @@ test "CBS put-token request and response handling" {
     assert auths[0].mechanism == SASL_MECH_MSSBCBS
     assert auths[0].status_code == 202
 
-    let decoded_sections = servicebus_blood.amqp_codec.decode_message(move resp_bytes, limits)?
+    let decoded_sections = serviceblood.amqp_codec.decode_message(move resp_bytes, limits)?
     assert decoded_sections.len() == 2
     let .Properties(.List(pfields)) = decoded_sections[0] else { assert false; return }
     assert pfields[2] == .String("cbs-reply-link")
@@ -2576,7 +2576,7 @@ test "CBS put-token request and response handling" {
 }
 
 test "secret redaction prevents SAS tokens and initial_response from appearing in diagnostics" {
-    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    let limits = serviceblood.amqp_codec.DecodeLimits {}
     let secret_sig = "SUPER_SECRET_SIG_999"
     let secret_key = "RootManageSharedAccessKey"
     let secret_token = "SharedAccessSignature sr=http%3A%2F%2F127.0.0.1%2Forders&sig=SUPER_SECRET_SIG_999&se=9999&skn=RootManageSharedAccessKey"
@@ -2591,7 +2591,7 @@ test "secret redaction prevents SAS tokens and initial_response from appearing i
         initial_response: .Some(secret_init_bytes),
         hostname: .Some("127.0.0.1"),
     }))?
-    let dec = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let init_frames = dec.feed(init_bytes)?
     let sasl_out = hs.handle_frame(init_frames[0].clone())?
     assert sasl_out is .Send(_)
@@ -2622,7 +2622,7 @@ test "secret redaction prevents SAS tokens and initial_response from appearing i
         initial_response: .Some(std.bytes.of_str(secret_token)),
         hostname: .None,
     }))?
-    let dec_h = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+    let dec_h = serviceblood.amqp_transport.FrameDecoder.new(4096)?
     let hostile_frames = dec_h.feed(hostile_init_bytes)?
     assert bad_mech_state.handle_frame(hostile_frames[0].clone(), limits)? is .CloseWith(_)
     for ev in move bad_mech_state.diagnostics {
@@ -2687,7 +2687,7 @@ fn test_send_listener(
 
 test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unknown entity rejection" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live } {
-        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+        let limits = serviceblood.amqp_codec.DecodeLimits {}
         let secret_sig = "LIVE_SECRET_SIG_123"
         let secret_token = "SharedAccessSignature sr=http%3A%2F%2F127.0.0.1%2Forders&sig=LIVE_SECRET_SIG_123&se=9999&skn=DummyKey"
         let secret_init = "LIVE_SECRET_INIT_ABC"
@@ -2714,12 +2714,12 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
             let client_res: Option<()> = try {
                 let cli = test_connect_ephemeral(port)?
                 defer std.sys.Net.close_quiet(move cli)
-                let dec = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+                let dec = serviceblood.amqp_transport.FrameDecoder.new(4096)?
 
                 // 1. SASL header -> echoed header + sasl-mechanisms
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_protocol_header(.Sasl))?
-                assert servicebus_blood.amqp_transport.parse_protocol_header(
-                    test_recv_exact(cli, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?,
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_protocol_header(.Sasl))?
+                assert serviceblood.amqp_transport.parse_protocol_header(
+                    test_recv_exact(cli, serviceblood.amqp_transport.PROTOCOL_HEADER_LEN)?,
                 )? == .Sasl
                 let mechs_frame = test_recv_one_frame(cli, mut dec)?
                 let .Mechanisms(mechs) = decode_sasl_frame(mechs_frame, limits)? else {
@@ -2740,27 +2740,27 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 assert outcome.code == SASL_CODE_OK
 
                 // 3. AMQP header -> Open -> Begin
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_protocol_header(.Amqp))?
-                assert servicebus_blood.amqp_transport.parse_protocol_header(
-                    test_recv_exact(cli, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?,
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_protocol_header(.Amqp))?
+                assert serviceblood.amqp_transport.parse_protocol_header(
+                    test_recv_exact(cli, serviceblood.amqp_transport.PROTOCOL_HEADER_LEN)?,
                 )? == .Amqp
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_performative(0, .Open(servicebus_blood.amqp_transport.Open {
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_performative(0, .Open(serviceblood.amqp_transport.Open {
                     container_id: "dotnet-sim-client",
                     max_frame_size: 4096,
                     channel_max: 16,
                 }))?)?
                 let open_reply = test_recv_one_frame(cli, mut dec)?
-                assert servicebus_blood.amqp_transport.decode_performative(open_reply.body, limits)? is .Open(_)
+                assert serviceblood.amqp_transport.decode_performative(open_reply.body, limits)? is .Open(_)
 
                 let ch: u16 = 2
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_performative(ch, .Begin(servicebus_blood.amqp_transport.Begin {
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_performative(ch, .Begin(serviceblood.amqp_transport.Begin {
                     next_outgoing_id: 1,
                     incoming_window: 100,
                     outgoing_window: 100,
                 }))?)?
                 let begin_reply = test_recv_one_frame(cli, mut dec)?
                 assert begin_reply.channel == ch
-                assert servicebus_blood.amqp_transport.decode_performative(begin_reply.body, limits)? is .Begin(_)
+                assert serviceblood.amqp_transport.decode_performative(begin_reply.body, limits)? is .Begin(_)
 
                 // 4. Attach $cbs sender (handle 0) -> Attach + Flow
                 std.sys.Net.send(cli, encode_link_frame(ch, encode_attach(Attach {
@@ -2835,7 +2835,7 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 assert dx == DESC_TRANSFER
                 let cbs_xfer = decode_transfer(vx)?
                 assert cbs_xfer.handle == rx_a.handle
-                let resp_sections = servicebus_blood.amqp_codec.decode_message(move cbs_resp_payload, limits)?
+                let resp_sections = serviceblood.amqp_codec.decode_message(move cbs_resp_payload, limits)?
                 let .Properties(.List(rp)) = resp_sections[0] else { assert false; return }
                 assert rp[2] == .String("cbs-rx-reply")
                 assert rp[5] == .String("put-token-1")
@@ -2910,13 +2910,13 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 let (ddor, _, _) = test_decode_amqp_frame(d_or.body, limits)?
                 assert ddor == DESC_DETACH
 
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_performative(ch, .End(servicebus_blood.amqp_transport.End {}))?)?
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_performative(ch, .End(serviceblood.amqp_transport.End {}))?)?
                 let end_reply = test_recv_one_frame(cli, mut dec)?
-                assert servicebus_blood.amqp_transport.decode_performative(end_reply.body, limits)? is .End(_)
+                assert serviceblood.amqp_transport.decode_performative(end_reply.body, limits)? is .End(_)
 
-                std.sys.Net.send(cli, servicebus_blood.amqp_transport.encode_performative(0, .Close(servicebus_blood.amqp_transport.Close {}))?)?
+                std.sys.Net.send(cli, serviceblood.amqp_transport.encode_performative(0, .Close(serviceblood.amqp_transport.Close {}))?)?
                 let close_reply = test_recv_one_frame(cli, mut dec)?
-                assert servicebus_blood.amqp_transport.decode_performative(close_reply.body, limits)? is .Close(_)
+                assert serviceblood.amqp_transport.decode_performative(close_reply.body, limits)? is .Close(_)
                 client_ok = true
             }
             let summary = std.tasks.Task.join_ok(move server_task)
@@ -2934,7 +2934,7 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
 
 test "loopback handshake allows ANONYMOUS and rejects unsupported PLAIN mechanism" {
     provide { std.tasks.PoolTasks, std.sys.Net.Live } {
-        let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+        let limits = serviceblood.amqp_codec.DecodeLimits {}
         let cfg = test_handshake_config()
 
         // Case A: ANONYMOUS succeeds and opens orders link
@@ -2958,10 +2958,10 @@ test "loopback handshake allows ANONYMOUS and rejects unsupported PLAIN mechanis
             let c1_res: Option<()> = try {
                 let c1 = test_connect_ephemeral(p1)?
                 defer std.sys.Net.close_quiet(move c1)
-                let d1 = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+                let d1 = serviceblood.amqp_transport.FrameDecoder.new(4096)?
 
-                std.sys.Net.send(c1, servicebus_blood.amqp_transport.encode_protocol_header(.Sasl))?
-                assert servicebus_blood.amqp_transport.parse_protocol_header(test_recv_exact(c1, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Sasl
+                std.sys.Net.send(c1, serviceblood.amqp_transport.encode_protocol_header(.Sasl))?
+                assert serviceblood.amqp_transport.parse_protocol_header(test_recv_exact(c1, serviceblood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Sasl
                 let _ = test_recv_one_frame(c1, mut d1)?
 
                 std.sys.Net.send(c1, encode_sasl_frame(.Init(SaslInit {
@@ -2973,11 +2973,11 @@ test "loopback handshake allows ANONYMOUS and rejects unsupported PLAIN mechanis
                 let .Outcome(out1) = decode_sasl_frame(o1, limits)? else { assert false; return }
                 assert out1.code == SASL_CODE_OK
 
-                std.sys.Net.send(c1, servicebus_blood.amqp_transport.encode_protocol_header(.Amqp))?
-                assert servicebus_blood.amqp_transport.parse_protocol_header(test_recv_exact(c1, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Amqp
-                std.sys.Net.send(c1, servicebus_blood.amqp_transport.encode_performative(0, .Open(servicebus_blood.amqp_transport.Open { container_id: "anon-cli" }))?)?
+                std.sys.Net.send(c1, serviceblood.amqp_transport.encode_protocol_header(.Amqp))?
+                assert serviceblood.amqp_transport.parse_protocol_header(test_recv_exact(c1, serviceblood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Amqp
+                std.sys.Net.send(c1, serviceblood.amqp_transport.encode_performative(0, .Open(serviceblood.amqp_transport.Open { container_id: "anon-cli" }))?)?
                 let _ = test_recv_one_frame(c1, mut d1)?
-                std.sys.Net.send(c1, servicebus_blood.amqp_transport.encode_performative(0, .Close(servicebus_blood.amqp_transport.Close {}))?)?
+                std.sys.Net.send(c1, serviceblood.amqp_transport.encode_performative(0, .Close(serviceblood.amqp_transport.Close {}))?)?
                 let _ = test_recv_one_frame(c1, mut d1)?
                 c1_ok = true
             }
@@ -3010,10 +3010,10 @@ test "loopback handshake allows ANONYMOUS and rejects unsupported PLAIN mechanis
             let c2_res: Option<()> = try {
                 let c2 = test_connect_ephemeral(p2)?
                 defer std.sys.Net.close_quiet(move c2)
-                let d2 = servicebus_blood.amqp_transport.FrameDecoder.new(4096)?
+                let d2 = serviceblood.amqp_transport.FrameDecoder.new(4096)?
 
-                std.sys.Net.send(c2, servicebus_blood.amqp_transport.encode_protocol_header(.Sasl))?
-                assert servicebus_blood.amqp_transport.parse_protocol_header(test_recv_exact(c2, servicebus_blood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Sasl
+                std.sys.Net.send(c2, serviceblood.amqp_transport.encode_protocol_header(.Sasl))?
+                assert serviceblood.amqp_transport.parse_protocol_header(test_recv_exact(c2, serviceblood.amqp_transport.PROTOCOL_HEADER_LEN)?)? == .Sasl
                 let _ = test_recv_one_frame(c2, mut d2)?
 
                 std.sys.Net.send(c2, encode_sasl_frame(.Init(SaslInit {
