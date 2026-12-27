@@ -619,6 +619,8 @@ fn message_state_eq(a: MessageState, b: MessageState) -> bool {
     match (a, b) {
         (.Active, .Active) => true,
         (.Locked, .Locked) => true,
+        (.Deferred, .Deferred) => true,
+        (.Scheduled, .Scheduled) => true,
         (.DeadLettered, .DeadLettered) => true,
         (.Absent, .Absent) => true,
         _ => false,
