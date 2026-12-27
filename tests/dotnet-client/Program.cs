@@ -45,10 +45,14 @@ var redelivery = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(3), tok
 if (redelivery is not null) throw new Exception("A message was received after completion and lock expiry.");
 Console.WriteLine("PASS: binary body and message ID match; completed PeekLock delivery did not reappear after lock expiry.");
 
+// Retire the timed-out receive link before testing a new message: it can retain
+// unused AMQP credit, causing the SDK to release a delivery to the old receive.
+await receiver.CloseAsync(token);
+await using var secondReceiver = client.CreateReceiver(queue, new ServiceBusReceiverOptions { ReceiveMode = ServiceBusReceiveMode.PeekLock, PrefetchCount = 0 });
 var secondBody = new byte[] { 0xff, 0, 0x42, 0x80, 1 };
 var secondId = "issue-11-" + Guid.NewGuid().ToString("N");
 await sender.SendMessageAsync(new ServiceBusMessage(new BinaryData(secondBody)) { MessageId = secondId }, token);
-var firstDelivery = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(10), token)
+var firstDelivery = await secondReceiver.ReceiveMessageAsync(TimeSpan.FromSeconds(10), token)
     ?? throw new Exception("No message received for abandonment within 10 seconds.");
 void AssertDelivery(ServiceBusReceivedMessage message, int count)
 {
@@ -56,11 +60,11 @@ void AssertDelivery(ServiceBusReceivedMessage message, int count)
         throw new Exception($"Unexpected message ID, body, or delivery count (expected {count}, got {message.DeliveryCount}).");
 }
 AssertDelivery(firstDelivery, 1);
-await receiver.AbandonMessageAsync(firstDelivery, cancellationToken: token);
-var secondDelivery = await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(10), token)
+await secondReceiver.AbandonMessageAsync(firstDelivery, cancellationToken: token);
+var secondDelivery = await secondReceiver.ReceiveMessageAsync(TimeSpan.FromSeconds(10), token)
     ?? throw new Exception("Abandoned message was not redelivered within 10 seconds.");
 AssertDelivery(secondDelivery, 2);
-await receiver.CompleteMessageAsync(secondDelivery, token);
-if (await receiver.ReceiveMessageAsync(TimeSpan.FromSeconds(3), token) is not null)
+await secondReceiver.CompleteMessageAsync(secondDelivery, token);
+if (await secondReceiver.ReceiveMessageAsync(TimeSpan.FromSeconds(3), token) is not null)
     throw new Exception("A message appeared after completing the redelivery.");
 Console.WriteLine("PASS: abandoned binary message redelivered with delivery count 2 and did not reappear after completion.");

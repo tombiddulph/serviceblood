@@ -1406,6 +1406,8 @@ pub struct HandshakeConfig {
     pub connection: servicebus_blood.amqp_transport.ConnectionConfig,
     pub queues: Vec<str>,
     pub max_links: u32 = 64,
+    /// Delegate queue links to a separate link engine.
+    pub queue_passthrough: bool = false,
 }
 
 /// Active link tracked within a session during handshake and CBS exchange.
@@ -1460,6 +1462,22 @@ pub struct HandshakeState {
 
 fn link_key(channel: u16, remote_handle: u32) -> u64 {
     (channel.to_u64() << 32) | remote_handle.to_u64()
+}
+
+/// Drop CBS links belonging to an ended session before its channel is reused.
+pub fn HandshakeState.release_channel(mut state: HandshakeState, channel: u16) {
+    let keys = state.links.keys()
+    for key in keys {
+        if (key >> 32).to_u16() == channel {
+            let _ = state.links.remove(key)
+        }
+    }
+    if state.cbs_reply_channel == .Some(channel) {
+        state.cbs_reply_channel = .None
+        state.cbs_reply_handle = .None
+        state.cbs_reply_remote_handle = .None
+        state.pending_cbs_responses.clear()
+    }
 }
 
 pub fn HandshakeState.new(config: HandshakeConfig) -> HandshakeState fails { AuthError } {
@@ -1604,7 +1622,7 @@ fn HandshakeState.handle_attach(
     if state.next_local_handle >= state.config.max_links {
         fail .LinkLimit
     }
-    let local_handle = state.next_local_handle
+    let local_handle = if state.config.queue_passthrough { attach.handle } else { state.next_local_handle }
     state.next_local_handle = state.next_local_handle + 1
 
     let raw_addr = if attach.role == ROLE_SENDER {
@@ -1712,6 +1730,37 @@ fn HandshakeState.handle_link_performative(
     value: servicebus_blood.amqp_codec.AmqpValue,
     payload: Vec<u8>,
 ) -> HandshakeAction fails { AuthError } {
+    if state.config.queue_passthrough {
+        let pass = if descriptor == DESC_ATTACH {
+            let attach = decode_attach(value)?
+            let address = if attach.role == ROLE_SENDER {
+                attach.target_address ?? ""
+            } else {
+                attach.source_address ?? ""
+            }
+            resolve_entity(address, state.config.queues) is .Queue(_)
+        } else if descriptor == DESC_FLOW {
+            let flow = decode_flow(value)?
+            match flow.handle {
+                .Some(handle) => !state.links.contains(link_key(channel, handle)),
+                .None => true,
+            }
+        } else if descriptor == DESC_TRANSFER {
+            let transfer = decode_transfer(value)?
+            !state.links.contains(link_key(channel, transfer.handle))
+        } else if descriptor == DESC_DETACH {
+            let detach = decode_detach(value)?
+            !state.links.contains(link_key(channel, detach.handle))
+        } else {
+            true
+        }
+        if pass {
+            return .UnhandledPerformative {
+                channel,
+                performative: .Other { descriptor, value: value.clone(), payload: payload.clone() },
+            }
+        }
+    }
     if descriptor == DESC_ATTACH {
         let attach = decode_attach(value)?
         state.handle_attach(channel, attach)?
@@ -2239,6 +2288,34 @@ test "CBS responses wait for credit and consume it" {
     }) else { assert false; return }
     assert state.handle_link_performative(channel, DESC_FLOW, next_flow, [])? is .Send(_)
     assert state.pending_cbs_responses.is_empty()
+}
+
+test "queue passthrough keeps CBS and queue links on the same session separate" {
+    let cfg = HandshakeConfig { queue_passthrough: true, ..test_handshake_config() }
+    let state = HandshakeState.new(cfg)?
+    let channel: u16 = 3
+    let .Described(_, cbs) = encode_attach(Attach {
+        name: "cbs",
+        handle: 0,
+        role: ROLE_RECEIVER,
+        source_address: .Some("$$cbs"),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_ATTACH, cbs, [])? is .Send(_)
+    let .Described(_, orders) = encode_attach(Attach {
+        name: "orders",
+        handle: 1,
+        role: ROLE_RECEIVER,
+        source_address: .Some("orders"),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_ATTACH, orders, [])? is .UnhandledPerformative { .. }
+    let .Described(_, flow) = encode_flow(Flow {
+        incoming_window: 100,
+        next_outgoing_id: 0,
+        outgoing_window: 100,
+        handle: .Some(1),
+        link_credit: .Some(1),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_FLOW, flow, [])? is .UnhandledPerformative { .. }
 }
 
 test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {

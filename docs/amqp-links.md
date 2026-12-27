@@ -18,6 +18,7 @@ Each outgoing PeekLock delivery assigns a deterministic 16-byte `delivery-tag` m
 - `MessageAnnotations` (`0x72`):
   - `x-opt-locked-until`: AMQP `Timestamp` (Unix epoch milliseconds computed from `Clock.wall()` plus remaining monotonic lock duration).
   - `x-opt-sequence-number`: AMQP `Long` (`message.sequence_number`).
+  - `x-opt-enqueued-time`: AMQP `Timestamp` (Unix epoch milliseconds estimated from the enqueue time and current clocks).
 - `Properties` (`0x73`): emitted when `message_id` is `Some`, placing `message-id` at index `0`.
 - `Data` (`0x75`): exact binary payload bytes.
 
