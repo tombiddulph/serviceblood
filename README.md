@@ -4,6 +4,8 @@ Can a small broker written in [Blood](https://blood-lang.org/) handle a message 
 
 **Status: planning.** There is no runnable broker yet. This is an independent side project, separate from [ServiceBus Lite](https://github.com/tombiddulph/servicebus-lite) and unaffiliated with Microsoft.
 
+For the pinned compiler, setup and test instructions, see [Blood toolchain](docs/blood-toolchain.md).
+
 ## First demonstration
 
 1. Start the broker on loopback with an empty `orders` queue.
