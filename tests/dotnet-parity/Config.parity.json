@@ -1,0 +1,24 @@
+{
+  "UserConfig": {
+    "Namespaces": [{
+      "Name": "sbemulatorns",
+      "Queues": [
+        {"Name":"orders","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"ttl-drop","Properties":{"DefaultMessageTimeToLive":"PT2S","DeadLetteringOnMessageExpiration":false,"LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"ttl-dlq","Properties":{"DefaultMessageTimeToLive":"PT2S","DeadLetteringOnMessageExpiration":true,"LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"dedup-q","Properties":{"RequiresDuplicateDetection":true,"DuplicateDetectionHistoryTimeWindow":"PT10S","LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"forward-src","Properties":{"ForwardTo":"forward-dst","LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"forward-dst","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"forward-dlq-src","Properties":{"ForwardDeadLetteredMessagesTo":"forward-dlq-dst","LockDuration":"PT5S","MaxDeliveryCount":1}},
+        {"Name":"forward-dlq-dst","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+        {"Name":"session-q","Properties":{"RequiresSession":true,"LockDuration":"PT5S","MaxDeliveryCount":3}}
+      ],
+      "Topics": [{"Name":"events","Subscriptions":[
+        {"Name":"sub-all"},
+        {"Name":"sub-corr","Rules":[{"Name":"corr","Properties":{"FilterType":"Correlation","CorrelationFilter":{"ContentType":"application/json","Label":"order-created","Properties":{"region":"west"}}}}]},
+        {"Name":"sub-sql","Rules":[{"Name":"sql","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"priority >= 2 AND region IN ('west', 'east')"},"Action":{"SqlExpression":"SET routed = 'sql'"}}}]}
+      ]}]
+    }],
+    "Logging": {"Type":"Console"}
+  }
+}
