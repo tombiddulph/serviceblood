@@ -1,0 +1,456 @@
+namespace servicebus_blood.amqp_batch
+
+/// Azure Service Bus's batched-message transfer format.
+pub const SERVICE_BUS_BATCH_FORMAT: u32 = 0x80013700
+pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 262144
+pub const MAX_MESSAGE_SIZE: u64 = 1048576
+pub const DEFAULT_MAX_BATCH_MESSAGES: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum BatchCodecError {
+    Codec(servicebus_blood.amqp_codec.CodecError),
+    InvalidMessage,
+    UnsupportedFormat,
+    BatchLimitExceeded,
+}
+
+@derive(Copy, Eq)
+pub struct MessageHeader {
+    pub durable: Option<bool> = .None,
+    pub priority: Option<u8> = .None,
+    pub ttl_ms: Option<u32> = .None,
+    pub first_acquirer: Option<bool> = .None,
+    pub delivery_count: Option<u32> = .None,
+}
+
+/// Null fields are represented by `AmqpValue.Null`; IDs retain their AMQP type.
+@derive(Eq)
+pub struct MessageProperties {
+    pub message_id: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub user_id: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub to: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub subject: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub reply_to: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub correlation_id: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub content_type: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub content_encoding: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub absolute_expiry_time: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub creation_time: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub group_id: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub group_sequence: servicebus_blood.amqp_codec.AmqpValue = .Null,
+    pub reply_to_group_id: servicebus_blood.amqp_codec.AmqpValue = .Null,
+}
+
+@derive(Eq)
+pub enum MessageBody {
+    Empty,
+    Data(Vec<Vec<u8>>),
+    AmqpSequence(Vec<Vec<servicebus_blood.amqp_codec.AmqpValue>>),
+    AmqpValue(servicebus_blood.amqp_codec.AmqpValue),
+}
+
+@derive(Eq)
+pub struct FullAmqpMessage {
+    pub header: Option<MessageHeader> = .None,
+    pub delivery_annotations: Vec<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)> = [],
+    pub message_annotations: Vec<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)> = [],
+    pub properties: Option<MessageProperties> = .None,
+    pub application_properties: Vec<(str, servicebus_blood.amqp_codec.AmqpValue)> = [],
+    pub body: MessageBody = .Empty,
+    pub footer: Vec<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)> = [],
+}
+
+fn section(mut out: std.bytes.Bytes, code: u64, value: servicebus_blood.amqp_codec.AmqpValue) -> () fails { BatchCodecError } {
+    try {
+        servicebus_blood.amqp_codec.encode_primitive(.Described(.ULong(code), value.clone()), mut out)?
+    } catch { err => { fail .Codec(err) } }
+}
+
+fn pairs_value(pairs: [(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)]) -> servicebus_blood.amqp_codec.AmqpValue {
+    let values = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+    for pair in pairs {
+        values.push(pair.0.clone())
+        values.push(pair.1.clone())
+    }
+    .Map(move values)
+}
+
+fn bool_value(value: Option<bool>) -> servicebus_blood.amqp_codec.AmqpValue {
+    match value { .None => .Null, .Some(v) => .Bool(v) }
+}
+fn ubyte_value(value: Option<u8>) -> servicebus_blood.amqp_codec.AmqpValue {
+    match value { .None => .Null, .Some(v) => .UByte(v) }
+}
+fn uint_value(value: Option<u32>) -> servicebus_blood.amqp_codec.AmqpValue {
+    match value { .None => .Null, .Some(v) => .UInt(v) }
+}
+
+pub fn encode_full_message(message: FullAmqpMessage) -> Vec<u8> fails { BatchCodecError } {
+    let out = std.bytes.Bytes.new()
+    if message.header is .Some(h) {
+        section(mut out, 0x70, .List([bool_value(h.durable), ubyte_value(h.priority), uint_value(h.ttl_ms),
+            bool_value(h.first_acquirer), uint_value(h.delivery_count)]))?
+    }
+    if !message.delivery_annotations.is_empty() { section(mut out, 0x71, pairs_value(message.delivery_annotations))? }
+    if !message.message_annotations.is_empty() { section(mut out, 0x72, pairs_value(message.message_annotations))? }
+    if message.properties is .Some(p) {
+        let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = [p.message_id.clone(), p.user_id.clone(), p.to.clone(), p.subject.clone(),
+            p.reply_to.clone(), p.correlation_id.clone(), p.content_type.clone(), p.content_encoding.clone(),
+            p.absolute_expiry_time.clone(), p.creation_time.clone(), p.group_id.clone(), p.group_sequence.clone(),
+            p.reply_to_group_id.clone()]
+        for i in 0..fields.len() {
+            if !valid_property(fields[i], i) { fail .InvalidMessage }
+        }
+        section(mut out, 0x73, .List(move fields))?
+    }
+    if !message.application_properties.is_empty() {
+        let values = Vec.new<servicebus_blood.amqp_codec.AmqpValue>()
+        for pair in message.application_properties {
+            values.push(.String(pair.0.clone()))
+            values.push(pair.1.clone())
+        }
+        section(mut out, 0x74, .Map(move values))?
+    }
+    match message.body {
+        .Empty => {},
+        .Data(items) => { for item in items { section(mut out, 0x75, .Binary(item.clone()))? } },
+        .AmqpSequence(items) => { for item in items { section(mut out, 0x76, .List(item.clone()))? } },
+        .AmqpValue(value) => { section(mut out, 0x77, value)? },
+    }
+    if !message.footer.is_empty() { section(mut out, 0x78, pairs_value(message.footer))? }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn field(fields: [servicebus_blood.amqp_codec.AmqpValue], index: u64) -> servicebus_blood.amqp_codec.AmqpValue {
+    if index < fields.len() { fields[index].clone() } else { .Null }
+}
+
+fn header_bool(value: servicebus_blood.amqp_codec.AmqpValue) -> Option<bool> fails { BatchCodecError } {
+    match value { .Null => .None, .Bool(v) => .Some(v), _ => { fail .InvalidMessage } }
+}
+fn header_byte(value: servicebus_blood.amqp_codec.AmqpValue) -> Option<u8> fails { BatchCodecError } {
+    match value { .Null => .None, .UByte(v) => .Some(v), _ => { fail .InvalidMessage } }
+}
+fn header_uint(value: servicebus_blood.amqp_codec.AmqpValue) -> Option<u32> fails { BatchCodecError } {
+    match value { .Null => .None, .UInt(v) => .Some(v), _ => { fail .InvalidMessage } }
+}
+
+fn valid_property(value: servicebus_blood.amqp_codec.AmqpValue, index: u64) -> bool {
+    if value is .Null { return true }
+    match index {
+        0 | 5 => value is .String(_) | .ULong(_) | .Uuid(_) | .Binary(_),
+        1 => value is .Binary(_),
+        2 | 3 | 4 | 10 | 12 => value is .String(_),
+        6 | 7 => value is .Symbol(_),
+        8 | 9 => value is .Timestamp(_),
+        11 => value is .UInt(_),
+        _ => false,
+    }
+}
+
+fn decode_pairs(value: servicebus_blood.amqp_codec.AmqpValue) -> Vec<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)> fails { BatchCodecError } {
+    let .Map(values) = value else { fail .InvalidMessage }
+    let result = Vec.new<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)>()
+    let i: u64 = 0
+    while i < values.len() {
+        result.push((values[i].clone(), values[i + 1].clone()))
+        i = i + 2
+    }
+    result
+}
+
+fn descriptor(value: servicebus_blood.amqp_codec.AmqpValue) -> u64 fails { BatchCodecError } {
+    match value {
+        .ULong(n) => n,
+        .Symbol(s) => {
+            if s == "amqp:header:list" { 0x70 }
+            else if s == "amqp:delivery-annotations:map" { 0x71 }
+            else if s == "amqp:message-annotations:map" { 0x72 }
+            else if s == "amqp:properties:list" { 0x73 }
+            else if s == "amqp:application-properties:map" { 0x74 }
+            else if s == "amqp:data:binary" { 0x75 }
+            else if s == "amqp:amqp-sequence:list" { 0x76 }
+            else if s == "amqp:amqp-value:*" { 0x77 }
+            else if s == "amqp:footer:map" { 0x78 }
+            else { fail .InvalidMessage }
+        },
+        _ => { fail .InvalidMessage },
+    }
+}
+
+pub fn decode_full_message(move bytes: Vec<u8>, limits: servicebus_blood.amqp_codec.DecodeLimits) -> FullAmqpMessage fails { BatchCodecError } {
+    decode_limited_message(move bytes, limits, 18446744073709551615)?
+}
+
+fn decode_limited_message(move bytes: Vec<u8>, limits: servicebus_blood.amqp_codec.DecodeLimits, max_data: u64) -> FullAmqpMessage fails { BatchCodecError } {
+    let decoder = try { servicebus_blood.amqp_codec.Decoder.new(move bytes, limits)? }
+                  catch { err => { fail .Codec(err) } }
+    let result = FullAmqpMessage {}
+    let previous: u64 = 0
+    let body_count: u64 = 0
+    let data_sections = Vec.new<Vec<u8>>()
+    let sequences = Vec.new<Vec<servicebus_blood.amqp_codec.AmqpValue>>()
+    let body_code: u64 = 0
+    while decoder.remaining() > 0 {
+        let desc = try {
+            decoder.check_elements(1)?
+            decoder.elements = decoder.elements + 1
+            if decoder.read_u8()? != 0x00 { fail servicebus_blood.amqp_codec.CodecError.UnknownFormat }
+            servicebus_blood.amqp_codec.decode_inner(mut decoder, 1)?
+        } catch { err => { fail .Codec(err) } }
+        let code = descriptor(desc)?
+        if code < 0x70 || code > 0x78 || code < previous ||
+            (code == previous && code != 0x75 && code != 0x76) ||
+            (previous >= 0x75 && previous <= 0x77 && code >= 0x75 && code <= 0x77 && code != previous) {
+            fail .InvalidMessage
+        }
+        previous = code
+        if code == 0x75 && body_count >= max_data { fail .BatchLimitExceeded }
+        let value = try { servicebus_blood.amqp_codec.decode_inner(mut decoder, 1)? }
+                    catch { err => { fail .Codec(err) } }
+        match code {
+            0x70 => {
+                let .List(fields) = move value else { fail .InvalidMessage }
+                if fields.len() > 5 { fail .InvalidMessage }
+                result.header = .Some(MessageHeader {
+                    durable: header_bool(field(fields, 0))?, priority: header_byte(field(fields, 1))?,
+                    ttl_ms: header_uint(field(fields, 2))?, first_acquirer: header_bool(field(fields, 3))?,
+                    delivery_count: header_uint(field(fields, 4))?,
+                })
+            },
+            0x71 => { result.delivery_annotations = decode_pairs(value)? },
+            0x72 => { result.message_annotations = decode_pairs(value)? },
+            0x73 => {
+                let .List(fields) = move value else { fail .InvalidMessage }
+                if fields.len() > 13 { fail .InvalidMessage }
+                for i in 0..fields.len() {
+                    if !valid_property(fields[i], i) { fail .InvalidMessage }
+                }
+                result.properties = .Some(MessageProperties {
+                    message_id: field(fields, 0), user_id: field(fields, 1), to: field(fields, 2),
+                    subject: field(fields, 3), reply_to: field(fields, 4), correlation_id: field(fields, 5),
+                    content_type: field(fields, 6), content_encoding: field(fields, 7),
+                    absolute_expiry_time: field(fields, 8), creation_time: field(fields, 9),
+                    group_id: field(fields, 10), group_sequence: field(fields, 11), reply_to_group_id: field(fields, 12),
+                })
+            },
+            0x74 => {
+                let pairs = decode_pairs(value)?
+                for pair in pairs {
+                    let .String(key) = pair.0 else { fail .InvalidMessage }
+                    result.application_properties.push((key.clone(), pair.1.clone()))
+                }
+            },
+            0x75 => {
+                body_count = body_count + 1
+                let .Binary(data) = move value else { fail .InvalidMessage }
+                body_code = code
+                data_sections.push(move data)
+            },
+            0x76 => {
+                let .List(items) = move value else { fail .InvalidMessage }
+                body_code = code
+                sequences.push(move items)
+            },
+            0x77 => { result.body = .AmqpValue(move value) },
+            0x78 => { result.footer = decode_pairs(value)? },
+            _ => { fail .InvalidMessage },
+        }
+    }
+    if body_code == 0x75 { result.body = .Data(move data_sections) }
+    if body_code == 0x76 { result.body = .AmqpSequence(move sequences) }
+    result
+}
+
+pub fn encode_batch_messages(messages: [FullAmqpMessage]) -> Vec<u8> fails { BatchCodecError } {
+    let out = std.bytes.Bytes.new()
+    for message in messages { section(mut out, 0x75, .Binary(encode_full_message(message)?))? }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn decode_transfer_messages(format: u32, move payload: Vec<u8>, limits: servicebus_blood.amqp_codec.DecodeLimits, max_batch_messages: u64) -> Vec<FullAmqpMessage> fails { BatchCodecError } {
+    if format == 0 { return [decode_full_message(move payload, limits)?] }
+    if format != SERVICE_BUS_BATCH_FORMAT { fail .UnsupportedFormat }
+    let outer = decode_limited_message(move payload, limits, max_batch_messages)?
+    let .Data(items) = outer.body else { fail .InvalidMessage }
+    let messages = Vec.new<FullAmqpMessage>()
+    for item in items { messages.push(decode_full_message(item.clone(), limits)?) }
+    messages
+}
+
+@derive(Copy, Eq, Show)
+pub enum TransferError {
+    Aborted,
+    MessageSizeExceeded,
+    FragmentLimitExceeded,
+    DeliveryMismatch,
+    InvalidLimit,
+}
+
+@derive(Copy, Eq)
+pub enum FragmentStatus {
+    Final,
+    More,
+    Aborted,
+}
+
+@derive(Eq)
+pub struct AssembledTransfer {
+    pub delivery_id: u32,
+    pub delivery_tag: Vec<u8>,
+    pub message_format: u32,
+    pub payload: Vec<u8>,
+}
+
+/// A single instance must be maintained per link.
+pub struct TransferAssembler {
+    pub active: bool = false,
+    pub delivery_id: u32 = 0,
+    pub delivery_tag: Vec<u8> = [],
+    pub message_format: u32 = 0,
+    pub buffer: Vec<u8> = [],
+    pub max_message_size: u64 = DEFAULT_MAX_MESSAGE_SIZE,
+    pub max_fragments: u64 = 4096,
+    pub fragments: u64 = 0,
+}
+
+pub fn TransferAssembler.new(max_message_size: u64, max_fragments: u64) -> TransferAssembler fails { TransferError } {
+    if max_message_size > MAX_MESSAGE_SIZE || max_fragments == 0 { fail .InvalidLimit }
+    TransferAssembler { max_message_size, max_fragments, ..TransferAssembler {} }
+}
+
+fn TransferAssembler.reset(mut assembler: TransferAssembler) {
+    assembler.active = false
+    assembler.buffer = []
+    assembler.delivery_tag = []
+    assembler.fragments = 0
+    assembler.delivery_id = 0
+    assembler.message_format = 0
+}
+
+/// The same delivery metadata is supplied on every fragment. Callers must
+/// carry forward fields omitted by AMQP continuation transfer performatives.
+pub fn TransferAssembler.push_fragment(
+    mut assembler: TransferAssembler,
+    delivery_id: u32,
+    delivery_tag: [u8],
+    message_format: u32,
+    chunk: [u8],
+    status: FragmentStatus,
+) -> Option<AssembledTransfer> fails { TransferError } {
+    if status == .Aborted {
+        assembler.reset()
+        fail .Aborted
+    }
+    if assembler.max_message_size > MAX_MESSAGE_SIZE || assembler.max_fragments == 0 {
+        assembler.reset()
+        fail .InvalidLimit
+    }
+    if assembler.active && (assembler.delivery_id != delivery_id ||
+        assembler.delivery_tag != delivery_tag || assembler.message_format != message_format) {
+        assembler.reset()
+        fail .DeliveryMismatch
+    }
+    if chunk.len() > assembler.max_message_size ||
+        assembler.buffer.len() > assembler.max_message_size - chunk.len() {
+        assembler.reset()
+        fail .MessageSizeExceeded
+    }
+    if assembler.fragments >= assembler.max_fragments {
+        assembler.reset()
+        fail .FragmentLimitExceeded
+    }
+    if !assembler.active && status == .Final {
+        return .Some(AssembledTransfer {
+            delivery_id, delivery_tag: delivery_tag.to_vec(), message_format, payload: chunk.to_vec(),
+        })
+    }
+    if !assembler.active {
+        assembler.active = true
+        assembler.delivery_id = delivery_id
+        assembler.delivery_tag = delivery_tag.to_vec()
+        assembler.message_format = message_format
+        assembler.buffer = Vec.with_capacity<u8>(assembler.max_message_size)
+    }
+    assembler.fragments = assembler.fragments + 1
+    for byte in chunk { assembler.buffer.push(byte) }
+    if status == .More { return .None }
+    let result = AssembledTransfer {
+        delivery_id: assembler.delivery_id,
+        delivery_tag: assembler.delivery_tag.clone(),
+        message_format: assembler.message_format,
+        payload: assembler.buffer.clone(),
+    }
+    assembler.reset()
+    .Some(move result)
+}
+
+test "full message sections and properties round trip" {
+    let message = FullAmqpMessage {
+        header: .Some(MessageHeader { durable: .Some(true), priority: .Some(4), ttl_ms: .Some(20),
+            first_acquirer: .Some(false), delivery_count: .Some(3) }),
+        delivery_annotations: [(.Symbol("x"), .UInt(1))],
+        message_annotations: [(.Symbol("x-opt-sequence-number"), .Long(42))],
+        properties: .Some(MessageProperties {
+            message_id: .String("id"), user_id: .Binary([1u8]), to: .String("to"), subject: .String("subject"),
+            reply_to: .String("reply"), correlation_id: .ULong(123), content_type: .Symbol("text/plain"),
+            content_encoding: .Symbol("utf-8"), absolute_expiry_time: .Timestamp(100),
+            creation_time: .Timestamp(50), group_id: .String("session"), group_sequence: .UInt(4),
+            reply_to_group_id: .String("reply-session"),
+        }),
+        application_properties: [("key", .String("value"))],
+        body: .Data([[1u8, 2], [3u8]]),
+        footer: [(.Symbol("end"), .Bool(true))],
+    }
+    let wire = encode_full_message(message)?
+    assert decode_full_message(move wire, servicebus_blood.amqp_codec.DecodeLimits {})? == message
+    let sequence = FullAmqpMessage { body: .AmqpSequence([[.UInt(1)], [.String("two")]]), ..FullAmqpMessage {} }
+    assert decode_full_message(encode_full_message(sequence)?, servicebus_blood.amqp_codec.DecodeLimits {})? == sequence
+    let value = FullAmqpMessage { body: .AmqpValue(.String("body")), ..FullAmqpMessage {} }
+    assert decode_full_message(encode_full_message(value)?, servicebus_blood.amqp_codec.DecodeLimits {})? == value
+}
+
+test "service bus batch and limit" {
+    let a = FullAmqpMessage { properties: .Some(MessageProperties { message_id: .String("a"), group_id: .String("one"), ..MessageProperties {} }),
+        application_properties: [("i", .UInt(1))], body: .Data([[1u8]]), ..FullAmqpMessage {} }
+    let b = FullAmqpMessage { properties: .Some(MessageProperties { message_id: .String("b"), group_id: .String("two"), ..MessageProperties {} }),
+        application_properties: [("i", .UInt(2))], body: .Data([[2u8, 3]]), ..FullAmqpMessage {} }
+    let c = FullAmqpMessage { properties: .Some(MessageProperties { message_id: .String("c"), group_id: .String("three"), ..MessageProperties {} }),
+        application_properties: [("i", .UInt(3))], body: .Data([[4u8, 5, 6]]), ..FullAmqpMessage {} }
+    let messages: Vec<FullAmqpMessage> = [a, b, c]
+    let wire = encode_batch_messages(messages)?
+    assert decode_transfer_messages(SERVICE_BUS_BATCH_FORMAT, wire.clone(), servicebus_blood.amqp_codec.DecodeLimits {}, 3)? == messages
+    assert (try decode_transfer_messages(SERVICE_BUS_BATCH_FORMAT, wire.clone(), servicebus_blood.amqp_codec.DecodeLimits {}, 2)) is .Err(.BatchLimitExceeded)
+    assert decode_transfer_messages(0, encode_full_message(messages[0])?, servicebus_blood.amqp_codec.DecodeLimits {}, 0)? == [messages[0].clone()]
+}
+
+test "invalid sections and fragment metadata" {
+    let limits = servicebus_blood.amqp_codec.DecodeLimits {}
+    assert (try decode_full_message([0x00u8, 0x53, 0x73, 0xc0, 3, 1, 0x52, 1], limits)) is .Err(.InvalidMessage)
+    assert (try decode_full_message([0x00u8, 0x53, 0x75, 0xa0, 0, 0x00, 0x53, 0x76, 0x45], limits)) is .Err(.InvalidMessage)
+    let assembler = TransferAssembler.new(4, 1)?
+    assert assembler.push_fragment(1, [1u8], 0, [1u8], .More)? is .None
+    assert (try assembler.push_fragment(1, [1u8], 0, [2u8], .Final)) is .Err(.FragmentLimitExceeded)
+    assert !assembler.active
+    assert assembler.push_fragment(1, [1u8], 0, [1u8], .More)? is .None
+    assert (try assembler.push_fragment(2, [1u8], 0, [], .Final)) is .Err(.DeliveryMismatch)
+    assert !assembler.active
+}
+
+test "transfer assembly and bounded reset" {
+    let assembler = TransferAssembler.new(4, 4)?
+    let single = assembler.push_fragment(1, [9u8], 0, [1u8], .Final)?
+    assert single is .Some(_)
+    assert assembler.push_fragment(2, [9u8], 0, [1u8], .More)? is .None
+    assert assembler.push_fragment(2, [9u8], 0, [2u8], .More)? is .None
+    assert assembler.push_fragment(2, [9u8], 0, [3u8], .More)? is .None
+    let complete = assembler.push_fragment(2, [9u8], 0, [4u8], .Final)?
+    assert complete is .Some(transfer) && transfer.payload == [1u8, 2, 3, 4]
+    assert assembler.push_fragment(3, [9u8], 0, [1u8, 2, 3], .More)? is .None
+    assert (try assembler.push_fragment(3, [9u8], 0, [4u8, 5], .Final)) is .Err(.MessageSizeExceeded)
+    assert !assembler.active && assembler.buffer.is_empty()
+    assert assembler.push_fragment(4, [9u8], 0, [1u8], .More)? is .None
+    assert (try assembler.push_fragment(4, [9u8], 0, [], .Aborted)) is .Err(.Aborted)
+    assert !assembler.active && assembler.buffer.is_empty()
+    assert assembler.push_fragment(5, [9u8], 0, [7u8], .Final)? is .Some(_)
+}
