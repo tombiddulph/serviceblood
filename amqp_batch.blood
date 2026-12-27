@@ -385,6 +385,69 @@ pub fn TransferAssembler.push_fragment(
     .Some(move result)
 }
 
+/// Owned-chunk variant of `push_fragment` that moves single-frame payloads and
+/// final multi-frame buffers without copying.
+pub fn TransferAssembler.push_fragment_owned(
+    mut assembler: TransferAssembler,
+    delivery_id: u32,
+    delivery_tag: [u8],
+    message_format: u32,
+    move chunk: Vec<u8>,
+    status: FragmentStatus,
+) -> Option<AssembledTransfer> fails { TransferError } {
+    if status == .Aborted {
+        assembler.reset()
+        fail .Aborted
+    }
+    if assembler.max_message_size > MAX_MESSAGE_SIZE || assembler.max_fragments == 0 {
+        assembler.reset()
+        fail .InvalidLimit
+    }
+    if assembler.active && (assembler.delivery_id != delivery_id ||
+        assembler.delivery_tag != delivery_tag || assembler.message_format != message_format) {
+        assembler.reset()
+        fail .DeliveryMismatch
+    }
+    if chunk.len() > assembler.max_message_size ||
+        assembler.buffer.len() > assembler.max_message_size - chunk.len() {
+        assembler.reset()
+        fail .MessageSizeExceeded
+    }
+    if assembler.fragments >= assembler.max_fragments {
+        assembler.reset()
+        fail .FragmentLimitExceeded
+    }
+    if !assembler.active && status == .Final {
+        return .Some(AssembledTransfer {
+            delivery_id,
+            delivery_tag: delivery_tag.to_vec(),
+            message_format,
+            payload: move chunk,
+        })
+    }
+    if !assembler.active {
+        assembler.active = true
+        assembler.delivery_id = delivery_id
+        assembler.delivery_tag = delivery_tag.to_vec()
+        assembler.message_format = message_format
+        assembler.buffer = Vec.with_capacity<u8>(assembler.max_message_size)
+    }
+    assembler.fragments = assembler.fragments + 1
+    assembler.buffer.append_copy(chunk)
+    if status == .More { return .None }
+    let payload = std.mem.take(mut assembler.buffer)
+    let tag = std.mem.take(mut assembler.delivery_tag)
+    let did = assembler.delivery_id
+    let fmt = assembler.message_format
+    assembler.reset()
+    .Some(AssembledTransfer {
+        delivery_id: did,
+        delivery_tag: move tag,
+        message_format: fmt,
+        payload: move payload,
+    })
+}
+
 test "full message sections and properties round trip" {
     let message = FullAmqpMessage {
         header: .Some(MessageHeader { durable: .Some(true), priority: .Some(4), ttl_ms: .Some(20),
