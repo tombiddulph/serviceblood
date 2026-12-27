@@ -1,0 +1,2023 @@
+namespace servicebus_blood.config
+
+/// Maximum allowed size of a `Config.json` input in bytes (1 MiB).
+pub const MAX_CONFIG_BYTES: u64 = 1_048_576
+
+/// Maximum allowed JSON container nesting depth.
+pub const MAX_JSON_DEPTH: u64 = 32
+
+/// Maximum allowed JSON elements (array items + object entries) in one config document.
+pub const MAX_JSON_ELEMENTS: u64 = 65_536
+
+/// Maximum combined queues + topics allowed in a namespace (matches official emulator limit).
+pub const MAX_ENTITIES_PER_NAMESPACE: u64 = 50
+
+/// Maximum subscription rules allowed in a namespace (matches official emulator limit).
+pub const MAX_RULES_PER_NAMESPACE: u64 = 1_000
+
+/// Default namespace name used by the single-queue fallback.
+pub const DEFAULT_NAMESPACE_NAME: str = "sbemulatorns"
+
+/// Default logging backend type matching the official emulator.
+pub const DEFAULT_LOGGING_TYPE: str = "File"
+
+/// Default PeekLock duration: 1 minute (`PT1M`) in nanoseconds.
+pub const DEFAULT_LOCK_DURATION_NS: u64 = 60_000_000_000
+
+/// Default message time-to-live: 1 hour (`PT1H`) in nanoseconds.
+pub const DEFAULT_MESSAGE_TTL_NS: u64 = 3_600_000_000_000
+
+/// Default duplicate detection history window: 20 seconds (`PT20S`) in nanoseconds.
+pub const DEFAULT_DUPLICATE_DETECTION_WINDOW_NS: u64 = 20_000_000_000
+
+/// Default maximum delivery attempts before dead-lettering.
+pub const DEFAULT_MAX_DELIVERY_COUNT: u64 = 3
+
+/// Default setting for dead-lettering expired messages.
+pub const DEFAULT_DEAD_LETTERING_ON_EXPIRATION: bool = false
+
+/// Default setting for duplicate detection.
+pub const DEFAULT_REQUIRES_DUPLICATE_DETECTION: bool = false
+
+/// Default setting for session-enabled queues and subscriptions.
+pub const DEFAULT_REQUIRES_SESSION: bool = false
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+const NS_PER_MINUTE: u64 = 60_000_000_000
+const NS_PER_HOUR: u64 = 3_600_000_000_000
+const NS_PER_DAY: u64 = 86_400_000_000_000
+const U64_MAX: u64 = 18_446_744_073_709_551_615
+
+/// Typed errors returned while loading, parsing, or validating broker configuration.
+@derive(Eq)
+pub enum ConfigError {
+    IoError { path: str, message: str },
+    InvalidUtf8 { message: str },
+    InputTooLarge { len: u64, max: u64 },
+    MaxDepthExceeded { max: u64 },
+    ElementLimitExceeded { max: u64 },
+    MalformedJson { at: u64, message: str },
+    MissingField { path: str, field: str },
+    InvalidType { path: str, expected: str },
+    InvalidDuration { value: str, message: str },
+    InvalidEntityName { path: str, name: str, message: str },
+    DuplicateEntity { kind: str, name: str },
+    InvalidValue { path: str, message: str },
+    LimitExceeded { path: str, count: u64, max: u64 },
+    UnknownFilterType { path: str, filter_type: str },
+}
+
+/// Formats a `ConfigError` into a human-readable diagnostic string.
+pub fn ConfigError.format(err: ConfigError) -> str {
+    match err {
+        .IoError { path, message } => "IO error reading '$path': $message",
+        .InvalidUtf8 { message } => "invalid UTF-8: $message",
+        .InputTooLarge { len, max } => "config input size $len exceeds limit $max bytes",
+        .MaxDepthExceeded { max } => "JSON nesting depth exceeds limit $max",
+        .ElementLimitExceeded { max } => "JSON element count exceeds limit $max",
+        .MalformedJson { at, message } => "malformed JSON at byte $at: $message",
+        .MissingField { path, field } => "missing required field '$field' at '$path'",
+        .InvalidType { path, expected } => "expected $expected at '$path'",
+        .InvalidDuration { value, message } => "invalid ISO-8601 duration '$value': $message",
+        .InvalidEntityName { path, name, message } => "invalid entity name '$name' at '$path': $message",
+        .DuplicateEntity { kind, name } => "duplicate $kind '$name'",
+        .InvalidValue { path, message } => "invalid value at '$path': $message",
+        .LimitExceeded { path, count, max } => "count $count at '$path' exceeds limit $max",
+        .UnknownFilterType { path, filter_type } => "unknown filter type '$filter_type' at '$path'",
+    }
+}
+
+/// Top-level broker configuration compatible with the official emulator `Config.json`.
+@derive(Eq)
+pub struct BrokerConfig {
+    pub namespaces: Vec<NamespaceConfig>,
+    pub logging_type: str,
+}
+
+/// A Service Bus namespace definition containing queues and topics.
+@derive(Eq)
+pub struct NamespaceConfig {
+    pub name: str,
+    pub queues: Vec<QueueConfig>,
+    pub topics: Vec<TopicConfig>,
+}
+
+/// Configuration for a single queue entity.
+@derive(Eq)
+pub struct QueueConfig {
+    pub name: str,
+    pub lock_duration_ns: u64,
+    pub max_delivery_count: u64,
+    pub default_message_ttl_ns: u64,
+    pub dead_lettering_on_message_expiration: bool,
+    pub requires_duplicate_detection: bool,
+    pub duplicate_detection_window_ns: u64,
+    pub requires_session: bool,
+    pub forward_to: Option<str>,
+    pub forward_dead_lettered_messages_to: Option<str>,
+}
+
+/// Configuration for a single topic entity.
+@derive(Eq)
+pub struct TopicConfig {
+    pub name: str,
+    pub default_message_ttl_ns: u64,
+    pub requires_duplicate_detection: bool,
+    pub duplicate_detection_window_ns: u64,
+    pub subscriptions: Vec<SubscriptionConfig>,
+}
+
+/// Configuration for a single topic subscription.
+@derive(Eq)
+pub struct SubscriptionConfig {
+    pub name: str,
+    pub lock_duration_ns: u64,
+    pub max_delivery_count: u64,
+    pub default_message_ttl_ns: u64,
+    pub dead_lettering_on_message_expiration: bool,
+    pub requires_session: bool,
+    pub forward_to: Option<str>,
+    pub forward_dead_lettered_messages_to: Option<str>,
+    pub rules: Vec<RuleConfig>,
+}
+
+/// Optional SQL action executed when a subscription rule matches.
+@derive(Eq)
+pub struct SqlActionConfig {
+    pub expression: str,
+}
+
+/// Configuration for a subscription filter rule.
+@derive(Eq)
+pub struct RuleConfig {
+    pub name: str,
+    pub filter: FilterConfig,
+    pub action: Option<SqlActionConfig>,
+}
+
+/// Supported subscription rule filter definitions.
+@derive(Eq)
+pub enum FilterConfig {
+    True,
+    False,
+    Correlation {
+        content_type: Option<str>,
+        correlation_id: Option<str>,
+        label: Option<str>,
+        message_id: Option<str>,
+        reply_to: Option<str>,
+        reply_to_session_id: Option<str>,
+        session_id: Option<str>,
+        to: Option<str>,
+        properties: Vec<(str, str)>,
+    },
+    Sql {
+        expression: str,
+    },
+}
+
+/// Builds a fallback single-queue configuration when no `Config.json` is supplied.
+pub fn BrokerConfig.default_single_queue(
+    name: str,
+    lock_duration_ns: u64,
+    max_delivery_count: u64,
+) -> BrokerConfig {
+    let queue = QueueConfig {
+        name: name.clone(),
+        lock_duration_ns,
+        max_delivery_count,
+        default_message_ttl_ns: DEFAULT_MESSAGE_TTL_NS,
+        dead_lettering_on_message_expiration: DEFAULT_DEAD_LETTERING_ON_EXPIRATION,
+        requires_duplicate_detection: DEFAULT_REQUIRES_DUPLICATE_DETECTION,
+        duplicate_detection_window_ns: DEFAULT_DUPLICATE_DETECTION_WINDOW_NS,
+        requires_session: DEFAULT_REQUIRES_SESSION,
+        forward_to: .None,
+        forward_dead_lettered_messages_to: .None,
+    }
+    let ns = NamespaceConfig {
+        name: DEFAULT_NAMESPACE_NAME.clone(),
+        queues: [queue],
+        topics: [],
+    }
+    BrokerConfig {
+        namespaces: [ns],
+        logging_type: DEFAULT_LOGGING_TYPE.clone(),
+    }
+}
+
+fn checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if a > U64_MAX - b {
+        return .None
+    }
+    .Some(a + b)
+}
+
+fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a == 0 || b == 0 {
+        return .Some(0)
+    }
+    if a > U64_MAX / b {
+        return .None
+    }
+    .Some(a * b)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_entity_name_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 46u8 || // '.'
+    b == 95u8 || // '_'
+    b == 47u8 || // '/'
+    b == 45u8    // '-'
+}
+
+fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if to_ascii_lower_byte(a.byte(i)) != to_ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an ISO-8601 duration of the form `P[nD][T[nH][nM][n[.f]S]]` into nanoseconds.
+///
+/// Rejects empty strings, `"P"`, `"PT"`, trailing `"T"` with no time fields, negative numbers,
+/// unknown or out-of-order units (including calendar `Y`/`M`/`W`), sub-nanosecond precision,
+/// and `u64` overflow.
+pub fn parse_iso8601_duration_ns(s: str) -> Result<u64, ConfigError> {
+    let len = s.len()
+    if len < 2 || s.byte(0) != 80u8 { // 'P'
+        return .Err(.InvalidDuration { value: s.clone(), message: "must start with 'P'" })
+    }
+    let pos: u64 = 1
+    let in_time = false
+    let saw_any = false
+    let saw_days = false
+    let saw_hours = false
+    let saw_minutes = false
+    let saw_seconds = false
+    let total_ns: u64 = 0
+
+    while pos < len {
+        let ch = s.byte(pos)
+        if ch == 84u8 { // 'T'
+            if in_time {
+                return .Err(.InvalidDuration { value: s.clone(), message: "duplicate 'T' separator" })
+            }
+            in_time = true
+            pos = pos + 1
+            if pos >= len {
+                return .Err(.InvalidDuration { value: s.clone(), message: "missing time components after 'T'" })
+            }
+            continue
+        }
+        if ch == 45u8 || ch == 43u8 { // '-' or '+'
+            return .Err(.InvalidDuration { value: s.clone(), message: "signs are not allowed" })
+        }
+        if !is_ascii_digit(ch) {
+            return .Err(.InvalidDuration { value: s.clone(), message: "expected digit or unit" })
+        }
+
+        // Parse integer part with overflow checking.
+        let int_val: u64 = 0
+        while pos < len && is_ascii_digit(s.byte(pos)) {
+            let digit = (s.byte(pos) - 48u8).to_u64()
+            let mul = match checked_mul_u64(int_val, 10) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+            }
+            int_val = match checked_add_u64(mul, digit) {
+                .Some(v) => v,
+                .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+            }
+            pos = pos + 1
+        }
+
+        // Optional fractional part (allowed only on seconds after 'T').
+        let has_frac = false
+        let frac_ns: u64 = 0
+        if pos < len && s.byte(pos) == 46u8 { // '.'
+            if !in_time {
+                return .Err(.InvalidDuration { value: s.clone(), message: "fractional date units are not supported" })
+            }
+            has_frac = true
+            pos = pos + 1
+            let frac_digits: u64 = 0
+            let scale: u64 = 100_000_000
+            while pos < len && is_ascii_digit(s.byte(pos)) {
+                let digit = (s.byte(pos) - 48u8).to_u64()
+                if frac_digits >= 9 {
+                    return .Err(.InvalidDuration { value: s.clone(), message: "at most 9 fractional second digits supported" })
+                }
+                frac_ns = frac_ns + digit * scale
+                scale = scale / 10
+                frac_digits = frac_digits + 1
+                pos = pos + 1
+            }
+            if frac_digits == 0 {
+                return .Err(.InvalidDuration { value: s.clone(), message: "expected digits after decimal point" })
+            }
+        }
+
+        if pos >= len {
+            return .Err(.InvalidDuration { value: s.clone(), message: "missing duration unit" })
+        }
+        let unit = s.byte(pos)
+        pos = pos + 1
+        saw_any = true
+
+        if !in_time {
+            if unit == 68u8 { // 'D'
+                if saw_days {
+                    return .Err(.InvalidDuration { value: s.clone(), message: "duplicate 'D' unit" })
+                }
+                saw_days = true
+                let add = match checked_mul_u64(int_val, NS_PER_DAY) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+                total_ns = match checked_add_u64(total_ns, add) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+            } else {
+                return .Err(.InvalidDuration { value: s.clone(), message: "unsupported date unit (only 'D' is supported)" })
+            }
+        } else {
+            if has_frac && unit != 83u8 { // 'S'
+                return .Err(.InvalidDuration { value: s.clone(), message: "fractional values are only supported for 'S'" })
+            }
+            if unit == 72u8 { // 'H'
+                if saw_hours || saw_minutes || saw_seconds {
+                    return .Err(.InvalidDuration { value: s.clone(), message: "duplicate or out-of-order 'H' unit" })
+                }
+                saw_hours = true
+                let add = match checked_mul_u64(int_val, NS_PER_HOUR) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+                total_ns = match checked_add_u64(total_ns, add) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+            } else if unit == 77u8 { // 'M'
+                if saw_minutes || saw_seconds {
+                    return .Err(.InvalidDuration { value: s.clone(), message: "duplicate or out-of-order 'M' unit" })
+                }
+                saw_minutes = true
+                let add = match checked_mul_u64(int_val, NS_PER_MINUTE) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+                total_ns = match checked_add_u64(total_ns, add) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+            } else if unit == 83u8 { // 'S'
+                if saw_seconds {
+                    return .Err(.InvalidDuration { value: s.clone(), message: "duplicate 'S' unit" })
+                }
+                saw_seconds = true
+                let add_sec = match checked_mul_u64(int_val, NS_PER_SECOND) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+                let with_sec = match checked_add_u64(total_ns, add_sec) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+                total_ns = match checked_add_u64(with_sec, frac_ns) {
+                    .Some(v) => v,
+                    .None => return .Err(.InvalidDuration { value: s.clone(), message: "duration overflows u64" }),
+                }
+            } else {
+                return .Err(.InvalidDuration { value: s.clone(), message: "unknown time unit" })
+            }
+        }
+    }
+
+    if !saw_any {
+        return .Err(.InvalidDuration { value: s.clone(), message: "duration has no components" })
+    }
+    .Ok(total_ns)
+}
+
+// ============================================================================
+// Bounded JSON parser with single-line `//` comment stripping
+// ============================================================================
+
+priv enum JsonValue {
+    Null,
+    Bool(bool),
+    UInt(u64),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Array(Vec<JsonValue>),
+    Object(Vec<(str, JsonValue)>),
+}
+
+priv struct JsonParser {
+    src: Vec<u8>,
+    pos: u64,
+    depth: u64,
+    max_depth: u64,
+    elements: u64,
+    max_elements: u64,
+}
+
+fn strip_line_comments(bytes: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0
+    let len = bytes.len()
+    let in_str = false
+    let escaped = false
+
+    while i < len {
+        let b = bytes[i]
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == 92u8 { // '\\'
+                escaped = true
+            } else if b == 34u8 { // '"'
+                in_str = false
+            }
+            i = i + 1
+        } else if b == 34u8 { // '"'
+            in_str = true
+            out.push_byte(b)
+            i = i + 1
+        } else if b == 47u8 && i + 1 < len && bytes[i + 1] == 47u8 { // '//'
+            i = i + 2
+            while i < len && bytes[i] != 10u8 { // '\n'
+                i = i + 1
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.pos < p.src.len() {
+        let b = p.src[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn JsonParser.peek(p: JsonParser) -> Option<u8> {
+    if p.pos < p.src.len() {
+        .Some(p.src[p.pos])
+    } else {
+        .None
+    }
+}
+
+fn JsonParser.bump_element(mut p: JsonParser) -> Result<(), ConfigError> {
+    if p.elements >= p.max_elements {
+        return .Err(.ElementLimitExceeded { max: p.max_elements })
+    }
+    p.elements = p.elements + 1
+    .Ok(())
+}
+
+fn hex_value(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u32())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u32())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn JsonParser.parse_hex4(mut p: JsonParser) -> Result<u32, ConfigError> {
+    if p.pos + 4 > p.src.len() {
+        return .Err(.MalformedJson { at: p.pos, message: "truncated \\u escape" })
+    }
+    let val: u32 = 0
+    for i in 0..4u64 {
+        let d = match hex_value(p.src[p.pos + i]) {
+            .Some(v) => v,
+            .None => return .Err(.MalformedJson { at: p.pos + i, message: "invalid hex digit in \\u escape" }),
+        }
+        val = (val << 4u32) | d
+    }
+    p.pos = p.pos + 4
+    .Ok(val)
+}
+
+fn JsonParser.parse_string(mut p: JsonParser) -> Result<str, ConfigError> {
+    let start = p.pos
+    if p.peek() != .Some(34u8) { // '"'
+        return .Err(.MalformedJson { at: start, message: "expected '\"'" })
+    }
+    p.pos = p.pos + 1
+    let out = std.bytes.Bytes.new()
+
+    while p.pos < p.src.len() {
+        let b = p.src[p.pos]
+        if b == 34u8 { // '"'
+            p.pos = p.pos + 1
+            return match try out.to_str() {
+                .Ok(s) => .Ok(s),
+                .Err(_) => .Err(.InvalidUtf8 { message: "string contains invalid UTF-8" }),
+            }
+        }
+        if b < 0x20u8 {
+            return .Err(.MalformedJson { at: p.pos, message: "unescaped control character in string" })
+        }
+        if b == 92u8 { // '\\'
+            p.pos = p.pos + 1
+            if p.pos >= p.src.len() {
+                return .Err(.MalformedJson { at: p.pos, message: "unterminated escape sequence" })
+            }
+            let esc = p.src[p.pos]
+            p.pos = p.pos + 1
+            if esc == 34u8 { out.push_byte(34u8) }        // '\"'
+            else if esc == 92u8 { out.push_byte(92u8) }   // '\\'
+            else if esc == 47u8 { out.push_byte(47u8) }   // '/'
+            else if esc == 98u8 { out.push_byte(8u8) }    // '\b'
+            else if esc == 102u8 { out.push_byte(12u8) }  // '\f'
+            else if esc == 110u8 { out.push_byte(10u8) }  // '\n'
+            else if esc == 114u8 { out.push_byte(13u8) }  // '\r'
+            else if esc == 116u8 { out.push_byte(9u8) }   // '\t'
+            else if esc == 117u8 {                        // '\uXXXX'
+                let code = match p.parse_hex4() {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(e),
+                }
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if p.pos + 2 > p.src.len() || p.src[p.pos] != 92u8 || p.src[p.pos + 1] != 117u8 {
+                        return .Err(.MalformedJson { at: p.pos, message: "missing low surrogate after high surrogate" })
+                    }
+                    p.pos = p.pos + 2
+                    let low = match p.parse_hex4() {
+                        .Ok(v) => v,
+                        .Err(e) => return .Err(e),
+                    }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        return .Err(.MalformedJson { at: p.pos, message: "invalid low surrogate code unit" })
+                    }
+                    let cp = 0x10000u32 + (((code - 0xD800u32) << 10u32) | (low - 0xDC00u32))
+                    push_utf8_scalar(mut out, cp)
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    return .Err(.MalformedJson { at: p.pos, message: "unexpected lone low surrogate" })
+                } else {
+                    push_utf8_scalar(mut out, code)
+                }
+            } else {
+                return .Err(.MalformedJson { at: p.pos - 1, message: "invalid escape character" })
+            }
+        } else {
+            out.push_byte(b)
+            p.pos = p.pos + 1
+        }
+    }
+    .Err(.MalformedJson { at: start, message: "unterminated string" })
+}
+
+fn JsonParser.parse_literal(mut p: JsonParser, lit: str) -> Result<(), ConfigError> {
+    let start = p.pos
+    for i in 0..lit.len() {
+        if p.pos >= p.src.len() || p.src[p.pos] != lit.byte(i) {
+            return .Err(.MalformedJson { at: start, message: "expected '$lit'" })
+        }
+        p.pos = p.pos + 1
+    }
+    .Ok(())
+}
+
+fn JsonParser.parse_number(mut p: JsonParser) -> Result<JsonValue, ConfigError> {
+    let start = p.pos
+    let is_neg = false
+    if p.peek() == .Some(45u8) { // '-'
+        is_neg = true
+        p.pos = p.pos + 1
+    }
+    if p.pos >= p.src.len() || !is_ascii_digit(p.src[p.pos]) {
+        return .Err(.MalformedJson { at: p.pos, message: "expected digit in number" })
+    }
+    if p.src[p.pos] == 48u8 {
+        p.pos = p.pos + 1
+        if p.pos < p.src.len() && is_ascii_digit(p.src[p.pos]) {
+            return .Err(.MalformedJson { at: p.pos, message: "leading zeros are not allowed in JSON numbers" })
+        }
+    } else {
+        while p.pos < p.src.len() && is_ascii_digit(p.src[p.pos]) {
+            p.pos = p.pos + 1
+        }
+    }
+
+    let is_float = false
+    if p.pos < p.src.len() && p.src[p.pos] == 46u8 { // '.'
+        is_float = true
+        p.pos = p.pos + 1
+        if p.pos >= p.src.len() || !is_ascii_digit(p.src[p.pos]) {
+            return .Err(.MalformedJson { at: p.pos, message: "expected digit after decimal point" })
+        }
+        while p.pos < p.src.len() && is_ascii_digit(p.src[p.pos]) {
+            p.pos = p.pos + 1
+        }
+    }
+    if p.pos < p.src.len() && (p.src[p.pos] == 101u8 || p.src[p.pos] == 69u8) { // 'e' or 'E'
+        is_float = true
+        p.pos = p.pos + 1
+        if p.pos < p.src.len() && (p.src[p.pos] == 43u8 || p.src[p.pos] == 45u8) {
+            p.pos = p.pos + 1
+        }
+        if p.pos >= p.src.len() || !is_ascii_digit(p.src[p.pos]) {
+            return .Err(.MalformedJson { at: p.pos, message: "expected digit in exponent" })
+        }
+        while p.pos < p.src.len() && is_ascii_digit(p.src[p.pos]) {
+            p.pos = p.pos + 1
+        }
+    }
+
+    let slice = p.src.view_of()[start..p.pos]
+    let num_str = match try std.text.from_utf8_slice(slice) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.MalformedJson { at: start, message: "invalid number bytes" }),
+    }
+    if is_float {
+        return match try std.num.parse_f64(num_str) {
+            .Ok(f) => .Ok(.Float(f)),
+            .Err(_) => .Err(.MalformedJson { at: start, message: "invalid floating-point number" }),
+        }
+    }
+    if is_neg {
+        let parsed: Result<i64, ConfigError> = try {
+            .Ok(std.num.parse_i64(num_str)?)
+        } catch {
+            std.Malformed { .. } => .Err(.MalformedJson { at: start, message: "invalid integer literal" }),
+            std.Overflow { .. } => .Err(.MalformedJson { at: start, message: "integer out of i64 range" }),
+        }
+        match parsed {
+            .Ok(v) => .Ok(.Int(v)),
+            .Err(e) => .Err(e),
+        }
+    } else {
+        let parsed: Result<u64, ConfigError> = try {
+            .Ok(std.num.parse_u64(num_str)?)
+        } catch {
+            std.Malformed { .. } => .Err(.MalformedJson { at: start, message: "invalid integer literal" }),
+            std.Overflow { .. } => .Err(.MalformedJson { at: start, message: "integer out of u64 range" }),
+        }
+        match parsed {
+            .Ok(v) => .Ok(.UInt(v)),
+            .Err(e) => .Err(e),
+        }
+    }
+}
+
+fn JsonParser.parse_array(mut p: JsonParser) -> Result<JsonValue, ConfigError> {
+    if p.depth >= p.max_depth {
+        return .Err(.MaxDepthExceeded { max: p.max_depth })
+    }
+    p.depth = p.depth + 1
+    p.pos = p.pos + 1 // skip '['
+    let items: Vec<JsonValue> = []
+    p.skip_ws()
+    if p.peek() == .Some(93u8) { // ']'
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        return .Ok(.Array(items))
+    }
+    while true {
+        match p.bump_element() {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        p.skip_ws()
+        let val = match p.parse_value() {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        items.push(move val)
+        p.skip_ws()
+        match p.peek() {
+            .Some(44u8) => { // ','
+                p.pos = p.pos + 1
+            },
+            .Some(93u8) => { // ']'
+                p.pos = p.pos + 1
+                p.depth = p.depth - 1
+                return .Ok(.Array(items))
+            },
+            _ => return .Err(.MalformedJson { at: p.pos, message: "expected ',' or ']' in array" }),
+        }
+    }
+    .Err(.MalformedJson { at: p.pos, message: "unterminated array" })
+}
+
+fn object_has_key(entries: Vec<(str, JsonValue)>, key: str) -> bool {
+    for entry in entries {
+        if entry.0 == key {
+            return true
+        }
+    }
+    false
+}
+
+fn JsonParser.parse_object(mut p: JsonParser) -> Result<JsonValue, ConfigError> {
+    if p.depth >= p.max_depth {
+        return .Err(.MaxDepthExceeded { max: p.max_depth })
+    }
+    p.depth = p.depth + 1
+    p.pos = p.pos + 1 // skip '{'
+    let entries: Vec<(str, JsonValue)> = []
+    p.skip_ws()
+    if p.peek() == .Some(125u8) { // '}'
+        p.pos = p.pos + 1
+        p.depth = p.depth - 1
+        return .Ok(.Object(entries))
+    }
+    while true {
+        match p.bump_element() {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        p.skip_ws()
+        let key_at = p.pos
+        let key = match p.parse_string() {
+            .Ok(k) => k,
+            .Err(e) => return .Err(e),
+        }
+        if object_has_key(entries, key) {
+            return .Err(.MalformedJson { at: key_at, message: "duplicate object key '$key'" })
+        }
+        p.skip_ws()
+        if p.peek() != .Some(58u8) { // ':'
+            return .Err(.MalformedJson { at: p.pos, message: "expected ':' after object key" })
+        }
+        p.pos = p.pos + 1
+        p.skip_ws()
+        let val = match p.parse_value() {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        entries.push((key, move val))
+        p.skip_ws()
+        match p.peek() {
+            .Some(44u8) => { // ','
+                p.pos = p.pos + 1
+            },
+            .Some(125u8) => { // '}'
+                p.pos = p.pos + 1
+                p.depth = p.depth - 1
+                return .Ok(.Object(entries))
+            },
+            _ => return .Err(.MalformedJson { at: p.pos, message: "expected ',' or '}' in object" }),
+        }
+    }
+    .Err(.MalformedJson { at: p.pos, message: "unterminated object" })
+}
+
+fn JsonParser.parse_value(mut p: JsonParser) -> Result<JsonValue, ConfigError> {
+    p.skip_ws()
+    match p.peek() {
+        .None => .Err(.MalformedJson { at: p.pos, message: "unexpected end of input" }),
+        .Some(123u8) => p.parse_object(), // '{'
+        .Some(91u8) => p.parse_array(),   // '['
+        .Some(34u8) => match p.parse_string() { // '"'
+            .Ok(s) => .Ok(.Str(s)),
+            .Err(e) => .Err(e),
+        },
+        .Some(116u8) => match p.parse_literal("true") { // 't'
+            .Ok(_) => .Ok(.Bool(true)),
+            .Err(e) => .Err(e),
+        },
+        .Some(102u8) => match p.parse_literal("false") { // 'f'
+            .Ok(_) => .Ok(.Bool(false)),
+            .Err(e) => .Err(e),
+        },
+        .Some(110u8) => match p.parse_literal("null") { // 'n'
+            .Ok(_) => .Ok(.Null),
+            .Err(e) => .Err(e),
+        },
+        .Some(b) if b == 45u8 || is_ascii_digit(b) => p.parse_number(),
+        .Some(_) => .Err(.MalformedJson { at: p.pos, message: "unexpected character" }),
+    }
+}
+
+fn parse_json(input: str, max_bytes: u64, max_depth: u64) -> Result<JsonValue, ConfigError> {
+    if input.len() > max_bytes {
+        return .Err(.InputTooLarge { len: input.len(), max: max_bytes })
+    }
+    let raw = std.bytes.of_str(input)
+    let stripped = strip_line_comments(raw.view_of())
+    let p = JsonParser {
+        src: stripped,
+        pos: 0,
+        depth: 0,
+        max_depth,
+        elements: 0,
+        max_elements: MAX_JSON_ELEMENTS,
+    }
+    let value = match p.parse_value() {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    p.skip_ws()
+    if p.pos < p.src.len() {
+        return .Err(.MalformedJson { at: p.pos, message: "unexpected trailing content" })
+    }
+    .Ok(move value)
+}
+
+// ============================================================================
+// Schema decoding and validation
+// ============================================================================
+
+fn obj_find(entries: [(str, JsonValue)], key: str) -> Option<view JsonValue> {
+    for entry in entries {
+        if entry.0 == key {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+fn as_object(val: JsonValue, path: str) -> Result<[(str, JsonValue)], ConfigError> {
+    match val {
+        .Object(entries) => .Ok(entries.view_of()),
+        _ => .Err(.InvalidType { path: path.clone(), expected: "object" }),
+    }
+}
+
+fn as_array(val: JsonValue, path: str) -> Result<[JsonValue], ConfigError> {
+    match val {
+        .Array(items) => .Ok(items.view_of()),
+        _ => .Err(.InvalidType { path: path.clone(), expected: "array" }),
+    }
+}
+
+fn get_required_str(entries: [(str, JsonValue)], path: str, field: str) -> Result<str, ConfigError> {
+    match obj_find(entries, field) {
+        .None => .Err(.MissingField { path: path.clone(), field: field.clone() }),
+        .Some(v) => match v {
+            .Str(s) => .Ok(s.clone()),
+            _ => .Err(.InvalidType { path: "$path.$field", expected: "string" }),
+        },
+    }
+}
+
+fn get_optional_str(entries: [(str, JsonValue)], path: str, field: str) -> Result<Option<str>, ConfigError> {
+    match obj_find(entries, field) {
+        .None => .Ok(.None),
+        .Some(v) => match v {
+            .Null => .Ok(.None),
+            .Str(s) => .Ok(.Some(s.clone())),
+            _ => .Err(.InvalidType { path: "$path.$field", expected: "string or null" }),
+        },
+    }
+}
+
+fn get_optional_bool(entries: [(str, JsonValue)], path: str, field: str, default: bool) -> Result<bool, ConfigError> {
+    match obj_find(entries, field) {
+        .None => .Ok(default),
+        .Some(v) => match v {
+            .Bool(b) => .Ok(b),
+            _ => .Err(.InvalidType { path: "$path.$field", expected: "boolean" }),
+        },
+    }
+}
+
+fn get_optional_u64(entries: [(str, JsonValue)], path: str, field: str, default: u64) -> Result<u64, ConfigError> {
+    match obj_find(entries, field) {
+        .None => .Ok(default),
+        .Some(v) => match v {
+            .UInt(n) => .Ok(n),
+            .Int(_) => .Err(.InvalidValue { path: "$path.$field", message: "must be a non-negative integer" }),
+            _ => .Err(.InvalidType { path: "$path.$field", expected: "unsigned integer" }),
+        },
+    }
+}
+
+fn get_optional_duration_ns(
+    entries: [(str, JsonValue)],
+    path: str,
+    field: str,
+    default_ns: u64,
+) -> Result<u64, ConfigError> {
+    let raw = match get_optional_str(entries, path, field) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(e),
+    }
+    match raw {
+        .None => .Ok(default_ns),
+        .Some(s) => {
+            let ns = match parse_iso8601_duration_ns(s) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if ns == 0 {
+                return .Err(.InvalidValue { path: "$path.$field", message: "duration must be greater than zero" })
+            }
+            .Ok(ns)
+        },
+    }
+}
+
+fn validate_entity_name(path: str, name: str) -> Result<(), ConfigError> {
+    if name.len() == 0 {
+        return .Err(.InvalidEntityName { path: path.clone(), name: name.clone(), message: "must not be empty" })
+    }
+    if name.byte(0) == 47u8 || name.byte(name.len() - 1) == 47u8 { // '/'
+        return .Err(.InvalidEntityName { path: path.clone(), name: name.clone(), message: "must not start or end with '/'" })
+    }
+    let prev: u8 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_entity_name_byte(b) {
+            return .Err(.InvalidEntityName { path: path.clone(), name: name.clone(), message: "contains invalid character (allowed: A-Z, a-z, 0-9, '.', '_', '/', '-')" })
+        }
+        if b == 46u8 && prev == 46u8 { // '..'
+            return .Err(.InvalidEntityName { path: path.clone(), name: name.clone(), message: "must not contain '..'" })
+        }
+        if b == 47u8 && prev == 47u8 { // '//'
+            return .Err(.InvalidEntityName { path: path.clone(), name: name.clone(), message: "must not contain '//'" })
+        }
+        prev = b
+    }
+    .Ok(())
+}
+
+fn validate_rule_name(path: str, name: str) -> Result<(), ConfigError> {
+    if name == "$$Default" {
+        return .Ok(())
+    }
+    validate_entity_name(path, name)
+}
+
+fn get_optional_forward_target(
+    entries: [(str, JsonValue)],
+    path: str,
+    field: str,
+) -> Result<Option<str>, ConfigError> {
+    let raw = match get_optional_str(entries, path, field) {
+        .Ok(opt) => opt,
+        .Err(e) => return .Err(e),
+    }
+    match raw {
+        .None => .Ok(.None),
+        .Some(s) => {
+            if s.len() == 0 {
+                return .Ok(.None)
+            }
+            match validate_entity_name("$path.$field", s) {
+                .Ok(_) => .Ok(.Some(s)),
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+fn has_name_ci(names: Vec<str>, candidate: str) -> bool {
+    for n in names {
+        if eq_ascii_ci(n, candidate) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_correlation_properties(
+    entries: [(str, JsonValue)],
+    path: str,
+) -> Result<Vec<(str, str)>, ConfigError> {
+    let props: Vec<(str, str)> = []
+    for entry in entries {
+        let key = entry.0.clone()
+        let val_str = match entry.1 {
+            .Str(s) => s.clone(),
+            .UInt(n) => {
+                let s = ""
+                std.text.push_u64(mut s, n)
+                s
+            },
+            .Int(n) => {
+                let s = ""
+                std.text.push_i64(mut s, n)
+                s
+            },
+            .Bool(b) => if b { "true" } else { "false" },
+            _ => return .Err(.InvalidType { path: "$path.$key", expected: "string, integer, or boolean" }),
+        }
+        props.push((key, val_str))
+    }
+    .Ok(props)
+}
+
+fn parse_correlation_filter(
+    entries: [(str, JsonValue)],
+    path: str,
+) -> Result<FilterConfig, ConfigError> {
+    let content_type = match get_optional_str(entries, path, "ContentType") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let correlation_id = match get_optional_str(entries, path, "CorrelationId") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let label = match get_optional_str(entries, path, "Label") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let message_id = match get_optional_str(entries, path, "MessageId") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let reply_to = match get_optional_str(entries, path, "ReplyTo") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let reply_to_session_id = match get_optional_str(entries, path, "ReplyToSessionId") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let session_id = match get_optional_str(entries, path, "SessionId") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let to = match get_optional_str(entries, path, "To") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let properties: Vec<(str, str)> = match obj_find(entries, "Properties") {
+        .None => [],
+        .Some(v) => {
+            let prop_entries = match as_object(v, "$path.Properties") {
+                .Ok(e) => e,
+                .Err(err) => return .Err(err),
+            }
+            match parse_correlation_properties(prop_entries, "$path.Properties") {
+                .Ok(p) => p,
+                .Err(err) => return .Err(err),
+            }
+        },
+    }
+    .Ok(.Correlation {
+        content_type,
+        correlation_id,
+        label,
+        message_id,
+        reply_to,
+        reply_to_session_id,
+        session_id,
+        to,
+        properties,
+    })
+}
+
+fn parse_rule(val: JsonValue, path: str) -> Result<RuleConfig, ConfigError> {
+    let entries = match as_object(val, path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let name = match get_required_str(entries, path, "Name") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    match validate_rule_name("$path.Name", name) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(err),
+    }
+    let props_val = match obj_find(entries, "Properties") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { path: path.clone(), field: "Properties" }),
+    }
+    let props_path = "$path.Properties"
+    let props = match as_object(props_val, props_path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let filter_type = match get_required_str(props, props_path, "FilterType") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    let filter = if filter_type == "True" {
+        FilterConfig.True
+    } else if filter_type == "False" {
+        FilterConfig.False
+    } else if filter_type == "Correlation" {
+        let cf_val = match obj_find(props, "CorrelationFilter") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { path: props_path.clone(), field: "CorrelationFilter" }),
+        }
+        let cf_entries = match as_object(cf_val, "$props_path.CorrelationFilter") {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        match parse_correlation_filter(cf_entries, "$props_path.CorrelationFilter") {
+            .Ok(f) => f,
+            .Err(err) => return .Err(err),
+        }
+    } else if filter_type == "Sql" {
+        let sf_val = match obj_find(props, "SqlFilter") {
+            .Some(v) => v,
+            .None => return .Err(.MissingField { path: props_path.clone(), field: "SqlFilter" }),
+        }
+        let sf_path = "$props_path.SqlFilter"
+        let sf_entries = match as_object(sf_val, sf_path) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        }
+        let expr = match get_required_str(sf_entries, sf_path, "SqlExpression") {
+            .Ok(s) => s,
+            .Err(err) => return .Err(err),
+        }
+        if expr.len() == 0 {
+            return .Err(.InvalidValue { path: "$sf_path.SqlExpression", message: "must not be empty" })
+        }
+        FilterConfig.Sql { expression: expr }
+    } else {
+        return .Err(.UnknownFilterType { path: "$props_path.FilterType", filter_type })
+    }
+
+    let action: Option<SqlActionConfig> = match obj_find(props, "Action") {
+        .None => .None,
+        .Some(v) => match v {
+            .Null => .None,
+            _ => {
+                let act_path = "$props_path.Action"
+                let act_entries = match as_object(v, act_path) {
+                    .Ok(e) => e,
+                    .Err(err) => return .Err(err),
+                }
+                let expr = match get_required_str(act_entries, act_path, "SqlExpression") {
+                    .Ok(s) => s,
+                    .Err(err) => return .Err(err),
+                }
+                if expr.len() == 0 {
+                    return .Err(.InvalidValue { path: "$act_path.SqlExpression", message: "must not be empty" })
+                }
+                .Some(SqlActionConfig { expression: expr })
+            },
+        },
+    }
+    .Ok(RuleConfig { name, filter, action })
+}
+
+fn parse_subscription(val: JsonValue, path: str) -> Result<SubscriptionConfig, ConfigError> {
+    let entries = match as_object(val, path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let name = match get_required_str(entries, path, "Name") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    match validate_entity_name("$path.Name", name) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(err),
+    }
+    let empty_props: Vec<(str, JsonValue)> = []
+    let props_path = "$path.Properties"
+    let props = match obj_find(entries, "Properties") {
+        .None => empty_props.view_of(),
+        .Some(v) => match as_object(v, props_path) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        },
+    }
+    let lock_duration_ns = match get_optional_duration_ns(props, props_path, "LockDuration", DEFAULT_LOCK_DURATION_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let max_delivery_count = match get_optional_u64(props, props_path, "MaxDeliveryCount", DEFAULT_MAX_DELIVERY_COUNT) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    if max_delivery_count == 0 {
+        return .Err(.InvalidValue { path: "$props_path.MaxDeliveryCount", message: "must be at least 1" })
+    }
+    let default_message_ttl_ns = match get_optional_duration_ns(props, props_path, "DefaultMessageTimeToLive", DEFAULT_MESSAGE_TTL_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let dead_lettering_on_message_expiration = match get_optional_bool(props, props_path, "DeadLetteringOnMessageExpiration", DEFAULT_DEAD_LETTERING_ON_EXPIRATION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let requires_session = match get_optional_bool(props, props_path, "RequiresSession", DEFAULT_REQUIRES_SESSION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let forward_to = match get_optional_forward_target(props, props_path, "ForwardTo") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let forward_dead_lettered_messages_to = match get_optional_forward_target(props, props_path, "ForwardDeadLetteredMessagesTo") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+
+    let rules: Vec<RuleConfig> = []
+    let seen_rules: Vec<str> = []
+    match obj_find(entries, "Rules") {
+        .None => {},
+        .Some(rv) => {
+            let rule_items = match as_array(rv, "$path.Rules") {
+                .Ok(items) => items,
+                .Err(err) => return .Err(err),
+            }
+            for i in 0..rule_items.len() {
+                let rule = match parse_rule(rule_items[i], "$path.Rules[$i]") {
+                    .Ok(r) => r,
+                    .Err(err) => return .Err(err),
+                }
+                if has_name_ci(seen_rules, rule.name) {
+                    return .Err(.DuplicateEntity { kind: "rule", name: rule.name })
+                }
+                seen_rules.push(rule.name.clone())
+                rules.push(move rule)
+            }
+        },
+    }
+
+    .Ok(SubscriptionConfig {
+        name,
+        lock_duration_ns,
+        max_delivery_count,
+        default_message_ttl_ns,
+        dead_lettering_on_message_expiration,
+        requires_session,
+        forward_to,
+        forward_dead_lettered_messages_to,
+        rules,
+    })
+}
+
+fn parse_topic(val: JsonValue, path: str) -> Result<TopicConfig, ConfigError> {
+    let entries = match as_object(val, path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let name = match get_required_str(entries, path, "Name") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    match validate_entity_name("$path.Name", name) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(err),
+    }
+    let empty_props: Vec<(str, JsonValue)> = []
+    let props_path = "$path.Properties"
+    let props = match obj_find(entries, "Properties") {
+        .None => empty_props.view_of(),
+        .Some(v) => match as_object(v, props_path) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        },
+    }
+    let default_message_ttl_ns = match get_optional_duration_ns(props, props_path, "DefaultMessageTimeToLive", DEFAULT_MESSAGE_TTL_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let requires_duplicate_detection = match get_optional_bool(props, props_path, "RequiresDuplicateDetection", DEFAULT_REQUIRES_DUPLICATE_DETECTION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let duplicate_detection_window_ns = match get_optional_duration_ns(props, props_path, "DuplicateDetectionHistoryTimeWindow", DEFAULT_DUPLICATE_DETECTION_WINDOW_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+
+    let subscriptions: Vec<SubscriptionConfig> = []
+    let seen_subs: Vec<str> = []
+    match obj_find(entries, "Subscriptions") {
+        .None => {},
+        .Some(sv) => {
+            let sub_items = match as_array(sv, "$path.Subscriptions") {
+                .Ok(items) => items,
+                .Err(err) => return .Err(err),
+            }
+            for i in 0..sub_items.len() {
+                let sub = match parse_subscription(sub_items[i], "$path.Subscriptions[$i]") {
+                    .Ok(s) => s,
+                    .Err(err) => return .Err(err),
+                }
+                if has_name_ci(seen_subs, sub.name) {
+                    return .Err(.DuplicateEntity { kind: "subscription", name: sub.name })
+                }
+                seen_subs.push(sub.name.clone())
+                subscriptions.push(move sub)
+            }
+        },
+    }
+
+    .Ok(TopicConfig {
+        name,
+        default_message_ttl_ns,
+        requires_duplicate_detection,
+        duplicate_detection_window_ns,
+        subscriptions,
+    })
+}
+
+fn parse_queue(val: JsonValue, path: str) -> Result<QueueConfig, ConfigError> {
+    let entries = match as_object(val, path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let name = match get_required_str(entries, path, "Name") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    match validate_entity_name("$path.Name", name) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(err),
+    }
+    let empty_props: Vec<(str, JsonValue)> = []
+    let props_path = "$path.Properties"
+    let props = match obj_find(entries, "Properties") {
+        .None => empty_props.view_of(),
+        .Some(v) => match as_object(v, props_path) {
+            .Ok(e) => e,
+            .Err(err) => return .Err(err),
+        },
+    }
+    let lock_duration_ns = match get_optional_duration_ns(props, props_path, "LockDuration", DEFAULT_LOCK_DURATION_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let max_delivery_count = match get_optional_u64(props, props_path, "MaxDeliveryCount", DEFAULT_MAX_DELIVERY_COUNT) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    if max_delivery_count == 0 {
+        return .Err(.InvalidValue { path: "$props_path.MaxDeliveryCount", message: "must be at least 1" })
+    }
+    let default_message_ttl_ns = match get_optional_duration_ns(props, props_path, "DefaultMessageTimeToLive", DEFAULT_MESSAGE_TTL_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let dead_lettering_on_message_expiration = match get_optional_bool(props, props_path, "DeadLetteringOnMessageExpiration", DEFAULT_DEAD_LETTERING_ON_EXPIRATION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let requires_duplicate_detection = match get_optional_bool(props, props_path, "RequiresDuplicateDetection", DEFAULT_REQUIRES_DUPLICATE_DETECTION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let duplicate_detection_window_ns = match get_optional_duration_ns(props, props_path, "DuplicateDetectionHistoryTimeWindow", DEFAULT_DUPLICATE_DETECTION_WINDOW_NS) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let requires_session = match get_optional_bool(props, props_path, "RequiresSession", DEFAULT_REQUIRES_SESSION) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let forward_to = match get_optional_forward_target(props, props_path, "ForwardTo") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let forward_dead_lettered_messages_to = match get_optional_forward_target(props, props_path, "ForwardDeadLetteredMessagesTo") {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+
+    .Ok(QueueConfig {
+        name,
+        lock_duration_ns,
+        max_delivery_count,
+        default_message_ttl_ns,
+        dead_lettering_on_message_expiration,
+        requires_duplicate_detection,
+        duplicate_detection_window_ns,
+        requires_session,
+        forward_to,
+        forward_dead_lettered_messages_to,
+    })
+}
+
+fn parse_namespace(val: JsonValue, path: str) -> Result<NamespaceConfig, ConfigError> {
+    let entries = match as_object(val, path) {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let name = match get_required_str(entries, path, "Name") {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    match validate_entity_name("$path.Name", name) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(err),
+    }
+
+    let queues: Vec<QueueConfig> = []
+    let seen_entities: Vec<str> = []
+    match obj_find(entries, "Queues") {
+        .None => {},
+        .Some(qv) => {
+            let queue_items = match as_array(qv, "$path.Queues") {
+                .Ok(items) => items,
+                .Err(err) => return .Err(err),
+            }
+            for i in 0..queue_items.len() {
+                let q = match parse_queue(queue_items[i], "$path.Queues[$i]") {
+                    .Ok(item) => item,
+                    .Err(err) => return .Err(err),
+                }
+                if has_name_ci(seen_entities, q.name) {
+                    return .Err(.DuplicateEntity { kind: "queue", name: q.name })
+                }
+                seen_entities.push(q.name.clone())
+                queues.push(move q)
+            }
+        },
+    }
+
+    let topics: Vec<TopicConfig> = []
+    let total_rules: u64 = 0
+    match obj_find(entries, "Topics") {
+        .None => {},
+        .Some(tv) => {
+            let topic_items = match as_array(tv, "$path.Topics") {
+                .Ok(items) => items,
+                .Err(err) => return .Err(err),
+            }
+            for i in 0..topic_items.len() {
+                let t = match parse_topic(topic_items[i], "$path.Topics[$i]") {
+                    .Ok(item) => item,
+                    .Err(err) => return .Err(err),
+                }
+                if has_name_ci(seen_entities, t.name) {
+                    return .Err(.DuplicateEntity { kind: "topic", name: t.name })
+                }
+                for sub in t.subscriptions {
+                    total_rules = total_rules + sub.rules.len()
+                }
+                seen_entities.push(t.name.clone())
+                topics.push(move t)
+            }
+        },
+    }
+
+    let entity_count = queues.len() + topics.len()
+    if entity_count > MAX_ENTITIES_PER_NAMESPACE {
+        return .Err(.LimitExceeded { path: path.clone(), count: entity_count, max: MAX_ENTITIES_PER_NAMESPACE })
+    }
+    if total_rules > MAX_RULES_PER_NAMESPACE {
+        return .Err(.LimitExceeded { path: "$path.Topics.Rules", count: total_rules, max: MAX_RULES_PER_NAMESPACE })
+    }
+
+    .Ok(NamespaceConfig { name, queues, topics })
+}
+
+/// Parses and validates an official-emulator `Config.json` string with custom parser bounds.
+pub fn parse_config_with_limits(
+    input: str,
+    max_bytes: u64,
+    max_depth: u64,
+) -> Result<BrokerConfig, ConfigError> {
+    let root = match parse_json(input, max_bytes, max_depth) {
+        .Ok(v) => v,
+        .Err(err) => return .Err(err),
+    }
+    let root_entries = match as_object(root, "$") {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let user_val = match obj_find(root_entries, "UserConfig") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { path: "$", field: "UserConfig" }),
+    }
+    let user_entries = match as_object(user_val, "UserConfig") {
+        .Ok(e) => e,
+        .Err(err) => return .Err(err),
+    }
+    let ns_val = match obj_find(user_entries, "Namespaces") {
+        .Some(v) => v,
+        .None => return .Err(.MissingField { path: "UserConfig", field: "Namespaces" }),
+    }
+    let ns_items = match as_array(ns_val, "UserConfig.Namespaces") {
+        .Ok(items) => items,
+        .Err(err) => return .Err(err),
+    }
+
+    let namespaces: Vec<NamespaceConfig> = []
+    let seen_ns: Vec<str> = []
+    for i in 0..ns_items.len() {
+        let ns = match parse_namespace(ns_items[i], "UserConfig.Namespaces[$i]") {
+            .Ok(item) => item,
+            .Err(err) => return .Err(err),
+        }
+        if has_name_ci(seen_ns, ns.name) {
+            return .Err(.DuplicateEntity { kind: "namespace", name: ns.name })
+        }
+        seen_ns.push(ns.name.clone())
+        namespaces.push(move ns)
+    }
+
+    let logging_type = match obj_find(user_entries, "Logging") {
+        .None => DEFAULT_LOGGING_TYPE.clone(),
+        .Some(lv) => match lv {
+            .Null => DEFAULT_LOGGING_TYPE.clone(),
+            _ => {
+                let log_entries = match as_object(lv, "UserConfig.Logging") {
+                    .Ok(e) => e,
+                    .Err(err) => return .Err(err),
+                }
+                match get_optional_str(log_entries, "UserConfig.Logging", "Type") {
+                    .Ok(.Some(t)) => t,
+                    .Ok(.None) => DEFAULT_LOGGING_TYPE.clone(),
+                    .Err(err) => return .Err(err),
+                }
+            },
+        },
+    }
+
+    .Ok(BrokerConfig { namespaces, logging_type })
+}
+
+/// Parses and validates an official-emulator `Config.json` string using default safety limits.
+pub fn parse_config(input: str) -> Result<BrokerConfig, ConfigError> {
+    parse_config_with_limits(input, MAX_CONFIG_BYTES, MAX_JSON_DEPTH)
+}
+
+fn format_io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "file not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid path or argument",
+        .Other { code } => "OS error code $code",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected end of file",
+        .WouldBlock => "operation would block",
+        .NotPermitted => "operation not permitted",
+    }
+}
+
+/// Reads a `Config.json` file from disk (checking size before reading) and validates it.
+pub fn load_config_file(path: str) -> Result<BrokerConfig, ConfigError> needs { std.sys.Fs } {
+    let stat_result: Result<std.sys.Stat, ConfigError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(.IoError { path: path.clone(), message: format_io_kind(kind) }),
+    }
+    let stat = match stat_result {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    if stat.len > MAX_CONFIG_BYTES {
+        return .Err(.InputTooLarge { len: stat.len, max: MAX_CONFIG_BYTES })
+    }
+    let text_result: Result<str, ConfigError> = try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, path: _ } => .Err(.IoError { path: path.clone(), message: format_io_kind(kind) }),
+        std.Malformed { .. } => .Err(.InvalidUtf8 { message: "config file is not valid UTF-8" }),
+    }
+    let text = match text_result {
+        .Ok(s) => s,
+        .Err(err) => return .Err(err),
+    }
+    parse_config(text)
+}
+
+// ============================================================================
+// Unit tests
+// ============================================================================
+
+test "parse valid ISO-8601 durations" {
+    assert parse_iso8601_duration_ns("PT0S") == .Ok(0)
+    assert parse_iso8601_duration_ns("PT5S") == .Ok(5_000_000_000)
+    assert parse_iso8601_duration_ns("PT20S") == .Ok(20_000_000_000)
+    assert parse_iso8601_duration_ns("PT1M") == .Ok(60_000_000_000)
+    assert parse_iso8601_duration_ns("PT5M") == .Ok(300_000_000_000)
+    assert parse_iso8601_duration_ns("PT1H") == .Ok(3_600_000_000_000)
+    assert parse_iso8601_duration_ns("P1D") == .Ok(86_400_000_000_000)
+    assert parse_iso8601_duration_ns("P1DT2H3M4S") == .Ok(
+        86_400_000_000_000 + 2 * 3_600_000_000_000 + 3 * 60_000_000_000 + 4_000_000_000
+    )
+    assert parse_iso8601_duration_ns("PT1.5S") == .Ok(1_500_000_000)
+    assert parse_iso8601_duration_ns("PT0.000000001S") == .Ok(1)
+}
+
+test "reject invalid and overflowing ISO-8601 durations" {
+    assert parse_iso8601_duration_ns("").is_err()
+    assert parse_iso8601_duration_ns("P").is_err()
+    assert parse_iso8601_duration_ns("PT").is_err()
+    assert parse_iso8601_duration_ns("P1DT").is_err()
+    assert parse_iso8601_duration_ns("-PT5S").is_err()
+    assert parse_iso8601_duration_ns("PT-5S").is_err()
+    assert parse_iso8601_duration_ns("P1Y").is_err()
+    assert parse_iso8601_duration_ns("P1M").is_err()
+    assert parse_iso8601_duration_ns("PT1S2M").is_err()
+    assert parse_iso8601_duration_ns("PT1S2S").is_err()
+    assert parse_iso8601_duration_ns("PT1X").is_err()
+    assert parse_iso8601_duration_ns("PT.5S").is_err()
+    assert parse_iso8601_duration_ns("PT1.S").is_err()
+    assert parse_iso8601_duration_ns("PT0.0000000001S").is_err()
+    assert parse_iso8601_duration_ns("5S").is_err()
+    assert parse_iso8601_duration_ns("P99999999D").is_err()
+}
+
+test "parse full official-style Config.json with comments" {
+    let raw = r#"{
+  // Official emulator style config comment
+  "UserConfig": {
+    "Namespaces": [
+      {
+        "Name": "sbemulatorns",
+        "Queues": [
+          {
+            "Name": "orders",
+            "Properties": {
+              "LockDuration": "PT5S",
+              "MaxDeliveryCount": 5,
+              "DefaultMessageTimeToLive": "PT2H",
+              "DeadLetteringOnMessageExpiration": true,
+              "RequiresDuplicateDetection": true,
+              "DuplicateDetectionHistoryTimeWindow": "PT30S",
+              "RequiresSession": true,
+              "ForwardTo": "archive",
+              "ForwardDeadLetteredMessagesTo": "dlq-sink"
+            }
+          },
+          {
+            "Name": "archive",
+            "Properties": {
+              "ForwardTo": "",
+              "ForwardDeadLetteredMessagesTo": ""
+            }
+          },
+          {
+            "Name": "dlq-sink"
+          }
+        ],
+        "Topics": [
+          {
+            "Name": "events/orders",
+            "Properties": {
+              "DefaultMessageTimeToLive": "P1DT2H",
+              "RequiresDuplicateDetection": true,
+              "DuplicateDetectionHistoryTimeWindow": "PT1M"
+            },
+            "Subscriptions": [
+              {
+                "Name": "sub-corr",
+                "Properties": {
+                  "LockDuration": "PT15S",
+                  "MaxDeliveryCount": 4,
+                  "RequiresSession": true,
+                  "DeadLetteringOnMessageExpiration": true,
+                  "ForwardTo": "archive",
+                  "ForwardDeadLetteredMessagesTo": "dlq-sink"
+                },
+                "Rules": [
+                  {
+                    "Name": "corr-rule",
+                    "Properties": {
+                      "FilterType": "Correlation",
+                      "CorrelationFilter": {
+                        "ContentType": "application/json",
+                        "CorrelationId": "corr-1",
+                        "Label": "created",
+                        "MessageId": "msg-1",
+                        "ReplyTo": "reply-q",
+                        "ReplyToSessionId": "rs-1",
+                        "SessionId": "sess-1",
+                        "To": "dest-1",
+                        "Properties": {
+                          "region": "eu-west",
+                          "priority": 2,
+                          "delta": -7,
+                          "vip": true
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "Name": "sql-rule",
+                    "Properties": {
+                      "FilterType": "Sql",
+                      "SqlFilter": {
+                        "SqlExpression": "priority >= 2 AND region = 'eu-west'"
+                      },
+                      "Action": {
+                        "SqlExpression": "SET handled = true"
+                      }
+                    }
+                  },
+                  {
+                    "Name": "$Default",
+                    "Properties": {
+                      "FilterType": "True"
+                    }
+                  },
+                  {
+                    "Name": "drop-all",
+                    "Properties": {
+                      "FilterType": "False"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    ],
+    "Logging": {
+      "Type": "Console"
+    }
+  }
+}"#
+    let cfg = match parse_config(raw) {
+        .Ok(c) => c,
+        .Err(e) => {
+            dbg(e.format())
+            assert false
+            return
+        },
+    }
+    assert cfg.logging_type == "Console"
+    assert cfg.namespaces.len() == 1
+    let ns = cfg.namespaces[0]
+    assert ns.name == "sbemulatorns"
+    assert ns.queues.len() == 3
+    let orders = ns.queues[0]
+    assert orders.name == "orders"
+    assert orders.lock_duration_ns == 5_000_000_000
+    assert orders.max_delivery_count == 5
+    assert orders.default_message_ttl_ns == 7_200_000_000_000
+    assert orders.dead_lettering_on_message_expiration
+    assert orders.requires_duplicate_detection
+    assert orders.duplicate_detection_window_ns == 30_000_000_000
+    assert orders.requires_session
+    assert orders.forward_to == .Some("archive")
+    assert orders.forward_dead_lettered_messages_to == .Some("dlq-sink")
+    assert ns.queues[1].forward_to == .None
+    assert ns.queues[1].forward_dead_lettered_messages_to == .None
+
+    assert ns.topics.len() == 1
+    let topic = ns.topics[0]
+    assert topic.name == "events/orders"
+    assert topic.default_message_ttl_ns == 86_400_000_000_000 + 7_200_000_000_000
+    assert topic.requires_duplicate_detection
+    assert topic.duplicate_detection_window_ns == 60_000_000_000
+    assert topic.subscriptions.len() == 1
+    let sub = topic.subscriptions[0]
+    assert sub.name == "sub-corr"
+    assert sub.lock_duration_ns == 15_000_000_000
+    assert sub.max_delivery_count == 4
+    assert sub.requires_session
+    assert sub.dead_lettering_on_message_expiration
+    assert sub.forward_to == .Some("archive")
+    assert sub.forward_dead_lettered_messages_to == .Some("dlq-sink")
+    assert sub.rules.len() == 4
+
+    match sub.rules[0].filter {
+        .Correlation { content_type, correlation_id, label, message_id, reply_to, reply_to_session_id, session_id, to, properties } => {
+            assert content_type == .Some("application/json")
+            assert correlation_id == .Some("corr-1")
+            assert label == .Some("created")
+            assert message_id == .Some("msg-1")
+            assert reply_to == .Some("reply-q")
+            assert reply_to_session_id == .Some("rs-1")
+            assert session_id == .Some("sess-1")
+            assert to == .Some("dest-1")
+            assert properties == [
+                ("region", "eu-west"),
+                ("priority", "2"),
+                ("delta", "-7"),
+                ("vip", "true"),
+            ]
+        },
+        _ => assert false,
+    }
+    assert sub.rules[0].action == .None
+
+    match sub.rules[1].filter {
+        .Sql { expression } => assert expression == "priority >= 2 AND region = 'eu-west'",
+        _ => assert false,
+    }
+    assert sub.rules[1].action == .Some(SqlActionConfig { expression: "SET handled = true" })
+    assert sub.rules[2].name == "$$Default"
+    assert sub.rules[2].filter == .True
+    assert sub.rules[3].filter == .False
+}
+
+test "parse minimal Config.json applies emulator defaults" {
+    let raw = r#"{
+        "UserConfig": {
+            "Namespaces": [
+                {
+                    "Name": "ns1",
+                    "Queues": [{ "Name": "orders" }],
+                    "Topics": [
+                        {
+                            "Name": "t1",
+                            "Subscriptions": [{ "Name": "s1" }]
+                        }
+                    ]
+                }
+            ]
+        }
+    }"#
+    let cfg = match parse_config(raw) {
+        .Ok(c) => c,
+        .Err(e) => {
+            dbg(e.format())
+            assert false
+            return
+        },
+    }
+    assert cfg.logging_type == "File"
+    let q = cfg.namespaces[0].queues[0]
+    assert q.name == "orders"
+    assert q.lock_duration_ns == 60_000_000_000
+    assert q.max_delivery_count == 3
+    assert q.default_message_ttl_ns == 3_600_000_000_000
+    assert !q.dead_lettering_on_message_expiration
+    assert !q.requires_duplicate_detection
+    assert q.duplicate_detection_window_ns == 20_000_000_000
+    assert !q.requires_session
+    assert q.forward_to == .None
+    assert q.forward_dead_lettered_messages_to == .None
+
+    let t = cfg.namespaces[0].topics[0]
+    assert t.default_message_ttl_ns == 3_600_000_000_000
+    assert !t.requires_duplicate_detection
+    assert t.duplicate_detection_window_ns == 20_000_000_000
+
+    let s = t.subscriptions[0]
+    assert s.lock_duration_ns == 60_000_000_000
+    assert s.max_delivery_count == 3
+    assert s.default_message_ttl_ns == 3_600_000_000_000
+    assert !s.dead_lettering_on_message_expiration
+    assert !s.requires_session
+    assert s.rules.len() == 0
+}
+
+test "default_single_queue fallback builds orders queue" {
+    let cfg = BrokerConfig.default_single_queue("orders", 5_000_000_000, 10)
+    assert cfg.logging_type == "File"
+    assert cfg.namespaces.len() == 1
+    assert cfg.namespaces[0].name == "sbemulatorns"
+    assert cfg.namespaces[0].queues.len() == 1
+    assert cfg.namespaces[0].topics.len() == 0
+    let q = cfg.namespaces[0].queues[0]
+    assert q.name == "orders"
+    assert q.lock_duration_ns == 5_000_000_000
+    assert q.max_delivery_count == 10
+    assert q.default_message_ttl_ns == DEFAULT_MESSAGE_TTL_NS
+    assert q.duplicate_detection_window_ns == DEFAULT_DUPLICATE_DETECTION_WINDOW_NS
+}
+
+test "comments inside JSON strings are preserved" {
+    let raw = r#"{
+        "UserConfig": {
+            "Namespaces": [{
+                "Name": "ns1",
+                "Topics": [{
+                    "Name": "t1",
+                    "Subscriptions": [{
+                        "Name": "s1",
+                        "Rules": [{
+                            "Name": "r1",
+                            "Properties": {
+                                "FilterType": "Correlation",
+                                "CorrelationFilter": {
+                                    "To": "https://example.local/a//b"
+                                }
+                            }
+                        }]
+                    }]
+                }]
+            }]
+        }
+    }"#
+    let cfg = match parse_config(raw) {
+        .Ok(c) => c,
+        .Err(e) => {
+            dbg(e.format())
+            assert false
+            return
+        },
+    }
+    match cfg.namespaces[0].topics[0].subscriptions[0].rules[0].filter {
+        .Correlation { to, .. } => assert to == .Some("https://example.local/a//b"),
+        _ => assert false,
+    }
+}
+
+test "reject malformed JSON, size limit, and excessive nesting" {
+    assert parse_config("{").is_err()
+    assert parse_config(r#"{"a": 1,}"#).is_err()
+    assert parse_config(r#"{"a": 01}"#).is_err()
+    assert parse_config(r#"{"a": 1} extra"#).is_err()
+    assert parse_config(r#"{"a": 1, "a": 2}"#).is_err()
+    assert parse_config_with_limits("{}", 1, 32).is_err()
+
+    let nested = ""
+    for _ in 0..40 { nested.push("[") }
+    for _ in 0..40 { nested.push("]") }
+    assert parse_config(nested) is .Err(.MaxDepthExceeded { .. })
+}
+
+test "reject missing fields, duplicate names, invalid names, bad values, and unknown filter" {
+    // Missing UserConfig / Namespaces
+    assert parse_config("{}") is .Err(.MissingField { .. })
+    assert parse_config(r#"{"UserConfig": {}}"#) is .Err(.MissingField { .. })
+
+    // Duplicate queue names (case-insensitive)
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"orders"},{"Name":"Orders"}]}]}}"#) is .Err(.DuplicateEntity { .. })
+
+    // Queue and topic sharing same name in a namespace
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"shared"}],"Topics":[{"Name":"shared"}]}]}}"#) is .Err(.DuplicateEntity { .. })
+
+    // Duplicate subscription names
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Topics":[{"Name":"t","Subscriptions":[{"Name":"s1"},{"Name":"s1"}]}]}]}}"#) is .Err(.DuplicateEntity { .. })
+
+    // Invalid entity names
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":""}]}]}}"#) is .Err(.InvalidEntityName { .. })
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"/orders"}]}]}}"#) is .Err(.InvalidEntityName { .. })
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"orders/"}]}]}}"#) is .Err(.InvalidEntityName { .. })
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"a..b"}]}]}}"#) is .Err(.InvalidEntityName { .. })
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"bad name"}]}]}}"#) is .Err(.InvalidEntityName { .. })
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"bad$name"}]}]}}"#) is .Err(.InvalidEntityName { .. })
+
+    // MaxDeliveryCount == 0
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"q","Properties":{"MaxDeliveryCount":0}}]}]}}"#) is .Err(.InvalidValue { .. })
+
+    // LockDuration == PT0S
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"q","Properties":{"LockDuration":"PT0S"}}]}]}}"#) is .Err(.InvalidValue { .. })
+
+    // Unknown filter type
+    assert parse_config(r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Topics":[{"Name":"t","Subscriptions":[{"Name":"s","Rules":[{"Name":"r","Properties":{"FilterType":"Regex"}}]}]}]}]}}"#) is .Err(.UnknownFilterType { .. })
+
+    // Excessive queues + topics (> 50)
+    let qs = "["
+    for i in 0..51 {
+        if i > 0 { qs.push(",") }
+        qs.push(r#"{"Name":"q"#)
+        std.text.push_u64(mut qs, i)
+        qs.push(r#""}"#)
+    }
+    qs.push("]")
+    let too_many = r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":"#
+    too_many.push(qs)
+    too_many.push("}]}}")
+    assert parse_config(too_many) is .Err(.LimitExceeded { .. })
+
+    // Excessive rules (> 1000)
+    let rs = "["
+    for i in 0..1001 {
+        if i > 0 { rs.push(",") }
+        rs.push(r#"{"Name":"r"#)
+        std.text.push_u64(mut rs, i)
+        rs.push(r#"","Properties":{"FilterType":"True"}}"#)
+    }
+    rs.push("]")
+    let too_many_rules = r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Topics":[{"Name":"t","Subscriptions":[{"Name":"s","Rules":"#
+    too_many_rules.push(rs)
+    too_many_rules.push("}]}]}]}}")
+    assert parse_config(too_many_rules) is .Err(.LimitExceeded { .. })
+}
+
+test "load_config_file reads from MemFs and reports missing file" {
+    provide { std.sys.MemFs } {
+        let missing = load_config_file("missing.json")
+        assert missing is .Err(.IoError { .. })
+
+        let json = r#"{"UserConfig":{"Namespaces":[{"Name":"ns","Queues":[{"Name":"orders","Properties":{"LockDuration":"PT5S"}}]}]}}"#
+        std.sys.Fs.write("Config.json", std.bytes.of_str(json))?
+        let cfg = match load_config_file("Config.json") {
+            .Ok(c) => c,
+            .Err(e) => {
+                dbg(e.format())
+                assert false
+                return
+            },
+        }
+        assert cfg.namespaces[0].queues[0].name == "orders"
+        assert cfg.namespaces[0].queues[0].lock_duration_ns == 5_000_000_000
+    }
+}
