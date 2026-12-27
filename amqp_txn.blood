@@ -1,0 +1,1158 @@
+namespace servicebus_blood.amqp_txn
+
+// =============================================================================
+// OASIS AMQP 1.0 Part 4 Transactions Constants (Part 4.5)
+// =============================================================================
+
+/// AMQP 1.0 transaction composite type descriptors (OASIS Part 4.5).
+pub const DESC_COORDINATOR: u64 = 0x30
+pub const DESC_DECLARE: u64 = 0x31
+pub const DESC_DISCHARGE: u64 = 0x32
+pub const DESC_DECLARED: u64 = 0x33
+pub const DESC_TRANSACTIONAL_STATE: u64 = 0x34
+
+/// Symbolic descriptors for OASIS AMQP 1.0 Part 4.5 transaction types.
+pub const SYM_COORDINATOR: str = "amqp:coordinator:list"
+pub const SYM_DECLARE: str = "amqp:declare:list"
+pub const SYM_DISCHARGE: str = "amqp:discharge:list"
+pub const SYM_DECLARED: str = "amqp:declared:list"
+pub const SYM_TRANSACTIONAL_STATE: str = "amqp:transactional-state:list"
+
+/// AMQP 1.0 transaction capability symbols (OASIS Part 4.5.5).
+pub const CAP_LOCAL_TRANSACTIONS: str = "amqp:local-transactions"
+
+/// AMQP 1.0 transaction error condition symbols (OASIS Part 4.5.6).
+pub const TXN_ERROR_UNKNOWN_ID: str = "amqp:transaction:unknown-id"
+pub const TXN_ERROR_ROLLBACK: str = "amqp:transaction:rollback"
+pub const TXN_ERROR_TIMEOUT: str = "amqp:transaction:timeout"
+
+/// Default bounds for `TxnManager`.
+pub const DEFAULT_MAX_ACTIVE_TXNS: u64 = 64
+pub const DEFAULT_MAX_OPS_PER_TXN: u64 = 1024
+
+/// Fixed byte length of generated `txn-id` values: ASCII `"SBTX"` + big-endian `u64`.
+pub const TXN_ID_LEN: u64 = 12
+
+// =============================================================================
+// Transaction Errors & Wire Types (OASIS AMQP 1.0 Part 4.5)
+// =============================================================================
+
+/// Resource bounds enforced by `TxnManager`.
+@derive(Copy, Eq, Show)
+pub struct TxnLimits {
+    pub max_active_txns: u64 = DEFAULT_MAX_ACTIVE_TXNS,
+    pub max_ops_per_txn: u64 = DEFAULT_MAX_OPS_PER_TXN,
+}
+
+/// Typed errors returned by AMQP transaction decoding and coordinator management.
+@derive(Copy, Eq, Show)
+pub enum TxnError {
+    TooManyTransactions,
+    TooManyOperations,
+    UnknownTransaction,
+    AlreadyDischarged,
+    InvalidCoordinatorCommand,
+    ValidationFailed,
+}
+
+/// Maps a `TxnError` to the corresponding OASIS AMQP 1.0 transaction error condition symbol.
+pub fn txn_error_condition(err: TxnError) -> str {
+    match err {
+        .UnknownTransaction | .AlreadyDischarged => TXN_ERROR_UNKNOWN_ID,
+        .TooManyTransactions | .TooManyOperations | .InvalidCoordinatorCommand | .ValidationFailed => TXN_ERROR_ROLLBACK,
+    }
+}
+
+/// AMQP `coordinator` target composite type (descriptor `0x30`, `amqp:coordinator:list`).
+@derive(Eq)
+pub struct Coordinator {
+    pub capabilities: Vec<str> = [],
+}
+
+/// AMQP `declare` message body composite type (descriptor `0x31`, `amqp:declare:list`).
+@derive(Eq)
+pub struct Declare {
+    pub global_id: Option<Vec<u8>> = .None,
+}
+
+/// AMQP `discharge` message body composite type (descriptor `0x32`, `amqp:discharge:list`).
+@derive(Eq)
+pub struct Discharge {
+    pub txn_id: Vec<u8>,
+    pub fail_txn: bool = false,
+}
+
+/// AMQP `declared` delivery outcome composite type (descriptor `0x33`, `amqp:declared:list`).
+@derive(Eq)
+pub struct Declared {
+    pub txn_id: Vec<u8>,
+}
+
+/// AMQP `transactional-state` delivery state composite type (descriptor `0x34`, `amqp:transactional-state:list`).
+@derive(Eq)
+pub struct TransactionalState {
+    pub txn_id: Vec<u8>,
+    pub outcome: Option<servicebus_blood.amqp_links.DeliveryOutcome> = .None,
+}
+
+/// Decoded command carried in a coordinator link `Transfer` body.
+@derive(Eq)
+pub enum CoordinatorCommand {
+    Declare(Declare),
+    Discharge(Discharge),
+}
+
+// =============================================================================
+// Transaction Staging & Manager Types
+// =============================================================================
+
+/// Settlement action staged inside an active transaction.
+@derive(Eq)
+pub enum TxnSettlement {
+    Complete,
+    Abandon,
+    DeadLetter(str),
+    Defer,
+}
+
+/// Transactional send operation (supports direct sends and Service Bus send-via).
+@derive(Eq)
+pub struct TxnSend {
+    pub entity: str,
+    pub via_entity: Option<str> = .None,
+    pub body: Vec<u8>,
+    pub message_id: Option<str> = .None,
+    pub raw_payload: Vec<u8> = [],
+}
+
+/// Transactional settlement operation referencing an entity lock token.
+@derive(Eq)
+pub struct TxnSettle {
+    pub entity: str,
+    pub lock_token: u64,
+    pub outcome: TxnSettlement,
+}
+
+/// Operation staged inside an active transaction.
+@derive(Eq)
+pub enum TxnOp {
+    Send {
+        entity: str,
+        via_entity: Option<str>,
+        body: Vec<u8>,
+        message_id: Option<str>,
+        raw_payload: Vec<u8>,
+    },
+    Settle {
+        entity: str,
+        lock_token: u64,
+        outcome: TxnSettlement,
+    },
+}
+
+/// Identifies an entity-scoped lock token for pre-commit validation.
+@derive(Eq)
+pub struct EntityLock {
+    pub entity: str,
+    pub lock_token: u64,
+}
+
+/// Result of discharging an active transaction.
+@derive(Eq)
+pub enum TxnDischargeResult {
+    Committed { ops: Vec<TxnOp> },
+    RolledBack { discarded_sends: u64, discarded_settlements: u64 },
+}
+
+/// Output produced by handling a coordinator link `Transfer`.
+@derive(Eq)
+pub struct CoordinatorTransferResult {
+    /// Encoded `Declared(txn_id)`, `Accepted`, or `Rejected(...)` outcome `AmqpValue`.
+    pub outcome: servicebus_blood.amqp_codec.AmqpValue,
+    /// Populated when the transfer was a `Discharge` that succeeded (commit or rollback).
+    pub discharge: Option<TxnDischargeResult>,
+}
+
+// =============================================================================
+// Descriptor & Field Helpers
+// =============================================================================
+
+fn descriptor_code(desc: servicebus_blood.amqp_codec.AmqpValue) -> Option<u64> {
+    match desc {
+        .ULong(n) => .Some(n),
+        .Symbol(name) => {
+            if name == SYM_COORDINATOR { .Some(DESC_COORDINATOR) }
+            else if name == SYM_DECLARE { .Some(DESC_DECLARE) }
+            else if name == SYM_DISCHARGE { .Some(DESC_DISCHARGE) }
+            else if name == SYM_DECLARED { .Some(DESC_DECLARED) }
+            else if name == SYM_TRANSACTIONAL_STATE { .Some(DESC_TRANSACTIONAL_STATE) }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn decode_symbols_multiple(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<Vec<str>, TxnError> {
+    match val {
+        .Null => .Ok([]),
+        .Symbol(s) => .Ok([s.clone()]),
+        .Array { constructor, values } => {
+            if constructor != 0xa3 && constructor != 0xb3 {
+                return .Err(.InvalidCoordinatorCommand)
+            }
+            let out = Vec.with_capacity<str>(values.len())
+            for item in values {
+                match item {
+                    .Symbol(s) => out.push(s.clone()),
+                    _ => return .Err(.InvalidCoordinatorCommand),
+                }
+            }
+            .Ok(move out)
+        },
+        .List(values) => {
+            let out = Vec.with_capacity<str>(values.len())
+            for item in values {
+                match item {
+                    .Symbol(s) => out.push(s.clone()),
+                    _ => return .Err(.InvalidCoordinatorCommand),
+                }
+            }
+            .Ok(move out)
+        },
+        _ => .Err(.InvalidCoordinatorCommand),
+    }
+}
+
+fn opt_binary_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Result<Option<Vec<u8>>, TxnError> {
+    if idx >= fields.len() { return .Ok(.None) }
+    match fields[idx] {
+        .Null => .Ok(.None),
+        .Binary(b) => .Ok(.Some(b.clone())),
+        _ => .Err(.InvalidCoordinatorCommand),
+    }
+}
+
+fn req_binary_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Result<Vec<u8>, TxnError> {
+    if idx >= fields.len() { return .Err(.InvalidCoordinatorCommand) }
+    match fields[idx] {
+        .Binary(b) => .Ok(b.clone()),
+        _ => .Err(.InvalidCoordinatorCommand),
+    }
+}
+
+fn opt_bool_field(fields: [servicebus_blood.amqp_codec.AmqpValue], idx: u64) -> Result<Option<bool>, TxnError> {
+    if idx >= fields.len() { return .Ok(.None) }
+    match fields[idx] {
+        .Null => .Ok(.None),
+        .Bool(b) => .Ok(.Some(b)),
+        _ => .Err(.InvalidCoordinatorCommand),
+    }
+}
+
+// =============================================================================
+// AMQP Transaction Wire Encode / Decode (OASIS Part 4.5)
+// =============================================================================
+
+/// Encodes a `Coordinator` target (`0x30`, `amqp:coordinator:list`).
+pub fn encode_coordinator(coord: Coordinator) -> servicebus_blood.amqp_codec.AmqpValue {
+    let caps_val: servicebus_blood.amqp_codec.AmqpValue = if coord.capabilities.is_empty() {
+        .Null
+    } else {
+        let items = Vec.with_capacity<servicebus_blood.amqp_codec.AmqpValue>(coord.capabilities.len())
+        for cap in coord.capabilities {
+            items.push(.Symbol(cap.clone()))
+        }
+        .Array { constructor: 0xa3, values: move items }
+    }
+    .Described(.ULong(DESC_COORDINATOR), .List([move caps_val]))
+}
+
+/// Decodes a `Coordinator` target (`0x30`, `amqp:coordinator:list`).
+pub fn decode_coordinator(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<Coordinator, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    if descriptor_code(desc) != .Some(DESC_COORDINATOR) {
+        return .Err(.InvalidCoordinatorCommand)
+    }
+    let .List(fields) = body else { return .Err(.InvalidCoordinatorCommand) }
+    if fields.is_empty() {
+        return .Ok(Coordinator { capabilities: [] })
+    }
+    match decode_symbols_multiple(fields[0].clone()) {
+        .Ok(capabilities) => .Ok(Coordinator { capabilities: move capabilities }),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Returns `true` when `val` is a valid AMQP `coordinator` target (`0x30` or `amqp:coordinator:list`).
+pub fn is_coordinator_target(val: servicebus_blood.amqp_codec.AmqpValue) -> bool {
+    decode_coordinator(val).is_ok()
+}
+
+/// Encodes a `Declare` command (`0x31`, `amqp:declare:list`).
+pub fn encode_declare(decl: Declare) -> servicebus_blood.amqp_codec.AmqpValue {
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match decl.global_id {
+        .None => [],
+        .Some(gid) => [.Binary(gid.clone())],
+    }
+    .Described(.ULong(DESC_DECLARE), .List(move fields))
+}
+
+/// Decodes a `Declare` command (`0x31`, `amqp:declare:list`).
+pub fn decode_declare(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<Declare, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    if descriptor_code(desc) != .Some(DESC_DECLARE) {
+        return .Err(.InvalidCoordinatorCommand)
+    }
+    let .List(fields) = body else { return .Err(.InvalidCoordinatorCommand) }
+    match opt_binary_field(fields, 0) {
+        .Ok(global_id) => .Ok(Declare { global_id: move global_id }),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Encodes a `Discharge` command (`0x32`, `amqp:discharge:list`).
+pub fn encode_discharge(disch: Discharge) -> servicebus_blood.amqp_codec.AmqpValue {
+    .Described(.ULong(DESC_DISCHARGE), .List([
+        .Binary(disch.txn_id.clone()),
+        .Bool(disch.fail_txn),
+    ]))
+}
+
+/// Decodes a `Discharge` command (`0x32`, `amqp:discharge:list`).
+pub fn decode_discharge(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<Discharge, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    if descriptor_code(desc) != .Some(DESC_DISCHARGE) {
+        return .Err(.InvalidCoordinatorCommand)
+    }
+    let .List(fields) = body else { return .Err(.InvalidCoordinatorCommand) }
+    let txn_id = match req_binary_field(fields, 0) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    let fail_txn = match opt_bool_field(fields, 1) {
+        .Ok(opt) => opt ?? false,
+        .Err(err) => return .Err(err),
+    }
+    .Ok(Discharge { txn_id: move txn_id, fail_txn })
+}
+
+/// Encodes a `Declared` delivery outcome (`0x33`, `amqp:declared:list`).
+pub fn encode_declared(declared: Declared) -> servicebus_blood.amqp_codec.AmqpValue {
+    .Described(.ULong(DESC_DECLARED), .List([
+        .Binary(declared.txn_id.clone()),
+    ]))
+}
+
+/// Decodes a `Declared` delivery outcome (`0x33`, `amqp:declared:list`).
+pub fn decode_declared(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<Declared, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    if descriptor_code(desc) != .Some(DESC_DECLARED) {
+        return .Err(.InvalidCoordinatorCommand)
+    }
+    let .List(fields) = body else { return .Err(.InvalidCoordinatorCommand) }
+    match req_binary_field(fields, 0) {
+        .Ok(txn_id) => .Ok(Declared { txn_id: move txn_id }),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Encodes a `TransactionalState` delivery state (`0x34`, `amqp:transactional-state:list`).
+pub fn encode_transactional_state(state: TransactionalState) -> servicebus_blood.amqp_codec.AmqpValue {
+    let fields: Vec<servicebus_blood.amqp_codec.AmqpValue> = match state.outcome {
+        .None => [.Binary(state.txn_id.clone())],
+        .Some(outcome) => [
+            .Binary(state.txn_id.clone()),
+            servicebus_blood.amqp_links.encode_outcome(outcome),
+        ],
+    }
+    .Described(.ULong(DESC_TRANSACTIONAL_STATE), .List(move fields))
+}
+
+/// Decodes a `TransactionalState` delivery state (`0x34`, `amqp:transactional-state:list`).
+pub fn decode_transactional_state(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<TransactionalState, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    if descriptor_code(desc) != .Some(DESC_TRANSACTIONAL_STATE) {
+        return .Err(.InvalidCoordinatorCommand)
+    }
+    let .List(fields) = body else { return .Err(.InvalidCoordinatorCommand) }
+    let txn_id = match req_binary_field(fields, 0) {
+        .Ok(id) => id,
+        .Err(err) => return .Err(err),
+    }
+    let outcome: Option<servicebus_blood.amqp_links.DeliveryOutcome> = if fields.len() > 1 {
+        match try servicebus_blood.amqp_links.decode_outcome_value(fields[1].clone()) {
+            .Ok(opt) => opt,
+            .Err(_) => return .Err(.InvalidCoordinatorCommand),
+        }
+    } else {
+        .None
+    }
+    .Ok(TransactionalState { txn_id: move txn_id, outcome: move outcome })
+}
+
+/// Decodes either a `Declare (0x31)` or `Discharge (0x32)` coordinator command from an `AmqpValue`.
+pub fn decode_coordinator_command(val: servicebus_blood.amqp_codec.AmqpValue) -> Result<CoordinatorCommand, TxnError> {
+    let .Described(desc, body) = val else { return .Err(.InvalidCoordinatorCommand) }
+    match descriptor_code(desc) {
+        .Some(DESC_DECLARE) => {
+            match decode_declare(.Described(.ULong(DESC_DECLARE), body.clone())) {
+                .Ok(d) => .Ok(.Declare(move d)),
+                .Err(err) => .Err(err),
+            }
+        },
+        .Some(DESC_DISCHARGE) => {
+            match decode_discharge(.Described(.ULong(DESC_DISCHARGE), body.clone())) {
+                .Ok(d) => .Ok(.Discharge(move d)),
+                .Err(err) => .Err(err),
+            }
+        },
+        _ => .Err(.InvalidCoordinatorCommand),
+    }
+}
+
+/// Extracts a coordinator command from an AMQP message payload carrying an `amqp-value (0x77)` section.
+pub fn decode_coordinator_message_body(
+    payload: [u8],
+    limits: servicebus_blood.amqp_codec.DecodeLimits,
+) -> Result<CoordinatorCommand, TxnError> {
+    let sections = match try servicebus_blood.amqp_codec.decode_message(payload.to_vec(), limits) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.InvalidCoordinatorCommand),
+    }
+    let found: Option<servicebus_blood.amqp_codec.AmqpValue> = .None
+    for section in sections {
+        match section {
+            .AmqpValue(v) => {
+                if found.is_some() { return .Err(.InvalidCoordinatorCommand) }
+                found = .Some(v.clone())
+            },
+            .Header(_) | .Properties(_) | .ApplicationProperties(_) => {},
+            .Data(_) => return .Err(.InvalidCoordinatorCommand),
+        }
+    }
+    let .Some(body) = found else { return .Err(.InvalidCoordinatorCommand) }
+    decode_coordinator_command(body)
+}
+
+/// Maps an AMQP `DeliveryOutcome` to a staged `TxnSettlement`.
+///
+/// Matches Azure Service Bus AMQP semantics:
+/// - `Accepted` -> `Complete`
+/// - `Released` -> `Abandon`
+/// - `Modified { undeliverable_here: true, .. }` -> `Defer`
+/// - `Modified { undeliverable_here: false, .. }` -> `Abandon`
+/// - `Rejected(err)` -> `DeadLetter(err.condition)` (or `"Rejected"` when unspecified)
+pub fn outcome_to_txn_settlement(outcome: servicebus_blood.amqp_links.DeliveryOutcome) -> TxnSettlement {
+    match outcome {
+        .Accepted => .Complete,
+        .Released => .Abandon,
+        .Modified { undeliverable_here, .. } => {
+            if undeliverable_here { .Defer } else { .Abandon }
+        },
+        .Rejected(err_opt) => {
+            let reason: str = match err_opt {
+                .Some(err) => err.condition.clone(),
+                .None => "Rejected",
+            }
+            .DeadLetter(move reason)
+        },
+    }
+}
+
+/// Encodes a `Disposition` performative (`0x15`) carrying a raw outcome `AmqpValue`
+/// (such as `Declared`, `Accepted`, or `Rejected`), ready for coordinator responses.
+pub fn encode_coordinator_disposition(
+    first: u32,
+    outcome: servicebus_blood.amqp_codec.AmqpValue,
+) -> servicebus_blood.amqp_codec.AmqpValue {
+    .Described(.ULong(servicebus_blood.amqp_links.DESC_DISPOSITION), .List([
+        .Bool(servicebus_blood.amqp_links.ROLE_RECEIVER),
+        .UInt(first),
+        .Null,
+        .Bool(true),
+        outcome.clone(),
+        .Bool(false),
+    ]))
+}
+
+/// Encodes a `Transfer` performative header (`0x14`) carrying `TransactionalState(txn_id, None)`.
+pub fn encode_txn_transfer_header(
+    handle: u32,
+    delivery_id: Option<u32>,
+    delivery_tag: Option<Vec<u8>>,
+    settled: Option<bool>,
+    txn_id: [u8],
+) -> servicebus_blood.amqp_codec.AmqpValue {
+    let did_val: servicebus_blood.amqp_codec.AmqpValue = match delivery_id {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let tag_val: servicebus_blood.amqp_codec.AmqpValue = match delivery_tag {
+        .None => .Null,
+        .Some(t) => .Binary(t.clone()),
+    }
+    let settled_val: servicebus_blood.amqp_codec.AmqpValue = match settled {
+        .None => .Null,
+        .Some(b) => .Bool(b),
+    }
+    let state_val = encode_transactional_state(TransactionalState {
+        txn_id: txn_id.to_vec(),
+        outcome: .None,
+    })
+    .Described(.ULong(servicebus_blood.amqp_links.DESC_TRANSFER), .List([
+        .UInt(handle),
+        move did_val,
+        move tag_val,
+        .UInt(0),
+        move settled_val,
+        .Bool(false),
+        .Null,
+        move state_val,
+        .Null,
+        .Bool(false),
+        .Bool(false),
+    ]))
+}
+
+/// Parameters for encoding a transactional `Disposition` performative (`0x15`).
+@derive(Eq)
+pub struct TxnDisposition {
+    pub role: bool,
+    pub first: u32,
+    pub last: Option<u32> = .None,
+    pub settled: bool = false,
+    pub txn_id: Vec<u8>,
+    pub outcome: servicebus_blood.amqp_links.DeliveryOutcome,
+}
+
+/// Encodes a `Disposition` performative (`0x15`) carrying `TransactionalState(txn_id, Some(outcome))`.
+pub fn encode_txn_disposition(disp: TxnDisposition) -> servicebus_blood.amqp_codec.AmqpValue {
+    let last_val: servicebus_blood.amqp_codec.AmqpValue = match disp.last {
+        .None => .Null,
+        .Some(n) => .UInt(n),
+    }
+    let state_val = encode_transactional_state(TransactionalState {
+        txn_id: disp.txn_id.clone(),
+        outcome: .Some(disp.outcome.clone()),
+    })
+    .Described(.ULong(servicebus_blood.amqp_links.DESC_DISPOSITION), .List([
+        .Bool(disp.role),
+        .UInt(disp.first),
+        move last_val,
+        .Bool(disp.settled),
+        move state_val,
+        .Bool(false),
+    ]))
+}
+
+// =============================================================================
+// Deterministic Transaction ID Encoding
+// =============================================================================
+
+/// Encodes a strictly monotonic `u64` sequence number into a 12-byte `txn-id`:
+/// ASCII `"SBTX"` (`53 42 54 58`) + big-endian `seq`.
+pub fn encode_txn_id(seq: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(TXN_ID_LEN)
+    out.push_byte(0x53)
+    out.push_byte(0x42)
+    out.push_byte(0x54)
+    out.push_byte(0x58)
+    out.push_u64_be(seq)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a 12-byte `txn-id` produced by `encode_txn_id`, rejecting malformed or zero IDs.
+pub fn decode_txn_id(txn_id: [u8]) -> Option<u64> {
+    if txn_id.len() != TXN_ID_LEN { return .None }
+    if txn_id[0] != 0x53 || txn_id[1] != 0x42 || txn_id[2] != 0x54 || txn_id[3] != 0x58 {
+        return .None
+    }
+    let seq: u64 = 0
+    for i in 4..12 {
+        seq = (seq << 8) | txn_id[i].to_u64()
+    }
+    if seq == 0 { return .None }
+    .Some(seq)
+}
+
+// =============================================================================
+// Bounded Transaction Manager
+// =============================================================================
+
+struct ActiveTxn {
+    owner_connection_id: u64,
+    ops: Vec<TxnOp>,
+    send_count: u64,
+    settle_count: u64,
+}
+
+/// Bounded in-memory AMQP 1.0 local transactions coordinator.
+///
+/// Tracks only currently active transactions (no unbounded history of past
+/// discharged IDs). Discharged or unknown `txn-id`s are rejected with
+/// `TxnError.UnknownTransaction` (`amqp:transaction:unknown-id`).
+pub struct TxnManager {
+    pub limits: TxnLimits,
+    priv next_seq: u64,
+    priv active: Map<u64, ActiveTxn>,
+}
+
+/// Creates a `TxnManager` with default bounds.
+pub fn TxnManager.new() -> TxnManager {
+    TxnManager.with_limits(TxnLimits {})
+}
+
+/// Creates a `TxnManager` with explicit bounds.
+pub fn TxnManager.with_limits(limits: TxnLimits) -> TxnManager {
+    TxnManager {
+        limits,
+        next_seq: 1,
+        active: Map.new<u64, ActiveTxn>(),
+    }
+}
+
+/// Number of currently active (undischarged) transactions.
+pub fn TxnManager.active_count(mgr: TxnManager) -> u64 {
+    mgr.active.len()
+}
+
+/// Returns `true` if `txn_id` refers to a currently active transaction.
+pub fn TxnManager.is_active(mgr: TxnManager, txn_id: [u8]) -> bool {
+    let .Some(seq) = decode_txn_id(txn_id) else { return false }
+    mgr.active.contains(seq)
+}
+
+/// Returns the number of staged operations in an active transaction.
+pub fn TxnManager.staged_op_count(mgr: TxnManager, txn_id: [u8]) -> Result<u64, TxnError> {
+    let .Some(seq) = decode_txn_id(txn_id) else { return .Err(.UnknownTransaction) }
+    match mgr.active.get_view(seq) {
+        .Some(txn) => .Ok(txn.ops.len()),
+        .None => .Err(.UnknownTransaction),
+    }
+}
+
+/// Declares a new active transaction owned by default connection `0`.
+pub fn TxnManager.declare(mut mgr: TxnManager) -> Result<Vec<u8>, TxnError> {
+    mgr.declare_for_connection(0)
+}
+
+/// Declares a new active transaction owned by `connection_id`.
+///
+/// Rejects with `TxnError.TooManyTransactions` when `active_count >= limits.max_active_txns`.
+pub fn TxnManager.declare_for_connection(
+    mut mgr: TxnManager,
+    connection_id: u64,
+) -> Result<Vec<u8>, TxnError> {
+    if mgr.active.len() >= mgr.limits.max_active_txns {
+        return .Err(.TooManyTransactions)
+    }
+    let seq = mgr.next_seq
+    mgr.next_seq = seq + 1
+    mgr.active.insert(seq, ActiveTxn {
+        owner_connection_id: connection_id,
+        ops: Vec.new<TxnOp>(),
+        send_count: 0,
+        settle_count: 0,
+    })
+    .Ok(encode_txn_id(seq))
+}
+
+/// Stages a direct or cross-entity (`via_entity`) send inside an active transaction.
+pub fn TxnManager.stage_send(
+    mut mgr: TxnManager,
+    txn_id: [u8],
+    op: TxnSend,
+) -> Result<(), TxnError> {
+    let .Some(seq) = decode_txn_id(txn_id) else { return .Err(.UnknownTransaction) }
+    let .Some(txn) = mgr.active.get_cloned(seq) else { return .Err(.UnknownTransaction) }
+    if txn.ops.len() >= mgr.limits.max_ops_per_txn {
+        return .Err(.TooManyOperations)
+    }
+    txn.ops.push(.Send {
+        entity: op.entity.clone(),
+        via_entity: op.via_entity.clone(),
+        body: op.body.clone(),
+        message_id: op.message_id.clone(),
+        raw_payload: op.raw_payload.clone(),
+    })
+    txn.send_count = txn.send_count + 1
+    mgr.active.insert(seq, move txn)
+    .Ok(())
+}
+
+/// Stages a lock-token settlement (`Complete`, `Abandon`, `DeadLetter`, `Defer`) inside an active transaction.
+pub fn TxnManager.stage_settlement(
+    mut mgr: TxnManager,
+    txn_id: [u8],
+    op: TxnSettle,
+) -> Result<(), TxnError> {
+    let .Some(seq) = decode_txn_id(txn_id) else { return .Err(.UnknownTransaction) }
+    let .Some(txn) = mgr.active.get_cloned(seq) else { return .Err(.UnknownTransaction) }
+    if txn.ops.len() >= mgr.limits.max_ops_per_txn {
+        return .Err(.TooManyOperations)
+    }
+    txn.ops.push(.Settle {
+        entity: op.entity.clone(),
+        lock_token: op.lock_token,
+        outcome: op.outcome.clone(),
+    })
+    txn.settle_count = txn.settle_count + 1
+    mgr.active.insert(seq, move txn)
+    .Ok(())
+}
+
+/// Discharges an active transaction.
+///
+/// - `fail_txn == true` (rollback): discards all staged operations, removes the transaction,
+///   and returns `TxnDischargeResult.RolledBack { discarded_sends, discarded_settlements }`.
+/// - `fail_txn == false` (commit): removes the transaction and returns
+///   `TxnDischargeResult.Committed { ops }` for atomic application by the broker.
+pub fn TxnManager.discharge(
+    mut mgr: TxnManager,
+    txn_id: [u8],
+    fail_txn: bool,
+) -> Result<TxnDischargeResult, TxnError> {
+    let .Some(seq) = decode_txn_id(txn_id) else { return .Err(.UnknownTransaction) }
+    let .Some(txn) = mgr.active.remove(seq) else { return .Err(.UnknownTransaction) }
+    if fail_txn {
+        .Ok(.RolledBack {
+            discarded_sends: txn.send_count,
+            discarded_settlements: txn.settle_count,
+        })
+    } else {
+        .Ok(.Committed { ops: move txn.ops })
+    }
+}
+
+fn has_entity_lock(valid_locks: [EntityLock], entity: str, lock_token: u64) -> bool {
+    for entry in valid_locks {
+        if entry.entity == entity && entry.lock_token == lock_token {
+            return true
+        }
+    }
+    false
+}
+
+/// Atomically validates every staged settlement against `valid_locks` before committing.
+///
+/// If any staged settlement references a lock token not present in `valid_locks`,
+/// the entire transaction is rolled back (removed with all staged sends and settlements
+/// discarded) and `TxnError.ValidationFailed` is returned with zero partial side effects.
+pub fn TxnManager.validate_and_commit(
+    mut mgr: TxnManager,
+    txn_id: [u8],
+    valid_locks: [EntityLock],
+) -> Result<TxnDischargeResult, TxnError> {
+    let .Some(seq) = decode_txn_id(txn_id) else { return .Err(.UnknownTransaction) }
+    let .Some(txn) = mgr.active.remove(seq) else { return .Err(.UnknownTransaction) }
+    for op in txn.ops {
+        match op {
+            .Settle { entity, lock_token, .. } => {
+                if !has_entity_lock(valid_locks, entity, lock_token) {
+                    return .Err(.ValidationFailed)
+                }
+            },
+            .Send { .. } => {},
+        }
+    }
+    .Ok(.Committed { ops: move txn.ops })
+}
+
+/// Rolls back all active transactions owned by `connection_id` (e.g. on disconnect).
+///
+/// Leaves transactions owned by other connections intact and returns the number rolled back.
+pub fn TxnManager.rollback_all_for_connection(mut mgr: TxnManager, connection_id: u64) -> u64 {
+    let keys = mgr.active.keys()
+    let rolled_back: u64 = 0
+    for key in keys {
+        let should_drop = match mgr.active.get_view(key) {
+            .Some(txn) => txn.owner_connection_id == connection_id,
+            .None => false,
+        }
+        if should_drop {
+            if mgr.active.remove(key).is_some() {
+                rolled_back = rolled_back + 1
+            }
+        }
+    }
+    rolled_back
+}
+
+// =============================================================================
+// Coordinator Link Helper
+// =============================================================================
+
+fn rejected_outcome(condition: str, description: str) -> servicebus_blood.amqp_codec.AmqpValue {
+    servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(
+        servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: condition.clone(),
+            description: .Some(description.clone()),
+        },
+    )))
+}
+
+/// Handles a decoded coordinator `Transfer` body (`AmqpValue` wrapping `Declare (0x31)`
+/// or `Discharge (0x32)`), returning both the `Disposition` outcome `AmqpValue` and any
+/// resulting `TxnDischargeResult`.
+pub fn handle_coordinator_transfer_with_result(
+    mut mgr: TxnManager,
+    connection_id: u64,
+    body: servicebus_blood.amqp_codec.AmqpValue,
+) -> Result<CoordinatorTransferResult, TxnError> {
+    let cmd = match decode_coordinator_command(body) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(err),
+    }
+    match cmd {
+        .Declare(_) => {
+            match mgr.declare_for_connection(connection_id) {
+                .Ok(txn_id) => .Ok(CoordinatorTransferResult {
+                    outcome: encode_declared(Declared { txn_id: move txn_id }),
+                    discharge: .None,
+                }),
+                .Err(err) => .Err(err),
+            }
+        },
+        .Discharge(disch) => {
+            match mgr.discharge(disch.txn_id, disch.fail_txn) {
+                .Ok(res) => .Ok(CoordinatorTransferResult {
+                    outcome: servicebus_blood.amqp_links.encode_outcome(.Accepted),
+                    discharge: .Some(move res),
+                }),
+                .Err(err) => {
+                    let cond = txn_error_condition(err)
+                    let desc = match err {
+                        .UnknownTransaction => "unknown transaction id",
+                        .AlreadyDischarged => "transaction already discharged",
+                        .ValidationFailed => "transaction rolled back",
+                        .TooManyTransactions => "too many active transactions",
+                        .TooManyOperations => "too many operations in transaction",
+                        .InvalidCoordinatorCommand => "invalid coordinator command",
+                    }
+                    .Ok(CoordinatorTransferResult {
+                        outcome: rejected_outcome(cond, desc),
+                        discharge: .None,
+                    })
+                },
+            }
+        },
+    }
+}
+
+/// Handles a coordinator `Transfer` body (`AmqpValue` wrapping `Declare` or `Discharge`)
+/// and returns the delivery outcome `AmqpValue` ready for `Disposition(role=true, settled=true, state=...)`.
+pub fn handle_coordinator_transfer(
+    mut mgr: TxnManager,
+    body: servicebus_blood.amqp_codec.AmqpValue,
+) -> Result<servicebus_blood.amqp_codec.AmqpValue, TxnError> {
+    match handle_coordinator_transfer_with_result(mut mgr, 0, body) {
+        .Ok(res) => .Ok(move res.outcome),
+        .Err(err) => .Err(err),
+    }
+}
+
+// =============================================================================
+// Unit Tests
+// =============================================================================
+
+fn roundtrip_value(val: servicebus_blood.amqp_codec.AmqpValue) -> servicebus_blood.amqp_codec.AmqpValue fails { servicebus_blood.amqp_codec.CodecError } {
+    let bytes = servicebus_blood.amqp_codec.encode(val)?
+    servicebus_blood.amqp_codec.decode(move bytes, servicebus_blood.amqp_codec.DecodeLimits {})?
+}
+
+test "coordinator, declare, discharge, declared, and transactional-state wire round trips" {
+    // Coordinator (0x30) with capabilities
+    let coord = Coordinator { capabilities: [CAP_LOCAL_TRANSACTIONS] }
+    let coord_val = encode_coordinator(coord)
+    assert is_coordinator_target(coord_val)
+    let coord_rt = roundtrip_value(coord_val)?
+    assert is_coordinator_target(coord_rt)
+    assert decode_coordinator(coord_rt)? == coord
+
+    // Coordinator (0x30) with empty capabilities and symbolic descriptor
+    let coord_empty = Coordinator { capabilities: [] }
+    assert decode_coordinator(roundtrip_value(encode_coordinator(coord_empty))?)? == coord_empty
+    let sym_coord = servicebus_blood.amqp_codec.AmqpValue.Described(
+        .Symbol(SYM_COORDINATOR),
+        .List([.Symbol(CAP_LOCAL_TRANSACTIONS)]),
+    )
+    assert is_coordinator_target(sym_coord)
+    assert decode_coordinator(sym_coord)? == coord
+
+    // Non-coordinator target is rejected
+    let normal_target = servicebus_blood.amqp_links.encode_target(servicebus_blood.amqp_links.Target {
+        address: .Some("orders"),
+    })
+    assert !is_coordinator_target(normal_target)
+
+    // Declare (0x31) with None and Some(global_id)
+    let decl_none = Declare { global_id: .None }
+    assert decode_declare(roundtrip_value(encode_declare(decl_none))?)? == decl_none
+    let decl_gid = Declare { global_id: .Some([0xdeu8, 0xad, 0xbe, 0xef]) }
+    assert decode_declare(roundtrip_value(encode_declare(decl_gid))?)? == decl_gid
+    let sym_decl = servicebus_blood.amqp_codec.AmqpValue.Described(.Symbol(SYM_DECLARE), .List([]))
+    assert decode_declare(sym_decl)? == decl_none
+
+    // Discharge (0x32) for commit (fail=false) and rollback (fail=true)
+    let txn_id = encode_txn_id(7)
+    let disch_commit = Discharge { txn_id: txn_id.clone(), fail_txn: false }
+    assert decode_discharge(roundtrip_value(encode_discharge(disch_commit))?)? == disch_commit
+    let disch_rollback = Discharge { txn_id: txn_id.clone(), fail_txn: true }
+    assert decode_discharge(roundtrip_value(encode_discharge(disch_rollback))?)? == disch_rollback
+
+    // Declared (0x33)
+    let declared = Declared { txn_id: txn_id.clone() }
+    assert decode_declared(roundtrip_value(encode_declared(declared))?)? == declared
+
+    // TransactionalState (0x34) with outcome = None (for Transfer.state)
+    let ts_none = TransactionalState { txn_id: txn_id.clone(), outcome: .None }
+    assert decode_transactional_state(roundtrip_value(encode_transactional_state(ts_none))?)? == ts_none
+
+    // TransactionalState (0x34) with all DeliveryOutcome variants (for Disposition.state)
+    let ts_acc = TransactionalState { txn_id: txn_id.clone(), outcome: .Some(.Accepted) }
+    assert decode_transactional_state(roundtrip_value(encode_transactional_state(ts_acc))?)? == ts_acc
+
+    let ts_rel = TransactionalState { txn_id: txn_id.clone(), outcome: .Some(.Released) }
+    assert decode_transactional_state(roundtrip_value(encode_transactional_state(ts_rel))?)? == ts_rel
+
+    let ts_rej = TransactionalState {
+        txn_id: txn_id.clone(),
+        outcome: .Some(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "com.microsoft:dead-letter",
+            description: .Some("poison"),
+        }))),
+    }
+    assert decode_transactional_state(roundtrip_value(encode_transactional_state(ts_rej))?)? == ts_rej
+
+    let ts_mod = TransactionalState {
+        txn_id: txn_id.clone(),
+        outcome: .Some(.Modified { delivery_failed: true, undeliverable_here: true }),
+    }
+    assert decode_transactional_state(roundtrip_value(encode_transactional_state(ts_mod))?)? == ts_mod
+}
+
+test "declare, stage send-via and settlements, commit atomically, and reject closed txn" {
+    let mgr = TxnManager.new()
+
+    // Coordinator Declare returns Declared(txn_id)
+    let decl_outcome = handle_coordinator_transfer(mut mgr, encode_declare(Declare {}))?
+    let declared = decode_declared(decl_outcome)?
+    let txn_id = declared.txn_id
+    assert txn_id.len() == TXN_ID_LEN
+    assert mgr.active_count() == 1
+    assert mgr.is_active(txn_id)
+
+    // Stage direct send and cross-entity send-via
+    let _ = mgr.stage_send(txn_id, TxnSend {
+        entity: "orders",
+        via_entity: .None,
+        body: [0x01u8, 0x02],
+        message_id: .Some("m-direct"),
+        raw_payload: [0x01u8, 0x02],
+    })?
+    let _ = mgr.stage_send(txn_id, TxnSend {
+        entity: "audit-log",
+        via_entity: .Some("orders"),
+        body: [0x03u8, 0x04],
+        message_id: .Some("m-via"),
+        raw_payload: [0x03u8, 0x04],
+    })?
+
+    // Stage settlements mapped from AMQP DeliveryOutcome
+    let _ = mgr.stage_settlement(txn_id, TxnSettle {
+        entity: "orders",
+        lock_token: 101,
+        outcome: outcome_to_txn_settlement(.Accepted),
+    })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle {
+        entity: "orders",
+        lock_token: 102,
+        outcome: outcome_to_txn_settlement(.Released),
+    })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle {
+        entity: "orders",
+        lock_token: 103,
+        outcome: outcome_to_txn_settlement(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "bad-payload",
+            description: .None,
+        }))),
+    })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle {
+        entity: "orders",
+        lock_token: 104,
+        outcome: outcome_to_txn_settlement(.Modified { delivery_failed: true, undeliverable_here: true }),
+    })?
+    assert mgr.staged_op_count(txn_id)? == 6
+
+    // Discharge(fail=false) commits atomically via coordinator helper
+    let commit_res = handle_coordinator_transfer_with_result(
+        mut mgr,
+        0,
+        encode_discharge(Discharge { txn_id: txn_id.clone(), fail_txn: false }),
+    )?
+    assert servicebus_blood.amqp_links.decode_outcome_value(commit_res.outcome)? == .Some(.Accepted)
+    let .Some(.Committed { ops }) = commit_res.discharge else {
+        assert false
+        return
+    }
+    assert ops.len() == 6
+    assert ops[0] is .Send { entity: "orders", via_entity: .None, message_id: .Some("m-direct"), .. }
+    assert ops[1] is .Send { entity: "audit-log", via_entity: .Some("orders"), message_id: .Some("m-via"), .. }
+    assert ops[2] is .Settle { entity: "orders", lock_token: 101, outcome: .Complete }
+    assert ops[3] is .Settle { entity: "orders", lock_token: 102, outcome: .Abandon }
+    assert ops[4] is .Settle { entity: "orders", lock_token: 103, outcome: .DeadLetter("bad-payload") }
+    assert ops[5] is .Settle { entity: "orders", lock_token: 104, outcome: .Defer }
+    assert mgr.active_count() == 0
+    assert !mgr.is_active(txn_id)
+
+    // Subsequent staging and discharge on closed txn_id fail with UnknownTransaction
+    assert mgr.stage_send(txn_id, TxnSend { entity: "orders", body: [0x99u8] }) is .Err(.UnknownTransaction)
+    assert mgr.stage_settlement(txn_id, TxnSettle { entity: "orders", lock_token: 1, outcome: .Complete }) is .Err(.UnknownTransaction)
+    assert mgr.discharge(txn_id, false) is .Err(.UnknownTransaction)
+
+    // Coordinator discharge on closed txn_id returns Rejected("amqp:transaction:unknown-id")
+    let closed_outcome = handle_coordinator_transfer(
+        mut mgr,
+        encode_discharge(Discharge { txn_id: txn_id.clone(), fail_txn: false }),
+    )?
+    let .Some(.Rejected(.Some(err))) = servicebus_blood.amqp_links.decode_outcome_value(closed_outcome)? else {
+        assert false
+        return
+    }
+    assert err.condition == TXN_ERROR_UNKNOWN_ID
+}
+
+test "discharge with fail=true rolls back all staged sends and settlements" {
+    let mgr = TxnManager.new()
+    let txn_id = mgr.declare()?
+    let _ = mgr.stage_send(txn_id, TxnSend { entity: "orders", body: [0x0au8], message_id: .Some("a") })?
+    let _ = mgr.stage_send(txn_id, TxnSend { entity: "audit", via_entity: .Some("orders"), body: [0x0bu8] })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle { entity: "orders", lock_token: 42, outcome: .Complete })?
+
+    let res = mgr.discharge(txn_id, true)?
+    assert res == .RolledBack { discarded_sends: 2, discarded_settlements: 1 }
+    assert mgr.active_count() == 0
+    assert mgr.discharge(txn_id, true) is .Err(.UnknownTransaction)
+
+    // Monotonic txn_id is never reused
+    let next_txn_id = mgr.declare()?
+    assert next_txn_id != txn_id
+    assert decode_txn_id(txn_id) == .Some(1u64)
+    assert decode_txn_id(next_txn_id) == .Some(2u64)
+}
+
+test "validate_and_commit rolls back atomically on stale lock token" {
+    let mgr = TxnManager.new()
+    let txn_id = mgr.declare()?
+    let _ = mgr.stage_send(txn_id, TxnSend { entity: "orders", body: [0x11u8] })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle { entity: "orders", lock_token: 10, outcome: .Complete })?
+    let _ = mgr.stage_settlement(txn_id, TxnSettle { entity: "audit", lock_token: 99, outcome: .Complete })?
+
+    // Lock 99 on "audit" is missing -> entire transaction rolls back cleanly
+    let valid_locks: Vec<EntityLock> = [EntityLock { entity: "orders", lock_token: 10 }]
+    assert mgr.validate_and_commit(txn_id, valid_locks) is .Err(.ValidationFailed)
+    assert mgr.active_count() == 0
+    assert mgr.discharge(txn_id, false) is .Err(.UnknownTransaction)
+
+    // When all staged lock tokens are valid, commit returns all ops atomically
+    let txn2 = mgr.declare()?
+    let _ = mgr.stage_send(txn2, TxnSend { entity: "orders", body: [0x22u8] })?
+    let _ = mgr.stage_settlement(txn2, TxnSettle { entity: "orders", lock_token: 10, outcome: .Complete })?
+    let _ = mgr.stage_settlement(txn2, TxnSettle { entity: "audit", lock_token: 99, outcome: .Abandon })?
+    let all_valid: Vec<EntityLock> = [
+        EntityLock { entity: "orders", lock_token: 10 },
+        EntityLock { entity: "audit", lock_token: 99 },
+    ]
+    let .Committed { ops } = mgr.validate_and_commit(txn2, all_valid)? else {
+        assert false
+        return
+    }
+    assert ops.len() == 3
+    assert mgr.active_count() == 0
+}
+
+test "connection disconnect rollback isolates transactions per connection" {
+    let mgr = TxnManager.new()
+    let c1_a = mgr.declare_for_connection(1)?
+    let c1_b = mgr.declare_for_connection(1)?
+    let c2_a = mgr.declare_for_connection(2)?
+
+    let _ = mgr.stage_send(c1_a, TxnSend { entity: "orders", body: [1u8] })?
+    let _ = mgr.stage_send(c2_a, TxnSend { entity: "orders", body: [2u8] })?
+
+    assert mgr.active_count() == 3
+    assert mgr.rollback_all_for_connection(1) == 2
+    assert mgr.active_count() == 1
+    assert !mgr.is_active(c1_a)
+    assert !mgr.is_active(c1_b)
+    assert mgr.is_active(c2_a)
+
+    // Connection 2 transaction can still commit normally
+    let .Committed { ops } = mgr.discharge(c2_a, false)? else {
+        assert false
+        return
+    }
+    assert ops.len() == 1
+    assert mgr.rollback_all_for_connection(1) == 0
+}
+
+test "bounds limits and malformed coordinator bodies are rejected cleanly" {
+    let mgr = TxnManager.with_limits(TxnLimits { max_active_txns: 2, max_ops_per_txn: 2 })
+    let t1 = mgr.declare()?
+    let t2 = mgr.declare()?
+    assert mgr.declare() is .Err(.TooManyTransactions)
+    assert handle_coordinator_transfer(mut mgr, encode_declare(Declare {})) is .Err(.TooManyTransactions)
+
+    let _ = mgr.stage_send(t1, TxnSend { entity: "orders", body: [1u8] })?
+    let _ = mgr.stage_settlement(t1, TxnSettle { entity: "orders", lock_token: 7, outcome: .Complete })?
+    assert mgr.stage_send(t1, TxnSend { entity: "orders", body: [2u8] }) is .Err(.TooManyOperations)
+    assert mgr.stage_settlement(t1, TxnSettle { entity: "orders", lock_token: 8, outcome: .Abandon }) is .Err(.TooManyOperations)
+
+    // Discharging frees a slot for a new active transaction
+    let _ = mgr.discharge(t2, true)?
+    let t3 = mgr.declare()?
+    assert mgr.is_active(t3)
+
+    // Malformed txn_id rejected with UnknownTransaction
+    assert mgr.discharge([0x01u8, 0x02], false) is .Err(.UnknownTransaction)
+    assert mgr.discharge(encode_txn_id(0), false) is .Err(.UnknownTransaction)
+
+    // Malformed coordinator bodies rejected with InvalidCoordinatorCommand
+    assert handle_coordinator_transfer(mut mgr, .Null) is .Err(.InvalidCoordinatorCommand)
+    assert handle_coordinator_transfer(mut mgr, .String("declare")) is .Err(.InvalidCoordinatorCommand)
+    assert handle_coordinator_transfer(mut mgr, .Described(.ULong(DESC_DISCHARGE), .List([]))) is .Err(.InvalidCoordinatorCommand)
+    assert handle_coordinator_transfer(mut mgr, .Described(.ULong(DESC_COORDINATOR), .List([]))) is .Err(.InvalidCoordinatorCommand)
+
+    // Message-section helper decodes amqp-value wrapping Declare and rejects Data body
+    let msg_bytes = servicebus_blood.amqp_codec.encode_message([.AmqpValue(encode_declare(Declare {}))])?
+    assert decode_coordinator_message_body(msg_bytes, servicebus_blood.amqp_codec.DecodeLimits {})? == .Declare(Declare {})
+    let data_bytes = servicebus_blood.amqp_codec.encode_message([.Data([0x01u8])])?
+    assert decode_coordinator_message_body(data_bytes, servicebus_blood.amqp_codec.DecodeLimits {}) is .Err(.InvalidCoordinatorCommand)
+
+    // Wire helpers build valid Transfer(state=TransactionalState) and Disposition(state=TransactionalState)
+    let xfer_val = encode_txn_transfer_header(1, .Some(5), .Some([0xabu8]), .Some(false), t1)
+    let .Described(.ULong(xfer_desc), .List(xfer_fields)) = xfer_val else { assert false; return }
+    assert xfer_desc == servicebus_blood.amqp_links.DESC_TRANSFER
+    let decoded_xfer_state = decode_transactional_state(xfer_fields[7].clone())?
+    assert decoded_xfer_state == TransactionalState { txn_id: t1.clone(), outcome: .None }
+
+    let disp_val = encode_txn_disposition(TxnDisposition {
+        role: true,
+        first: 9,
+        settled: false,
+        txn_id: t1.clone(),
+        outcome: .Accepted,
+    })
+    let .Described(.ULong(disp_desc), .List(disp_fields)) = disp_val else { assert false; return }
+    assert disp_desc == servicebus_blood.amqp_links.DESC_DISPOSITION
+    let decoded_disp_state = decode_transactional_state(disp_fields[4].clone())?
+    assert decoded_disp_state == TransactionalState { txn_id: t1.clone(), outcome: .Some(.Accepted) }
+
+    let coord_disp = encode_coordinator_disposition(3, encode_declared(Declared { txn_id: t1.clone() }))
+    let .Described(.ULong(cd_desc), .List(cd_fields)) = coord_disp else { assert false; return }
+    assert cd_desc == servicebus_blood.amqp_links.DESC_DISPOSITION
+    assert cd_fields[0] == .Bool(true)
+    assert cd_fields[1] == .UInt(3)
+    assert cd_fields[3] == .Bool(true)
+    assert decode_declared(cd_fields[4].clone())? == Declared { txn_id: t1 }
+}
