@@ -2085,7 +2085,7 @@ pub fn EntityRegistry.is_lock_active(
     path: str,
     lock_token: u64,
 ) -> Result<bool, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
