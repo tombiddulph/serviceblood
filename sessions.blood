@@ -875,6 +875,29 @@ pub fn SessionQueue.peek_session(
     }
 }
 
+/// Returns `true` if `msg_lock_token` refers to an active, unexpired message lock
+/// within the actively locked session identified by `(session_id, session_lock_token)`.
+pub fn SessionQueue.is_msg_lock_active(
+    mut sq: SessionQueue,
+    session_id: str,
+    session_lock_token: u64,
+    msg_lock_token: u64,
+) -> Result<bool, SessionError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
+        return .Err(err)
+    }
+    let .Some(entry) = sq.sessions.remove(session_id) else {
+        return .Err(.SessionNotFound)
+    }
+    let active = match entry.global_to_local_lock.get_cloned(msg_lock_token) {
+        .Some(local_tok) => entry.queue.is_lock_active(local_tok),
+        .None => false,
+    }
+    sq.sessions.insert(session_id.clone(), entry)
+    .Ok(active)
+}
+
 /// Reclaims expired state and removes the oldest dead-lettered message from the
 /// locked session.
 pub fn SessionQueue.receive_dead_letter(

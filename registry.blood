@@ -1777,6 +1777,29 @@ pub fn EntityRegistry.receive_deferred_destructive(
     .Ok(move res)
 }
 
+/// Returns `true` if `lock_token` currently refers to an active, unexpired PeekLock delivery
+/// on the specified queue, subscription, or dead-letter subqueue.
+pub fn EntityRegistry.is_lock_active(
+    mut reg: EntityRegistry,
+    path: str,
+    lock_token: u64,
+) -> Result<bool, RegistryError> needs { std.sys.Clock } {
+    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(entity) = reg.entities.remove(entity_id) else {
+        return .Err(.EntityNotFound { path: path.clone() })
+    }
+    let active = if is_dlq {
+        entity.dlq.is_lock_active(lock_token)
+    } else {
+        entity.main.is_lock_active(lock_token)
+    }
+    reg.entities.insert(entity_id, move entity)
+    .Ok(active)
+}
+
 /// Renews the lock of an active PeekLock delivery on a queue, subscription, or DLQ.
 pub fn EntityRegistry.renew_lock(
     mut reg: EntityRegistry,

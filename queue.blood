@@ -1267,6 +1267,18 @@ pub fn Queue.receive_dead_letter(mut q: Queue) -> Option<DeadLetterMessage> need
     q.dlq_entries.remove(seq)
 }
 
+/// Returns `true` when `lock_token` matches a currently active (unexpired) PeekLock delivery.
+pub fn Queue.is_lock_active(mut q: Queue, lock_token: u64) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(seq) = q.locks.get_cloned(lock_token) else {
+        return false
+    }
+    match q.entries.get_view(seq) {
+        .Some(entry) => entry.lock_token == lock_token && now < entry.locked_until_ns,
+        .None => false,
+    }
+}
+
 /// Reports the exclusive membership state of `seq` at the current clock time.
 pub fn Queue.message_state(q: Queue, seq: u64) -> MessageState needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
