@@ -2,7 +2,6 @@ namespace serviceblood.broker
 
 const DEFAULT_MAX_MESSAGE_SIZE: u64 = 1_048_576
 const DEFAULT_MAX_FRAGMENTS: u64 = 4096
-const DEFAULT_MAX_BATCH_MESSAGES: u64 = 4096
 const DEFAULT_SENDER_CREDIT: u32 = 100
 const DEFAULT_SENDER_CREDIT_LOW_WATER: u32 = 25
 const DEFAULT_MAX_LINKS: u64 = 128
@@ -506,7 +505,7 @@ fn FullBrokerState.enqueue_raw_payload(
         message_format,
         move payload,
         default_decode_limits(),
-        DEFAULT_MAX_BATCH_MESSAGES,
+        serviceblood.amqp_batch.DEFAULT_MAX_BATCH_MESSAGES,
     ) {
         .Ok(m) => m,
         .Err(_) => return .Err("invalid message payload"),
@@ -2827,7 +2826,7 @@ fn BrokerLinkSession.prepare_transfer(
                 assembled.message_format,
                 move assembled.payload,
                 default_decode_limits(),
-                DEFAULT_MAX_BATCH_MESSAGES,
+                serviceblood.amqp_batch.DEFAULT_MAX_BATCH_MESSAGES,
             ) {
                 .Ok(m) => m,
                 .Err(_) => {
