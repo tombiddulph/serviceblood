@@ -1,0 +1,142 @@
+namespace servicebus_blood
+
+/// An owned snapshot of a message accepted by the queue.
+pub struct QueuedMessage {
+    pub sequence_number: u64,
+    pub enqueued_at_ns: u64,
+    pub body: Vec<u8>,
+    pub message_id: Option<str>,
+}
+
+/// An in-memory FIFO. Sequence numbers are never reused, even after draining.
+pub struct Queue {
+    priv messages: Map<u64, QueuedMessage>,
+    priv next_sequence: u64,
+    priv front_sequence: u64,
+}
+
+pub fn Queue.new() -> Queue {
+    Queue {
+        messages: Map.new<u64, QueuedMessage>(),
+        next_sequence: 1,
+        front_sequence: 1,
+    }
+}
+
+pub fn Queue.len(q: Queue) -> u64 {
+    q.messages.len()
+}
+
+pub fn Queue.is_empty(q: Queue) -> bool {
+    q.messages.len() == 0
+}
+
+pub fn Queue.enqueue(mut q: Queue, body: [u8]) -> u64 needs { std.sys.Clock } {
+    q.enqueue_with_id(body, .None)
+}
+
+/// Copies the body and optional ID so subsequent caller changes cannot affect the queue.
+pub fn Queue.enqueue_with_id(mut q: Queue, body: [u8], message_id: Option<str>) -> u64 needs { std.sys.Clock } {
+    let sequence_number = q.next_sequence
+    q.next_sequence = sequence_number + 1
+    q.messages.insert(sequence_number, QueuedMessage {
+        sequence_number,
+        enqueued_at_ns: std.sys.Clock.now(),
+        body: body.to_vec(),
+        message_id: message_id.clone(),
+    })
+    sequence_number
+}
+
+/// Returns an independent snapshot without removing the front message.
+pub fn Queue.peek(q: Queue) -> Option<QueuedMessage> {
+    q.messages.get_cloned(q.front_sequence)
+}
+
+pub fn Queue.receive(mut q: Queue) -> Option<QueuedMessage> {
+    let message = q.messages.remove(q.front_sequence)
+    if message.is_some() {
+        q.front_sequence = q.front_sequence + 1
+    }
+    move message
+}
+
+test "empty queue and drained queue return none" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.new()
+        assert q.is_empty()
+        assert q.len() == 0
+        assert q.peek().is_none()
+        assert q.receive().is_none()
+        assert q.enqueue([]) == 1
+        assert q.receive().is_some()
+        assert q.is_empty()
+        assert q.peek().is_none()
+        assert q.receive().is_none()
+        assert q.enqueue([]) == 2
+        assert q.receive().is_some()
+    }
+}
+
+test "binary messages and duplicate bodies preserve FIFO and identity" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.new()
+        let binary: Vec<u8> = [0x00, 0x01, 0x7f, 0x80, 0xff]
+        assert q.enqueue([]) == 1
+        assert q.enqueue_with_id(binary, .Some("first")) == 2
+        assert q.enqueue(binary) == 3
+        assert q.len() == 3
+        let .Some(empty) = q.receive() else { assert false; return }
+        assert empty.sequence_number == 1
+        assert empty.body.is_empty()
+        assert empty.message_id.is_none()
+        let .Some(first) = q.receive() else { assert false; return }
+        assert first.sequence_number == 2
+        assert first.body == binary
+        assert first.message_id is .Some("first")
+        let .Some(second) = q.receive() else { assert false; return }
+        assert second.sequence_number == 3
+        assert second.body == binary
+        assert second.message_id.is_none()
+        assert q.receive().is_none()
+    }
+}
+
+test "peek is non-destructive and receive advances the front" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.new()
+        q.enqueue([1u8])
+        q.enqueue([2u8])
+        let .Some(first) = q.peek() else { assert false; return }
+        assert first.sequence_number == 1
+        assert first.body[0] == 1
+        let .Some(again) = q.peek() else { assert false; return }
+        assert again.sequence_number == 1
+        assert q.len() == 2
+        let .Some(received) = q.receive() else { assert false; return }
+        assert received.sequence_number == 1
+        assert q.len() == 1
+        let .Some(next) = q.peek() else { assert false; return }
+        assert next.sequence_number == 2
+        assert next.body[0] == 2
+        assert q.receive().is_some()
+        assert q.is_empty()
+    }
+}
+
+test "enqueue records the controllable clock exactly" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.new()
+        q.enqueue([])
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 42 })
+        q.enqueue([])
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        q.enqueue([])
+        let .Some(first) = q.receive() else { assert false; return }
+        let .Some(second) = q.receive() else { assert false; return }
+        let .Some(third) = q.receive() else { assert false; return }
+        assert first.enqueued_at_ns == 0
+        assert second.enqueued_at_ns == 42
+        assert third.enqueued_at_ns == 142
+    }
+}
