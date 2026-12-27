@@ -1,0 +1,75 @@
+name: Native releases
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            target: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+          - runner: macos-latest
+            target: macos-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install linker
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+      - name: Install pinned Blood
+        run: |
+          ./scripts/install-blood.sh
+          echo "$GITHUB_WORKSPACE/.blood/toolchain/0.0.25" >> "$GITHUB_PATH"
+      - name: Build, smoke test and verify archive
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          IS_TAG: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          blood pkg fetch
+          if [ "$IS_TAG" = true ]; then version="${REF_NAME#v}"; else version="dry-run-${GITHUB_RUN_ID}"; fi
+          ./scripts/package-release.sh "$version" "$TARGET"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Merge and verify checksums
+        run: |
+          mkdir dist
+          for dir in artifacts/release-*; do
+            cp "$dir"/*.tar.gz dist/
+            cat "$dir/SHA256SUMS.txt" >> dist/SHA256SUMS.txt
+          done
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --verify-tag --generate-notes

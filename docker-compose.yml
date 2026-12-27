@@ -1,0 +1,10 @@
+services:
+  servicebus:
+    build: .
+    environment:
+      SB_CONFIG_PATH: /config/Config.json
+    volumes:
+      - ./Config.json:/config/Config.json:ro
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:5300:5300"
