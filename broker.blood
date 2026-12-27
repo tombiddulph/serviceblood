@@ -124,19 +124,80 @@ fn format_report_host(host: str) -> str {
     }
 }
 
-fn send_all(fd: std.os.Fd, bytes: [u8]) -> () needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    let buf = std.bytes.Bytes.with_capacity(bytes.len())
-    buf.push_bytes(bytes)
+fn flush_send_buf(
+    fd: std.os.Fd,
+    mut send_buf: std.bytes.Bytes,
+) -> () needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let off: u64 = 0
-    while off < buf.len() {
-        match try std.sys.Net.send_from(fd, buf, off) {
-            .Ok(n) => { off = off + n },
+    let total = send_buf.len()
+    while off < total {
+        match try std.sys.Net.send_from(fd, send_buf, off) {
+            .Ok(n) => {
+                if n == 0 { break }
+                off = off + n
+            },
             .Err(err) => {
-                if err.kind != .WouldBlock { fail err }
-                if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })).is_err() { fail err }
+                if err.kind != .WouldBlock {
+                    send_buf.clear()
+                    fail err
+                }
+                let waited: Option<()> = try {
+                    let wr_slot = std.sync.IoSlot.new()
+                    defer { let _ = try wr_slot.close() }
+                    let wr_src = wr_slot.io(fd.borrow(), std.sys.Interest.of(.Writable))?
+                    defer { let _ = try wr_slot.remove(wr_src) }
+                    let _ = std.sync.wait_any(mut wr_slot, [wr_src], .None)?
+                    ()
+                }
+                if waited.is_none() {
+                    send_buf.clear()
+                    fail err
+                }
             },
         }
     }
+    send_buf.clear()
+}
+
+// =============================================================================
+// Batched Clock Snapshot
+// =============================================================================
+
+@derive(Copy, Eq)
+struct ClockSnapshot {
+    mono_ns: u64,
+    wall_ms: i64,
+}
+
+fn ClockSnapshot.capture() -> ClockSnapshot needs { std.sys.Clock } {
+    ClockSnapshot {
+        mono_ns: std.sys.Clock.now(),
+        wall_ms: std.sys.Clock.wall().ns / 1_000_000,
+    }
+}
+
+fn ClockSnapshot.mono_ns_to_wall_ms(snap: ClockSnapshot, mono_ns: u64) -> i64 {
+    if mono_ns >= snap.mono_ns {
+        snap.wall_ms + ((mono_ns - snap.mono_ns) / NS_PER_MS).to_i64()
+    } else {
+        snap.wall_ms - ((snap.mono_ns - mono_ns) / NS_PER_MS).to_i64()
+    }
+}
+
+fn ClockSnapshot.wall_ms_to_mono_ns(snap: ClockSnapshot, wall_ms: i64) -> u64 {
+    if wall_ms <= snap.wall_ms {
+        return snap.mono_ns
+    }
+    let delta_ms = (wall_ms - snap.wall_ms).to_u64()
+    let max_u64: u64 = 18_446_744_073_709_551_615
+    if delta_ms > max_u64 / NS_PER_MS {
+        return max_u64
+    }
+    let delta_ns = delta_ms * NS_PER_MS
+    if delta_ns > max_u64 - snap.mono_ns {
+        return max_u64
+    }
+    snap.mono_ns + delta_ns
 }
 
 // =============================================================================
@@ -207,11 +268,12 @@ fn find_app_prop_str(props: [(str, servicebus_blood.QueuePropValue)], key: str) 
 }
 
 fn full_message_to_parsed(
-    msg: servicebus_blood.amqp_batch.FullAmqpMessage,
+    move msg: servicebus_blood.amqp_batch.FullAmqpMessage,
 ) -> ParsedIncomingMessage needs { std.sys.Clock } {
     let meta = servicebus_blood.MessageMetadata.empty()
     let message_id: Option<str> = .None
     let scheduled_ms: Option<i64> = .None
+    let snap_opt: Option<ClockSnapshot> = .None
 
     if msg.header is .Some(h) {
         if h.ttl_ms is .Some(ttl) {
@@ -226,8 +288,16 @@ fn full_message_to_parsed(
         if key_opt is .Some(key) {
             if key == ANN_SCHEDULED_ENQUEUE_TIME {
                 if value_to_i64(pair.1) is .Some(ts) {
+                    let snap = match snap_opt {
+                        .Some(s) => s,
+                        .None => {
+                            let s = ClockSnapshot.capture()
+                            snap_opt = .Some(s)
+                            s
+                        },
+                    }
                     scheduled_ms = .Some(ts)
-                    meta.scheduled_enqueue_at_ns = .Some(servicebus_blood.amqp_management.wall_ms_to_mono_ns(ts))
+                    meta.scheduled_enqueue_at_ns = .Some(snap.wall_ms_to_mono_ns(ts))
                 }
             } else if key == ANN_PARTITION_KEY {
                 if extract_str_value(pair.1) is .Some(pk) {
@@ -257,23 +327,26 @@ fn full_message_to_parsed(
         }
     }
 
-    let body = Vec.new<u8>()
-    match msg.body {
-        .Empty => {},
+    let body: Vec<u8> = match msg.body {
+        .Empty => Vec.new<u8>(),
         .Data(chunks) => {
-            for chunk in chunks {
-                for b in chunk { body.push(b) }
+            if chunks.is_empty() {
+                Vec.new<u8>()
+            } else if chunks.len() == 1 {
+                let mut_chunks = move chunks
+                std.mem.take(mut mut_chunks[0])
+            } else {
+                let total: u64 = 0
+                for chunk in chunks { total = total + chunk.len() }
+                let out = Vec.with_capacity<u8>(total)
+                for chunk in chunks { out.append_copy(chunk) }
+                out
             }
         },
-        .AmqpValue(.Binary(bytes)) => {
-            for b in bytes { body.push(b) }
-        },
-        .AmqpValue(.String(s)) => {
-            let bytes = std.bytes.of_str(s)
-            for b in bytes { body.push(b) }
-        },
-        .AmqpValue(_) => {},
-        .AmqpSequence(_) => {},
+        .AmqpValue(.Binary(bytes)) => move bytes,
+        .AmqpValue(.String(s)) => std.bytes.of_str(s),
+        .AmqpValue(_) => Vec.new<u8>(),
+        .AmqpSequence(_) => Vec.new<u8>(),
     }
 
     ParsedIncomingMessage {
@@ -284,71 +357,164 @@ fn full_message_to_parsed(
     }
 }
 
+fn write_described_section_header(mut out: std.bytes.Bytes, code: u8) {
+    out.push_byte(0x00)
+    out.push_byte(0x53)
+    out.push_byte(code)
+}
+
+fn write_opt_str_field(mut out: std.bytes.Bytes, opt: Option<str>) -> () fails { servicebus_blood.amqp_codec.CodecError } {
+    match opt {
+        .Some(s) => servicebus_blood.amqp_codec.encode_blob(mut out, 0xa1, s)?,
+        .None => out.push_byte(0x40),
+    }
+}
+
+fn write_opt_sym_field(mut out: std.bytes.Bytes, opt: Option<str>) -> () fails { servicebus_blood.amqp_codec.CodecError } {
+    match opt {
+        .Some(s) => {
+            servicebus_blood.amqp_codec.encode_primitive(.Symbol(s.clone()), mut out)?
+        },
+        .None => out.push_byte(0x40),
+    }
+}
+
+fn encode_queued_message_into(
+    mut out: std.bytes.Bytes,
+    msg: servicebus_blood.QueuedMessage,
+    prior_delivery_count: u32,
+    locked_until_ms: Option<i64>,
+    snap: ClockSnapshot,
+) -> () fails { servicebus_blood.amqp_batch.BatchCodecError } {
+    try {
+        // Reserve approximate space for header + annotations + properties + body.
+        out.reserve(128 + msg.body.len())
+
+        // 0x70 Header: [null, null, ttl_ms, null, delivery_count]
+        write_described_section_header(mut out, 0x70)
+        let ttl_ms: Option<u32> = match msg.metadata.time_to_live_ns {
+            .Some(ns) => if ns > 0 { .Some((ns / NS_PER_MS).to_u32()) } else { .None },
+            .None => .None,
+        }
+        let h_pos = out.len()
+        out.push_byte(0xc0)
+        out.push_byte(0)
+        out.push_byte(5)
+        let h_body = out.len()
+        out.push_byte(0x40)
+        out.push_byte(0x40)
+        match ttl_ms {
+            .Some(t) => servicebus_blood.amqp_codec.encode_primitive(.UInt(t), mut out)?,
+            .None => out.push_byte(0x40),
+        }
+        out.push_byte(0x40)
+        servicebus_blood.amqp_codec.encode_primitive(.UInt(prior_delivery_count), mut out)?
+        let h_len = out.len() - h_body + 1
+        out.set(h_pos + 1, h_len.to_u8())
+
+        // 0x72 Message Annotations
+        let enqueued_ms = snap.mono_ns_to_wall_ms(msg.enqueued_at_ns)
+        let ann_pairs: u64 = 2
+        if locked_until_ms.is_some() { ann_pairs = ann_pairs + 1 }
+        if msg.metadata.scheduled_enqueue_at_ns.is_some() { ann_pairs = ann_pairs + 1 }
+        if msg.metadata.partition_key.is_some() { ann_pairs = ann_pairs + 1 }
+        let dlq_src = find_app_prop_str(msg.metadata.application_properties, SYM_DEAD_LETTER_SOURCE)
+        if dlq_src.is_some() { ann_pairs = ann_pairs + 1 }
+        let ann_count = ann_pairs * 2
+
+        write_described_section_header(mut out, 0x72)
+        let a_pos = out.len()
+        out.push_byte(0xd1)
+        out.push_u32_be(0)
+        out.push_u32_be(ann_count.to_u32())
+        let a_body = out.len()
+        if locked_until_ms is .Some(ts) {
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_LOCKED_UNTIL)?
+            out.push_byte(0x83)
+            out.push_u64_be(ts.to_u64())
+        }
+        servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_SEQUENCE_NUMBER)?
+        servicebus_blood.amqp_codec.encode_primitive(.Long(msg.sequence_number.to_i64()), mut out)?
+        servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_ENQUEUED_TIME)?
+        out.push_byte(0x83)
+        out.push_u64_be(enqueued_ms.to_u64())
+        if msg.metadata.scheduled_enqueue_at_ns is .Some(sched_ns) {
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_SCHEDULED_ENQUEUE_TIME)?
+            out.push_byte(0x83)
+            out.push_u64_be(snap.mono_ns_to_wall_ms(sched_ns).to_u64())
+        }
+        if msg.metadata.partition_key is .Some(pk) {
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_PARTITION_KEY)?
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa1, pk)?
+        }
+        if dlq_src is .Some(src) {
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa3, ANN_DEAD_LETTER_SOURCE)?
+            servicebus_blood.amqp_codec.encode_blob(mut out, 0xa1, src)?
+        }
+        let a_size = out.len() - a_body + 4
+        out.put_u32_be(a_pos + 1, a_size.to_u32())
+
+        // 0x73 Properties (13 fields)
+        write_described_section_header(mut out, 0x73)
+        let p_pos = out.len()
+        out.push_byte(0xd0)
+        out.push_u32_be(0)
+        out.push_u32_be(13)
+        let p_body = out.len()
+        write_opt_str_field(mut out, msg.message_id)?
+        out.push_byte(0x40)
+        write_opt_str_field(mut out, msg.metadata.to)?
+        write_opt_str_field(mut out, msg.metadata.subject)?
+        write_opt_str_field(mut out, msg.metadata.reply_to)?
+        write_opt_str_field(mut out, msg.metadata.correlation_id)?
+        write_opt_sym_field(mut out, msg.metadata.content_type)?
+        out.push_byte(0x40)
+        out.push_byte(0x40)
+        out.push_byte(0x40)
+        write_opt_str_field(mut out, msg.metadata.session_id)?
+        out.push_byte(0x40)
+        write_opt_str_field(mut out, msg.metadata.reply_to_session_id)?
+        let p_size = out.len() - p_body + 4
+        out.put_u32_be(p_pos + 1, p_size.to_u32())
+
+        // 0x74 Application Properties (only if non-empty)
+        if !msg.metadata.application_properties.is_empty() {
+            write_described_section_header(mut out, 0x74)
+            let ap_pos = out.len()
+            out.push_byte(0xd1)
+            out.push_u32_be(0)
+            out.push_u32_be((msg.metadata.application_properties.len() * 2).to_u32())
+            let ap_body = out.len()
+            for pair in msg.metadata.application_properties {
+                servicebus_blood.amqp_codec.encode_blob(mut out, 0xa1, pair.0)?
+                match pair.1 {
+                    .Null => out.push_byte(0x40),
+                    .Bool(b) => out.push_byte(if b { 0x41 } else { 0x42 }),
+                    .Int(n) => servicebus_blood.amqp_codec.encode_primitive(.Long(n), mut out)?,
+                    .String(s) => servicebus_blood.amqp_codec.encode_blob(mut out, 0xa1, s)?,
+                }
+            }
+            let ap_size = out.len() - ap_body + 4
+            out.put_u32_be(ap_pos + 1, ap_size.to_u32())
+        }
+
+        // 0x75 Data section — borrows msg.body directly with ZERO clone!
+        write_described_section_header(mut out, 0x75)
+        servicebus_blood.amqp_codec.encode_blob(mut out, 0xa0, msg.body)?
+    } catch {
+        err => { fail servicebus_blood.amqp_batch.BatchCodecError.Codec(err) },
+    }
+}
+
 fn encode_queued_message_full(
     msg: servicebus_blood.QueuedMessage,
     prior_delivery_count: u32,
     locked_until_ms: Option<i64>,
-) -> Vec<u8> needs { std.sys.Clock } fails { servicebus_blood.amqp_batch.BatchCodecError } {
-    let enqueued_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(msg.enqueued_at_ns)
-    let ttl_ms: Option<u32> = match msg.metadata.time_to_live_ns {
-        .Some(ns) => if ns > 0 { .Some((ns / NS_PER_MS).to_u32()) } else { .None },
-        .None => .None,
-    }
-    let header = servicebus_blood.amqp_batch.MessageHeader {
-        durable: .None,
-        priority: .None,
-        ttl_ms,
-        first_acquirer: .None,
-        delivery_count: .Some(prior_delivery_count),
-    }
-
-    let anns = Vec.new<(servicebus_blood.amqp_codec.AmqpValue, servicebus_blood.amqp_codec.AmqpValue)>()
-    if locked_until_ms is .Some(ts) {
-        anns.push((.Symbol(ANN_LOCKED_UNTIL), .Timestamp(ts)))
-    }
-    anns.push((.Symbol(ANN_SEQUENCE_NUMBER), .Long(msg.sequence_number.to_i64())))
-    anns.push((.Symbol(ANN_ENQUEUED_TIME), .Timestamp(enqueued_ms)))
-    if msg.metadata.scheduled_enqueue_at_ns is .Some(sched_ns) {
-        anns.push((.Symbol(ANN_SCHEDULED_ENQUEUE_TIME), .Timestamp(servicebus_blood.amqp_management.mono_ns_to_wall_ms(sched_ns))))
-    }
-    if msg.metadata.partition_key is .Some(pk) {
-        anns.push((.Symbol(ANN_PARTITION_KEY), .String(pk.clone())))
-    }
-    if find_app_prop_str(msg.metadata.application_properties, SYM_DEAD_LETTER_SOURCE) is .Some(src) {
-        anns.push((.Symbol(ANN_DEAD_LETTER_SOURCE), .String(src)))
-    }
-
-    let props = servicebus_blood.amqp_batch.MessageProperties {
-        message_id: opt_str_to_amqp(msg.message_id),
-        user_id: .Null,
-        to: opt_str_to_amqp(msg.metadata.to),
-        subject: opt_str_to_amqp(msg.metadata.subject),
-        reply_to: opt_str_to_amqp(msg.metadata.reply_to),
-        correlation_id: opt_str_to_amqp(msg.metadata.correlation_id),
-        content_type: opt_str_to_symbol(msg.metadata.content_type),
-        content_encoding: .Null,
-        absolute_expiry_time: .Null,
-        creation_time: .Null,
-        group_id: opt_str_to_amqp(msg.metadata.session_id),
-        group_sequence: .Null,
-        reply_to_group_id: opt_str_to_amqp(msg.metadata.reply_to_session_id),
-    }
-
-    let app_props = Vec.new<(str, servicebus_blood.amqp_codec.AmqpValue)>()
-    for pair in msg.metadata.application_properties {
-        app_props.push((pair.0.clone(), queue_prop_to_amqp(pair.1)))
-    }
-
-    let full = servicebus_blood.amqp_batch.FullAmqpMessage {
-        header: .Some(header),
-        delivery_annotations: [],
-        message_annotations: move anns,
-        properties: .Some(props),
-        application_properties: move app_props,
-        body: .Data([msg.body.clone()]),
-        footer: [],
-    }
-    servicebus_blood.amqp_batch.encode_full_message(full)?
+    snap: ClockSnapshot,
+) -> Vec<u8> fails { servicebus_blood.amqp_batch.BatchCodecError } {
+    let out = std.bytes.Bytes.with_capacity(128 + msg.body.len())
+    encode_queued_message_into(mut out, msg, prior_delivery_count, locked_until_ms, snap)?
+    std.bytes.Bytes.into_vec(move out)
 }
 
 fn default_decode_limits() -> servicebus_blood.amqp_codec.DecodeLimits {
@@ -366,6 +532,14 @@ fn default_decode_limits() -> servicebus_blood.amqp_codec.DecodeLimits {
 struct WaiterEntry {
     connection_id: u64,
     sig: std.sync.InboxSignal,
+    entity_ids: Vec<u64>,
+    has_session: bool,
+}
+
+@derive(Eq)
+enum EntityTarget {
+    Registry(servicebus_blood.registry.ResolvedEntity),
+    Session { key: str },
 }
 
 pub struct FullBrokerState {
@@ -380,7 +554,29 @@ pub struct FullBrokerState {
 
 fn FullBrokerState.register_waiter(mut state: FullBrokerState, connection_id: u64, move sig: std.sync.InboxSignal) {
     state.unregister_waiter(connection_id)
-    state.waiters.push(WaiterEntry { connection_id, sig: move sig })
+    state.waiters.push(WaiterEntry {
+        connection_id,
+        sig: move sig,
+        entity_ids: Vec.new<u64>(),
+        has_session: false,
+    })
+}
+
+fn FullBrokerState.set_waiter_targets(
+    mut state: FullBrokerState,
+    connection_id: u64,
+    move entity_ids: Vec<u64>,
+    has_session: bool,
+) {
+    let i: u64 = 0
+    while i < state.waiters.len() {
+        if state.waiters[i].connection_id == connection_id {
+            state.waiters[i].entity_ids = move entity_ids
+            state.waiters[i].has_session = has_session
+            return
+        }
+        i = i + 1
+    }
 }
 
 fn FullBrokerState.unregister_waiter(mut state: FullBrokerState, connection_id: u64) {
@@ -405,10 +601,40 @@ fn FullBrokerState.close(move state: FullBrokerState) {
     }
 }
 
-fn FullBrokerState.notify_waiters(state: FullBrokerState) {
+fn FullBrokerState.notify_waiters_all(state: FullBrokerState) {
     let i: u64 = 0
     while i < state.waiters.len() {
-        let _ = state.waiters[i].sig.signal()
+        let w = state.waiters[i]
+        if !w.entity_ids.is_empty() || w.has_session {
+            let _ = w.sig.signal()
+        }
+        i = i + 1
+    }
+}
+
+fn FullBrokerState.notify_waiters_for(state: FullBrokerState, entity_id: u64) {
+    let i: u64 = 0
+    while i < state.waiters.len() {
+        let w = state.waiters[i]
+        let j: u64 = 0
+        while j < w.entity_ids.len() {
+            if w.entity_ids[j] == entity_id {
+                let _ = w.sig.signal()
+                break
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+fn FullBrokerState.notify_session_waiters(state: FullBrokerState) {
+    let i: u64 = 0
+    while i < state.waiters.len() {
+        let w = state.waiters[i]
+        if w.has_session {
+            let _ = w.sig.signal()
+        }
         i = i + 1
     }
 }
@@ -502,6 +728,7 @@ fn FullBrokerState.is_session_entity_path(state: FullBrokerState, raw: str) -> b
 }
 
 fn FullBrokerState.session_key_for_path(state: FullBrokerState, raw: str) -> Option<str> {
+    if state.session_queues.is_empty() { return .None }
     let target = match state.registry.resolve_path(raw) {
         .Ok(t) => t,
         .Err(_) => return .None,
@@ -517,6 +744,9 @@ fn FullBrokerState.session_key_for_path(state: FullBrokerState, raw: str) -> Opt
 /// Drains any messages routed by `EntityRegistry` (topic fan-out or forwarding)
 /// into the corresponding `SessionQueue` instances.
 fn FullBrokerState.sync_session_entities(mut state: FullBrokerState) needs { std.sys.Clock } {
+    if state.session_queue_paths.is_empty() && state.session_sub_paths.is_empty() {
+        return
+    }
     for qpath in state.session_queue_paths {
         let key = to_ascii_lower(qpath)
         while state.registry.receive_destructive(qpath) is .Ok(.Some(msg)) {
@@ -544,61 +774,93 @@ fn FullBrokerState.can_send_to_path(state: FullBrokerState, raw: str) -> bool {
     }
 }
 
-fn FullBrokerState.enqueue_parsed_message(
+fn FullBrokerState.enqueue_parsed_message_target(
     mut state: FullBrokerState,
+    target: EntityTarget,
     entity_path: str,
+    has_forward: bool,
     parsed: ParsedIncomingMessage,
 ) -> Result<u64, str> needs { std.sys.Clock } {
-    let now = std.sys.Clock.now()
     let is_future_schedule = match parsed.scheduled_enqueue_time_ms {
         .Some(sched_ms) => {
+            let now = std.sys.Clock.now()
             let sched_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(sched_ms)
             sched_ns > now
         },
         .None => false,
     }
 
+    match target {
+        .Session { key: skey } => {
+            let .Some(sq) = state.session_queues.remove(skey) else {
+                return .Err("session queue not found")
+            }
+            let res: Result<u64, str> = if is_future_schedule {
+                let sched_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(parsed.scheduled_enqueue_time_ms ?? 0)
+                match sq.schedule_message(parsed.body, parsed.message_id, parsed.metadata, sched_ns) {
+                    .Ok(seq) => .Ok(seq),
+                    .Err(_) => .Err("missing session id"),
+                }
+            } else {
+                match sq.enqueue_message(parsed.body, parsed.message_id, parsed.metadata) {
+                    .Ok(.Enqueued(seq)) => .Ok(seq),
+                    .Ok(.DuplicateIgnored(seq)) => .Ok(seq),
+                    .Err(_) => .Err("missing session id"),
+                }
+            }
+            state.session_queues.insert(skey.clone(), move sq)
+            if res.is_ok() { state.notify_session_waiters() }
+            res
+        },
+        .Registry(handle) => {
+            if is_future_schedule {
+                let sched_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(parsed.scheduled_enqueue_time_ms ?? 0)
+                return match state.registry.schedule_message(entity_path, parsed.body, parsed.message_id, parsed.metadata, sched_ns) {
+                    .Ok(seq) => {
+                        state.notify_waiters_all()
+                        .Ok(seq)
+                    },
+                    .Err(err) => .Err(err.format()),
+                }
+            }
+            let send_res = state.registry.send_to_handle(handle, parsed.body, parsed.message_id, parsed.metadata)
+            if !state.session_queues.is_empty() {
+                state.sync_session_entities()
+            }
+            match send_res {
+                .Ok(.Enqueued { sequence_number, .. }) => {
+                    if !has_forward {
+                        match handle {
+                            .Queue { id, .. } => state.notify_waiters_for(id),
+                            .Topic { .. } => state.notify_waiters_all(),
+                        }
+                    } else {
+                        state.notify_waiters_all()
+                    }
+                    .Ok(sequence_number)
+                },
+                .Ok(.DuplicateIgnored { sequence_number, .. }) => .Ok(sequence_number),
+                .Ok(.TopicPublished { sequence_number, .. }) => { state.notify_waiters_all(); .Ok(sequence_number) },
+                .Ok(.ForwardDeadLettered { .. }) => { state.notify_waiters_all(); .Ok(0) },
+                .Err(err) => .Err(err.format()),
+            }
+        },
+    }
+}
+
+fn FullBrokerState.enqueue_parsed_message(
+    mut state: FullBrokerState,
+    entity_path: str,
+    parsed: ParsedIncomingMessage,
+) -> Result<u64, str> needs { std.sys.Clock } {
     if state.session_key_for_path(entity_path) is .Some(skey) {
-        let .Some(sq) = state.session_queues.remove(skey) else {
-            return .Err("session queue not found")
-        }
-        let res: Result<u64, str> = if is_future_schedule {
-            let sched_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(parsed.scheduled_enqueue_time_ms ?? 0)
-            match sq.schedule_message(parsed.body, parsed.message_id, parsed.metadata, sched_ns) {
-                .Ok(seq) => .Ok(seq),
-                .Err(_) => .Err("missing session id"),
-            }
-        } else {
-            match sq.enqueue_message(parsed.body, parsed.message_id, parsed.metadata) {
-                .Ok(.Enqueued(seq)) | .Ok(.DuplicateIgnored(seq)) => .Ok(seq),
-                .Err(_) => .Err("missing session id"),
-            }
-        }
-        state.session_queues.insert(skey.clone(), move sq)
-        if res.is_ok() { state.notify_waiters() }
-        return res
+        return state.enqueue_parsed_message_target(.Session { key: skey }, entity_path, false, parsed)
     }
-
-    if is_future_schedule {
-        let sched_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(parsed.scheduled_enqueue_time_ms ?? 0)
-        return match state.registry.schedule_message(entity_path, parsed.body, parsed.message_id, parsed.metadata, sched_ns) {
-            .Ok(seq) => {
-                state.notify_waiters()
-                .Ok(seq)
-            },
-            .Err(err) => .Err(err.format()),
-        }
+    let handle = match state.registry.resolve_handle(entity_path) {
+        .Ok(h) => h,
+        .Err(err) => return .Err(err.format()),
     }
-
-    let send_res = state.registry.send_to_entity(entity_path, parsed.body, parsed.message_id, parsed.metadata)
-    state.sync_session_entities()
-    match send_res {
-        .Ok(.Enqueued { sequence_number, .. }) => { state.notify_waiters(); .Ok(sequence_number) },
-        .Ok(.DuplicateIgnored { sequence_number, .. }) => .Ok(sequence_number),
-        .Ok(.TopicPublished { sequence_number, .. }) => { state.notify_waiters(); .Ok(sequence_number) },
-        .Ok(.ForwardDeadLettered { .. }) => { state.notify_waiters(); .Ok(0) },
-        .Err(err) => .Err(err.format()),
-    }
+    state.enqueue_parsed_message_target(.Registry(handle), entity_path, true, parsed)
 }
 
 fn FullBrokerState.enqueue_raw_payload(
@@ -616,8 +878,8 @@ fn FullBrokerState.enqueue_raw_payload(
         .Ok(m) => m,
         .Err(_) => return .Err("invalid message payload"),
     }
-    for msg in msgs {
-        let parsed = full_message_to_parsed(msg)
+    for msg in move msgs {
+        let parsed = full_message_to_parsed(move msg)
         if state.enqueue_parsed_message(entity_path, parsed) is .Err(err) {
             return .Err(err)
         }
@@ -966,7 +1228,8 @@ fn encode_session_source(
     ]))
 }
 
-fn encode_attach_reply_frame(
+fn encode_attach_reply_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     name: str,
     handle: u32,
@@ -977,7 +1240,7 @@ fn encode_attach_reply_frame(
     target_val: servicebus_blood.amqp_codec.AmqpValue,
     initial_delivery_count: Option<u32>,
     properties: Option<servicebus_blood.amqp_codec.AmqpValue>,
-) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let idc_val: servicebus_blood.amqp_codec.AmqpValue = match initial_delivery_count {
         .Some(n) => .UInt(n),
         .None => .Null,
@@ -1005,15 +1268,16 @@ fn encode_attach_reply_frame(
             props_val,
         ]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-fn encode_detach_error_frame(
+fn encode_detach_error_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     handle: u32,
     condition: str,
     description: str,
-) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let err = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_transport.DESC_ERROR),
         .List([.Symbol(condition.clone()), .String(description.clone())]),
@@ -1022,25 +1286,31 @@ fn encode_detach_error_frame(
         .ULong(servicebus_blood.amqp_links.DESC_DETACH),
         .List([.UInt(handle), .Bool(true), err]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-fn encode_detach_ok_frame(channel: u16, handle: u32, closed: bool) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+fn encode_detach_ok_into(
+    mut out: std.bytes.Bytes,
+    channel: u16,
+    handle: u32,
+    closed: bool,
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let perf = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_links.DESC_DETACH),
         .List([.UInt(handle), .Bool(closed)]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-fn encode_flow_frame(
+fn encode_flow_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     next_incoming_id: Option<u32>,
     next_outgoing_id: u32,
     handle: u32,
     delivery_count: u32,
     link_credit: u32,
-) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let nii: servicebus_blood.amqp_codec.AmqpValue = match next_incoming_id {
         .Some(n) => .UInt(n),
         .None => .Null,
@@ -1057,10 +1327,11 @@ fn encode_flow_frame(
             .UInt(link_credit),
         ]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-fn encode_drain_flow_frame(
+fn encode_drain_flow_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     next_incoming_id: u32,
     next_outgoing_id: u32,
@@ -1068,7 +1339,7 @@ fn encode_drain_flow_frame(
     delivery_count: u32,
     link_credit: u32,
     drain: bool,
-) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let perf = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_links.DESC_FLOW),
         .List([
@@ -1080,26 +1351,29 @@ fn encode_drain_flow_frame(
             .UInt(0), .Bool(drain),
         ]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-priv fn encode_raw_disposition_frame(
+priv fn encode_raw_disposition_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     role: bool,
     first: u32,
     settled: bool,
     state: servicebus_blood.amqp_codec.AmqpValue,
-) -> Vec<u8> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
     let perf = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_links.DESC_DISPOSITION),
         .List([.Bool(role), .UInt(first), .Null, .Bool(settled), state.clone(), .Bool(false)]),
     )
-    servicebus_blood.amqp_transport.encode_amqp_performative(channel, perf, [])?
+    servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, perf, [])?
 }
 
-/// Encodes an outgoing `Transfer`, splitting across multiple frames (`more = true`
-/// until the final chunk `more = false`) whenever `payload` exceeds `max_frame_size`.
-fn encode_transfer_frames(
+/// Encodes an outgoing `Transfer` directly into `out`, splitting across multiple
+/// frames (`more = true` until the final chunk `more = false`) whenever `payload`
+/// exceeds `max_frame_size`.
+fn encode_transfer_into(
+    mut out: std.bytes.Bytes,
     channel: u16,
     handle: u32,
     delivery_id: u32,
@@ -1108,7 +1382,30 @@ fn encode_transfer_frames(
     settled: bool,
     payload: [u8],
     max_frame_size: u32,
-) -> Vec<Vec<u8>> fails { servicebus_blood.amqp_transport.FrameError } {
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
+    let mfs = max_frame_size.to_u64()
+    // Fast path: try encoding single frame directly into `out` with zero extra allocations.
+    // Worst-case Transfer performative header is ~48 bytes.
+    if servicebus_blood.amqp_transport.FRAME_HEADER_LEN + 48 + payload.len() <= mfs {
+        let first_perf = servicebus_blood.amqp_codec.AmqpValue.Described(
+            .ULong(servicebus_blood.amqp_links.DESC_TRANSFER),
+            .List([
+                .UInt(handle),
+                .UInt(delivery_id),
+                .Binary(delivery_tag.to_vec()),
+                .UInt(message_format),
+                .Bool(settled),
+                .Bool(false),
+            ]),
+        )
+        let saved = out.len()
+        servicebus_blood.amqp_transport.encode_amqp_performative_into(mut out, channel, first_perf, payload)?
+        if out.len() - saved <= mfs {
+            return
+        }
+        out.truncate(saved)
+    }
+
     let first_perf = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_links.DESC_TRANSFER),
         .List([
@@ -1122,15 +1419,18 @@ fn encode_transfer_frames(
     )
     let first_perf_bytes = try { servicebus_blood.amqp_codec.encode(first_perf)? }
                            catch { err => { fail servicebus_blood.amqp_transport.FrameError.Codec(err) } }
-    let mfs = max_frame_size.to_u64()
     if servicebus_blood.amqp_transport.FRAME_HEADER_LEN + first_perf_bytes.len() + payload.len() <= mfs {
-        let body = Vec.with_capacity<u8>(first_perf_bytes.len() + payload.len())
-        for b in first_perf_bytes { body.push(b) }
-        for b in payload { body.push(b) }
-        return [servicebus_blood.amqp_transport.encode_frame(servicebus_blood.amqp_transport.FRAME_TYPE_AMQP, channel, body)?]
+        let frame_len = servicebus_blood.amqp_transport.FRAME_HEADER_LEN + first_perf_bytes.len() + payload.len()
+        out.reserve(frame_len)
+        out.push_u32_be(frame_len.to_u32())
+        out.push_byte(2)
+        out.push_byte(servicebus_blood.amqp_transport.FRAME_TYPE_AMQP)
+        out.push_u16_be(channel)
+        out.push_bytes(first_perf_bytes)
+        out.push_bytes(payload)
+        return
     }
 
-    let frames = Vec.new<Vec<u8>>()
     let first_more_perf = servicebus_blood.amqp_codec.AmqpValue.Described(
         .ULong(servicebus_blood.amqp_links.DESC_TRANSFER),
         .List([
@@ -1169,37 +1469,45 @@ fn encode_transfer_frames(
         if !first {
             let avail_last = mfs - servicebus_blood.amqp_transport.FRAME_HEADER_LEN - cont_last_bytes.len()
             if remaining <= avail_last {
-                let body = Vec.with_capacity<u8>(cont_last_bytes.len() + remaining)
-                for b in cont_last_bytes { body.push(b) }
-                for i in off..payload.len() { body.push(payload[i]) }
-                frames.push(servicebus_blood.amqp_transport.encode_frame(
-                    servicebus_blood.amqp_transport.FRAME_TYPE_AMQP,
-                    channel,
-                    body,
-                )?)
+                let frame_len = servicebus_blood.amqp_transport.FRAME_HEADER_LEN + cont_last_bytes.len() + remaining
+                out.reserve(frame_len)
+                out.push_u32_be(frame_len.to_u32())
+                out.push_byte(2)
+                out.push_byte(servicebus_blood.amqp_transport.FRAME_TYPE_AMQP)
+                out.push_u16_be(channel)
+                out.push_bytes(cont_last_bytes)
+                out.push_bytes(payload[off..payload.len()])
                 break
             }
         }
         let take = if remaining < avail_more { remaining } else { avail_more }
-        let body = if first {
-            let bvec = Vec.with_capacity<u8>(first_more_bytes.len() + take)
-            for b in first_more_bytes { bvec.push(b) }
-            bvec
-        } else {
-            let bvec = Vec.with_capacity<u8>(cont_more_bytes.len() + take)
-            for b in cont_more_bytes { bvec.push(b) }
-            bvec
-        }
-        for i in off..(off + take) { body.push(payload[i]) }
-        frames.push(servicebus_blood.amqp_transport.encode_frame(
-            servicebus_blood.amqp_transport.FRAME_TYPE_AMQP,
-            channel,
-            body,
-        )?)
+        let perf_bytes = if first { first_more_bytes } else { cont_more_bytes }
+        let frame_len = servicebus_blood.amqp_transport.FRAME_HEADER_LEN + perf_bytes.len() + take
+        out.reserve(frame_len)
+        out.push_u32_be(frame_len.to_u32())
+        out.push_byte(2)
+        out.push_byte(servicebus_blood.amqp_transport.FRAME_TYPE_AMQP)
+        out.push_u16_be(channel)
+        out.push_bytes(perf_bytes)
+        out.push_bytes(payload[off..(off + take)])
         off = off + take
         first = false
     }
-    frames
+}
+
+fn split_wire_frames(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let pos: u64 = 0
+    while pos + 4 <= bytes.len() {
+        let len = (bytes[pos].to_u64() << 24)
+            | (bytes[pos + 1].to_u64() << 16)
+            | (bytes[pos + 2].to_u64() << 8)
+            | bytes[pos + 3].to_u64()
+        if len < 8 || pos + len > bytes.len() { break }
+        out.push(bytes[pos..(pos + len)].to_vec())
+        pos = pos + len
+    }
+    out
 }
 
 // =============================================================================
@@ -1208,7 +1516,7 @@ fn encode_transfer_frames(
 
 @derive(Eq)
 enum SenderKind {
-    Entity(str),
+    Entity { target: EntityTarget, path: str, has_forward: bool },
     Management(str),
     Coordinator,
 }
@@ -1230,7 +1538,13 @@ struct SenderLink {
 
 @derive(Eq)
 enum ReceiverKind {
-    Entity { path: str, session_id: Option<str>, session_lock_token: u64 },
+    Entity {
+        target: EntityTarget,
+        path: str,
+        has_dlq_forward: bool,
+        session_id: Option<str>,
+        session_lock_token: u64,
+    },
     Management { entity_path: str },
 }
 
@@ -1255,7 +1569,9 @@ struct UnsettledMsg {
     channel: u16,
     handle: u32,
     delivery_id: u32,
+    target: EntityTarget,
     entity_path: str,
+    has_dlq_forward: bool,
     session_id: Option<str>,
     session_lock_token: u64,
     lock_token: u64,
@@ -1284,6 +1600,7 @@ struct BrokerLinkSession {
     unsettled: Map<u64, UnsettledMsg>,
     pending_mgmt: Map<u64, Vec<Vec<u8>>>,
     session_leases_by_link: Map<str, ActiveSessionLease>,
+    waiter_dirty: bool,
 }
 
 fn BrokerLinkSession.new(connection_id: u64, max_frame_size: u32) -> BrokerLinkSession {
@@ -1296,7 +1613,47 @@ fn BrokerLinkSession.new(connection_id: u64, max_frame_size: u32) -> BrokerLinkS
         unsettled: Map.new<u64, UnsettledMsg>(),
         pending_mgmt: Map.new<u64, Vec<Vec<u8>>>(),
         session_leases_by_link: Map.new<str, ActiveSessionLease>(),
+        waiter_dirty: false,
     }
+}
+
+fn BrokerLinkSession.has_credited_receivers(ls: BrokerLinkSession) -> bool {
+    if ls.receivers.is_empty() || ls.unsettled.len() >= DEFAULT_MAX_UNSETTLED {
+        return false
+    }
+    for rkey in ls.receivers.keys() {
+        if ls.receivers.get_view(rkey) is .Some(r) {
+            if r.link_credit > 0 && (r.kind is .Entity { .. }) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn BrokerLinkSession.sync_waiter_targets(mut ls: BrokerLinkSession, mut state: FullBrokerState) {
+    if !ls.waiter_dirty { return }
+    ls.waiter_dirty = false
+    let entity_ids = Vec.new<u64>()
+    let has_session = false
+    for rkey in ls.receivers.keys() {
+        if ls.receivers.get_view(rkey) is .Some(r) {
+            if r.link_credit == 0 { continue }
+            match r.kind {
+                .Entity { target: .Registry(.Queue { id, .. }), .. } => {
+                    let seen = for existing in entity_ids {
+                        if existing == id { break true }
+                    } else { false }
+                    if !seen { entity_ids.push(id) }
+                },
+                .Entity { target: .Session { .. }, .. } => {
+                    has_session = true
+                },
+                _ => {},
+            }
+        }
+    }
+    state.set_waiter_targets(ls.connection_id, move entity_ids, has_session)
 }
 
 fn BrokerLinkSession.ensure_session(mut ls: BrokerLinkSession, channel: u16) -> SessionSeq {
@@ -1365,6 +1722,66 @@ fn BrokerLinkSession.find_session_lease(
     .None
 }
 
+fn apply_settlement_target(
+    mut state: FullBrokerState,
+    target: EntityTarget,
+    has_dlq_forward: bool,
+    session_id: Option<str>,
+    session_lock_token: u64,
+    lock_token: u64,
+    outcome: RawOutcome,
+) -> bool needs { std.sys.Clock } {
+    let should_notify = match outcome {
+        .Accepted => false,
+        .Modified { undeliverable_here, .. } => !undeliverable_here,
+        _ => true,
+    }
+    match target {
+        .Session { key: skey } => {
+            let .Some(sid) = session_id else { return false }
+            let .Some(sq) = state.session_queues.remove(skey) else { return false }
+            let ok = match outcome {
+                .Accepted => sq.complete(sid, session_lock_token, lock_token).is_ok(),
+                .Released => sq.abandon(sid, session_lock_token, lock_token).is_ok(),
+                .Modified { undeliverable_here, .. } => {
+                    if undeliverable_here {
+                        sq.defer_message(sid, session_lock_token, lock_token).is_ok()
+                    } else {
+                        sq.abandon(sid, session_lock_token, lock_token).is_ok()
+                    }
+                },
+                .Rejected { reason } => sq.dead_letter(sid, session_lock_token, lock_token, reason).is_ok(),
+            }
+            state.session_queues.insert(skey.clone(), move sq)
+            if ok && should_notify { state.notify_session_waiters() }
+            ok
+        },
+        .Registry(.Queue { id, is_dlq }) => {
+            let ok = match outcome {
+                .Accepted => state.registry.complete_by_id(id, is_dlq, lock_token).is_ok(),
+                .Released => state.registry.abandon_by_id(id, is_dlq, lock_token).is_ok(),
+                .Modified { undeliverable_here, .. } => {
+                    if undeliverable_here {
+                        state.registry.defer_message_by_id(id, is_dlq, lock_token).is_ok()
+                    } else {
+                        state.registry.abandon_by_id(id, is_dlq, lock_token).is_ok()
+                    }
+                },
+                .Rejected { reason } => state.registry.dead_letter_by_id(id, is_dlq, lock_token, reason).is_ok(),
+            }
+            if ok && should_notify {
+                if has_dlq_forward {
+                    state.notify_waiters_all()
+                } else {
+                    state.notify_waiters_for(id)
+                }
+            }
+            ok
+        },
+        .Registry(.Topic { .. }) => false,
+    }
+}
+
 fn apply_settlement_to_state(
     mut state: FullBrokerState,
     entity_path: str,
@@ -1374,38 +1791,28 @@ fn apply_settlement_to_state(
     outcome: RawOutcome,
 ) -> bool needs { std.sys.Clock } {
     if state.session_key_for_path(entity_path) is .Some(skey) {
-        let .Some(sid) = session_id else { return false }
-        let .Some(sq) = state.session_queues.remove(skey) else { return false }
-        let ok = match outcome {
-            .Accepted => sq.complete(sid, session_lock_token, lock_token).is_ok(),
-            .Released => sq.abandon(sid, session_lock_token, lock_token).is_ok(),
-            .Modified { undeliverable_here, .. } => {
-                if undeliverable_here {
-                    sq.defer_message(sid, session_lock_token, lock_token).is_ok()
-                } else {
-                    sq.abandon(sid, session_lock_token, lock_token).is_ok()
-                }
-            },
-            .Rejected { reason } => sq.dead_letter(sid, session_lock_token, lock_token, reason).is_ok(),
-        }
-        state.session_queues.insert(skey.clone(), move sq)
-        if ok { state.notify_waiters() }
-        return ok
+        return apply_settlement_target(
+            mut state,
+            .Session { key: skey },
+            false,
+            session_id,
+            session_lock_token,
+            lock_token,
+            outcome,
+        )
     }
-    let ok = match outcome {
-        .Accepted => state.registry.complete(entity_path, lock_token).is_ok(),
-        .Released => state.registry.abandon(entity_path, lock_token).is_ok(),
-        .Modified { undeliverable_here, .. } => {
-            if undeliverable_here {
-                state.registry.defer_message(entity_path, lock_token).is_ok()
-            } else {
-                state.registry.abandon(entity_path, lock_token).is_ok()
-            }
-        },
-        .Rejected { reason } => state.registry.dead_letter(entity_path, lock_token, reason).is_ok(),
+    let .Ok(handle) = state.registry.resolve_handle(entity_path) else {
+        return false
     }
-    if ok { state.notify_waiters() }
-    ok
+    apply_settlement_target(
+        mut state,
+        .Registry(handle),
+        true,
+        .None,
+        0,
+        lock_token,
+        outcome,
+    )
 }
 
 fn BrokerLinkSession.release_unsettled_entry(
@@ -1413,9 +1820,10 @@ fn BrokerLinkSession.release_unsettled_entry(
     entry: UnsettledMsg,
     mut state: FullBrokerState,
 ) needs { std.sys.Clock } {
-    let _ = apply_settlement_to_state(
+    let _ = apply_settlement_target(
         mut state,
-        entry.entity_path,
+        entry.target,
+        entry.has_dlq_forward,
         entry.session_id,
         entry.session_lock_token,
         entry.lock_token,
@@ -1441,14 +1849,12 @@ fn BrokerLinkSession.release_receiver_resources(
         }
     }
     match r.kind {
-        .Entity { path, session_id: .Some(sid), session_lock_token } => {
+        .Entity { target: .Session { key: skey }, session_id: .Some(sid), session_lock_token, .. } => {
             let _ = ls.session_leases_by_link.remove(r.name)
-            if state.session_key_for_path(path) is .Some(skey) {
-                if state.session_queues.remove(skey) is .Some(sq) {
-                    let _ = sq.release_session(sid, session_lock_token)
-                    state.session_queues.insert(skey.clone(), move sq)
-                    state.notify_waiters()
-                }
+            if state.session_queues.remove(skey) is .Some(sq) {
+                let _ = sq.release_session(sid, session_lock_token)
+                state.session_queues.insert(skey.clone(), move sq)
+                state.notify_session_waiters()
             }
         },
         .Management { .. } => {
@@ -1456,6 +1862,8 @@ fn BrokerLinkSession.release_receiver_resources(
         },
         _ => {},
     }
+    ls.waiter_dirty = true
+    ls.sync_waiter_targets(mut state)
 }
 
 fn BrokerLinkSession.release_channel(
@@ -1478,6 +1886,8 @@ fn BrokerLinkSession.release_channel(
         }
     }
     let _ = ls.sessions.remove(channel)
+    ls.waiter_dirty = true
+    ls.sync_waiter_targets(mut state)
 }
 
 fn BrokerLinkSession.release_all(
@@ -1501,85 +1911,174 @@ fn BrokerLinkSession.release_all(
     ls.sessions = Map.new<u16, SessionSeq>()
     ls.pending_mgmt = Map.new<u64, Vec<Vec<u8>>>()
     ls.session_leases_by_link = Map.new<str, ActiveSessionLease>()
+    ls.waiter_dirty = false
 }
 
 // =============================================================================
 // Management Request Execution (EntityRegistry + SessionQueue)
 // =============================================================================
 
+enum MgmtMutationResult {
+    Ready(servicebus_blood.amqp_management.ManagementResponse),
+    PeekMessages {
+        req: servicebus_blood.amqp_management.ManagementRequest,
+        msgs: Vec<servicebus_blood.QueuedMessage>,
+    },
+    DeferredPeekLock {
+        req: servicebus_blood.amqp_management.ManagementRequest,
+        items: Vec<(u64, servicebus_blood.LockedDelivery)>,
+    },
+    DeferredDestructive {
+        req: servicebus_blood.amqp_management.ManagementRequest,
+        msgs: Vec<servicebus_blood.QueuedMessage>,
+    },
+}
+
+fn finalize_mgmt_result(
+    move result: MgmtMutationResult,
+    snap: ClockSnapshot,
+) -> Option<Vec<u8>> {
+    let resp: servicebus_blood.amqp_management.ManagementResponse = match result {
+        .Ready(r) => r,
+        .PeekMessages { req, msgs } => {
+            let encoded = Vec.with_capacity<Vec<u8>>(msgs.len())
+            let ok = for m in msgs {
+                match try encode_queued_message_full(m, 0, .None, snap) {
+                    .Ok(b) => encoded.push(move b),
+                    .Err(_) => { break false },
+                }
+            } else { true }
+            if ok {
+                servicebus_blood.amqp_management.make_response(
+                    req,
+                    200,
+                    "OK",
+                    servicebus_blood.amqp_management.build_peek_response_body(encoded),
+                )
+            } else {
+                servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)
+            }
+        },
+        .DeferredPeekLock { req, items } => {
+            let out_items = Vec.with_capacity<servicebus_blood.amqp_management.ReceiveDeferredItem>(items.len())
+            let ok = for pair in items {
+                let tok = pair.0
+                let delivery = pair.1
+                let locked_ms = snap.mono_ns_to_wall_ms(delivery.locked_until_ns)
+                let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
+                match try encode_queued_message_full(delivery.message, prior, .Some(locked_ms), snap) {
+                    .Ok(b) => out_items.push(servicebus_blood.amqp_management.ReceiveDeferredItem {
+                        lock_token: .Some(tok),
+                        message_bytes: move b,
+                    }),
+                    .Err(_) => { break false },
+                }
+            } else { true }
+            if ok {
+                servicebus_blood.amqp_management.make_response(
+                    req,
+                    200,
+                    "OK",
+                    servicebus_blood.amqp_management.build_receive_deferred_response_body(out_items),
+                )
+            } else {
+                servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)
+            }
+        },
+        .DeferredDestructive { req, msgs } => {
+            let out_items = Vec.with_capacity<servicebus_blood.amqp_management.ReceiveDeferredItem>(msgs.len())
+            let ok = for m in msgs {
+                match try encode_queued_message_full(m, 0, .None, snap) {
+                    .Ok(b) => out_items.push(servicebus_blood.amqp_management.ReceiveDeferredItem {
+                        lock_token: .None,
+                        message_bytes: move b,
+                    }),
+                    .Err(_) => { break false },
+                }
+            } else { true }
+            if ok {
+                servicebus_blood.amqp_management.make_response(
+                    req,
+                    200,
+                    "OK",
+                    servicebus_blood.amqp_management.build_receive_deferred_response_body(out_items),
+                )
+            } else {
+                servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)
+            }
+        },
+    }
+    match try servicebus_blood.amqp_management.encode_management_response(resp) {
+        .Ok(b) => .Some(move b),
+        .Err(_) => .None,
+    }
+}
+
 fn execute_registry_management(
     mut state: FullBrokerState,
     entity_path: str,
-    req: servicebus_blood.amqp_management.ManagementRequest,
-) -> servicebus_blood.amqp_management.ManagementResponse needs { std.sys.Clock } {
+    move req: servicebus_blood.amqp_management.ManagementRequest,
+) -> MgmtMutationResult needs { std.sys.Clock } {
     let _ = state.registry.reclaim(entity_path)
-    state.sync_session_entities()
+    if !state.session_queues.is_empty() {
+        state.sync_session_entities()
+    }
     let limits = default_decode_limits()
 
     if req.operation == servicebus_blood.amqp_management.OP_PEEK_MESSAGE {
         let peek_req = match try servicebus_blood.amqp_management.parse_peek_message_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let msgs = match state.registry.peek_from(entity_path, peek_req.from_sequence_number, peek_req.message_count) {
             .Ok(m) => m,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)),
         }
         if msgs.is_empty() {
-            return servicebus_blood.amqp_management.make_response(req, 204, "No Content", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 204, "No Content", .Null))
         }
-        let encoded = Vec.with_capacity<Vec<u8>>(msgs.len())
-        for m in msgs {
-            match try encode_queued_message_full(m, 0, .None) {
-                .Ok(b) => encoded.push(move b),
-                .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
-            }
-        }
-        return servicebus_blood.amqp_management.make_response(
-            req,
-            200,
-            "OK",
-            servicebus_blood.amqp_management.build_peek_response_body(encoded),
-        )
+        return .PeekMessages { req, msgs: move msgs }
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_RENEW_LOCK {
         let renew_req = match try servicebus_blood.amqp_management.parse_renew_lock_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
+        let snap = ClockSnapshot.capture()
         let exps = Vec.with_capacity<i64>(renew_req.lock_tokens.len())
         for tok_opt in renew_req.lock_tokens {
             let .Some(tok) = tok_opt else {
-                return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+                return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
             }
             match state.registry.renew_lock(entity_path, tok) {
-                .Ok(until_ns) => exps.push(servicebus_blood.amqp_management.mono_ns_to_wall_ms(until_ns)),
-                .Err(_) => return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null),
+                .Ok(until_ns) => exps.push(snap.mono_ns_to_wall_ms(until_ns)),
+                .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)),
             }
         }
-        return servicebus_blood.amqp_management.make_response(
+        return .Ready(servicebus_blood.amqp_management.make_response(
             req,
             200,
             "OK",
             servicebus_blood.amqp_management.build_renew_lock_response_body(exps),
-        )
+        ))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_SCHEDULE_MESSAGE {
         let sched_req = match try servicebus_blood.amqp_management.parse_schedule_message_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
+        let snap = ClockSnapshot.capture()
         let seqs = Vec.with_capacity<i64>(sched_req.messages.len())
         for input in sched_req.messages {
             let full = match try servicebus_blood.amqp_batch.decode_full_message(input.message_bytes.clone(), limits) {
                 .Ok(f) => f,
-                .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+                .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
             }
-            let parsed = full_message_to_parsed(full)
+            let parsed = full_message_to_parsed(move full)
             let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else {
-                return servicebus_blood.amqp_management.make_response(req, 400, "Missing x-opt-scheduled-enqueue-time", .Null)
+                return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Missing x-opt-scheduled-enqueue-time", .Null))
             }
             if input.session_id is .Some(sid) { parsed.metadata.session_id = .Some(sid.clone()) }
             if input.partition_key is .Some(pk) { parsed.metadata.partition_key = .Some(pk.clone()) }
@@ -1587,87 +2086,71 @@ fn execute_registry_management(
                 .Some(id) => .Some(id.clone()),
                 .None => parsed.message_id,
             }
-            let enqueue_at_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(sched_ms)
+            let enqueue_at_ns = snap.wall_ms_to_mono_ns(sched_ms)
             match state.registry.schedule_message(entity_path, parsed.body, mid, parsed.metadata, enqueue_at_ns) {
                 .Ok(seq) => seqs.push(seq.to_i64()),
-                .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+                .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
             }
         }
-        state.notify_waiters()
-        return servicebus_blood.amqp_management.make_response(
+        state.notify_waiters_all()
+        return .Ready(servicebus_blood.amqp_management.make_response(
             req,
             200,
             "OK",
             servicebus_blood.amqp_management.build_schedule_response_body(seqs),
-        )
+        ))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_CANCEL_SCHEDULED_MESSAGE {
         let cancel_req = match try servicebus_blood.amqp_management.parse_cancel_scheduled_message_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         for seq in cancel_req.sequence_numbers {
             match state.registry.cancel_scheduled(entity_path, seq) {
                 .Ok(true) => {},
-                _ => return servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null),
+                _ => return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null)),
             }
         }
-        return servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null)
+        return .Ready(servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_RECEIVE_BY_SEQUENCE_NUMBER {
         let recv_req = match try servicebus_blood.amqp_management.parse_receive_by_sequence_number_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
-        let items = Vec.with_capacity<servicebus_blood.amqp_management.ReceiveDeferredItem>(recv_req.sequence_numbers.len())
-        for seq in recv_req.sequence_numbers {
-            if recv_req.receiver_settle_mode == servicebus_blood.amqp_management.SETTLE_MODE_PEEK_LOCK {
+        if recv_req.receiver_settle_mode == servicebus_blood.amqp_management.SETTLE_MODE_PEEK_LOCK {
+            let items = Vec.with_capacity<(u64, servicebus_blood.LockedDelivery)>(recv_req.sequence_numbers.len())
+            for seq in recv_req.sequence_numbers {
                 let .Ok(.Some(delivery)) = state.registry.receive_deferred(entity_path, seq) else {
-                    return servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null)
+                    return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null))
                 }
-                let locked_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(delivery.locked_until_ns)
-                let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
-                let msg_bytes = match try encode_queued_message_full(delivery.message, prior, .Some(locked_ms)) {
-                    .Ok(b) => b,
-                    .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
-                }
-                items.push(servicebus_blood.amqp_management.ReceiveDeferredItem {
-                    lock_token: .Some(delivery.lock_token),
-                    message_bytes: move msg_bytes,
-                })
-            } else {
-                let .Ok(.Some(msg)) = state.registry.receive_deferred_destructive(entity_path, seq) else {
-                    return servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null)
-                }
-                let msg_bytes = match try encode_queued_message_full(msg, 0, .None) {
-                    .Ok(b) => b,
-                    .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
-                }
-                items.push(servicebus_blood.amqp_management.ReceiveDeferredItem {
-                    lock_token: .None,
-                    message_bytes: move msg_bytes,
-                })
+                let tok = delivery.lock_token
+                items.push((tok, move delivery))
             }
+            return .DeferredPeekLock { req, items: move items }
+        } else {
+            let msgs = Vec.with_capacity<servicebus_blood.QueuedMessage>(recv_req.sequence_numbers.len())
+            for seq in recv_req.sequence_numbers {
+                let .Ok(.Some(msg)) = state.registry.receive_deferred_destructive(entity_path, seq) else {
+                    return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null))
+                }
+                msgs.push(move msg)
+            }
+            return .DeferredDestructive { req, msgs: move msgs }
         }
-        return servicebus_blood.amqp_management.make_response(
-            req,
-            200,
-            "OK",
-            servicebus_blood.amqp_management.build_receive_deferred_response_body(items),
-        )
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_UPDATE_DISPOSITION {
         let disp_req = match try servicebus_blood.amqp_management.parse_update_disposition_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let reason = disp_req.dead_letter_reason ?? ""
         for tok_opt in disp_req.lock_tokens {
             let .Some(tok) = tok_opt else {
-                return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+                return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
             }
             let ok = match disp_req.disposition_status {
                 .Completed => state.registry.complete(entity_path, tok).is_ok(),
@@ -1676,77 +2159,79 @@ fn execute_registry_management(
                 .Deferred => state.registry.defer_message(entity_path, tok).is_ok(),
             }
             if !ok {
-                return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+                return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
             }
         }
-        state.notify_waiters()
-        return servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null)
+        if disp_req.disposition_status == .Abandoned || disp_req.disposition_status == .Suspended {
+            state.notify_waiters_all()
+        }
+        return .Ready(servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_GET_SESSION_STATE
         || req.operation == servicebus_blood.amqp_management.OP_SET_SESSION_STATE {
-        return servicebus_blood.amqp_management.make_response(req, 400, "Session state requires a session-enabled entity", .Null)
+        return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Session state requires a session-enabled entity", .Null))
     }
 
-    servicebus_blood.amqp_management.make_response(req, 400, "Unsupported operation", .Null)
+    .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Unsupported operation", .Null))
 }
 
 fn execute_session_management(
     mut ls: BrokerLinkSession,
     mut state: FullBrokerState,
-    entity_path: str,
     skey: str,
-    req: servicebus_blood.amqp_management.ManagementRequest,
-) -> servicebus_blood.amqp_management.ManagementResponse needs { std.sys.Clock } {
+    move req: servicebus_blood.amqp_management.ManagementRequest,
+) -> MgmtMutationResult needs { std.sys.Clock } {
     state.sync_session_entities()
     let limits = default_decode_limits()
 
     if req.operation == servicebus_blood.amqp_management.OP_GET_SESSION_STATE {
         let get_req = match try servicebus_blood.amqp_management.parse_get_session_state_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let .Some(lease) = ls.find_session_lease(skey, req.associated_link_name, get_req.session_id) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null))
         }
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let res = sq.get_session_state(lease.session_id, lease.session_lock_token)
         state.session_queues.insert(skey.clone(), move sq)
-        return match res {
+        return .Ready(match res {
             .Ok(.Some(bytes)) => servicebus_blood.amqp_management.build_get_session_state_response(req, .Some(bytes)),
             .Ok(.None) => servicebus_blood.amqp_management.build_get_session_state_response(req, .None),
             .Err(_) => servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null),
-        }
+        })
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_SET_SESSION_STATE {
         let set_req = match try servicebus_blood.amqp_management.parse_set_session_state_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let .Some(lease) = ls.find_session_lease(skey, req.associated_link_name, set_req.session_id) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null))
         }
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let res = sq.set_session_state(lease.session_id, lease.session_lock_token, set_req.session_state)
         state.session_queues.insert(skey.clone(), move sq)
-        return match res {
+        return .Ready(match res {
             .Ok(()) => servicebus_blood.amqp_management.build_set_session_state_response(req),
             .Err(_) => servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null),
-        }
+        })
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_SCHEDULE_MESSAGE {
         let sched_req = match try servicebus_blood.amqp_management.parse_schedule_message_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
+        let snap = ClockSnapshot.capture()
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let seqs = Vec.with_capacity<i64>(sched_req.messages.len())
         let failed = for input in sched_req.messages {
@@ -1754,7 +2239,7 @@ fn execute_session_management(
                 .Ok(f) => f,
                 .Err(_) => { break true },
             }
-            let parsed = full_message_to_parsed(full)
+            let parsed = full_message_to_parsed(move full)
             let .Some(sched_ms) = parsed.scheduled_enqueue_time_ms else { break true }
             if input.session_id is .Some(sid) { parsed.metadata.session_id = .Some(sid.clone()) }
             if input.partition_key is .Some(pk) { parsed.metadata.partition_key = .Some(pk.clone()) }
@@ -1762,7 +2247,7 @@ fn execute_session_management(
                 .Some(id) => .Some(id.clone()),
                 .None => parsed.message_id,
             }
-            let enqueue_at_ns = servicebus_blood.amqp_management.wall_ms_to_mono_ns(sched_ms)
+            let enqueue_at_ns = snap.wall_ms_to_mono_ns(sched_ms)
             match sq.schedule_message(parsed.body, mid, parsed.metadata, enqueue_at_ns) {
                 .Ok(seq) => seqs.push(seq.to_i64()),
                 .Err(_) => { break true },
@@ -1770,140 +2255,120 @@ fn execute_session_management(
         } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if failed {
-            return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null))
         }
-        state.notify_waiters()
-        return servicebus_blood.amqp_management.make_response(
+        state.notify_session_waiters()
+        return .Ready(servicebus_blood.amqp_management.make_response(
             req,
             200,
             "OK",
             servicebus_blood.amqp_management.build_schedule_response_body(seqs),
-        )
+        ))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_PEEK_MESSAGE {
         let peek_req = match try servicebus_blood.amqp_management.parse_peek_message_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let .Some(sid) = peek_req.session_id else {
-            return servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null))
         }
         let .Some(lease) = ls.find_session_lease(skey, req.associated_link_name, sid) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null))
         }
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let res = sq.peek_session(lease.session_id, lease.session_lock_token)
         state.session_queues.insert(skey.clone(), move sq)
         return match res {
-            .Ok(.None) => servicebus_blood.amqp_management.make_response(req, 204, "No Content", .Null),
-            .Ok(.Some(msg)) => match try encode_queued_message_full(msg, 0, .None) {
-                .Ok(b) => servicebus_blood.amqp_management.make_response(
-                    req,
-                    200,
-                    "OK",
-                    servicebus_blood.amqp_management.build_peek_response_body([b]),
-                ),
-                .Err(_) => servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
-            },
-            .Err(_) => servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null),
+            .Ok(.None) => .Ready(servicebus_blood.amqp_management.make_response(req, 204, "No Content", .Null)),
+            .Ok(.Some(msg)) => .PeekMessages { req, msgs: [move msg] },
+            .Err(_) => .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)),
         }
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_RENEW_LOCK {
         let renew_req = match try servicebus_blood.amqp_management.parse_renew_lock_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
-        // Session lock renewal or message lock renewal via associated link name.
         let .Some(link_name) = req.associated_link_name else {
-            return servicebus_blood.amqp_management.make_response(req, 400, "Missing associated-link-name", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Missing associated-link-name", .Null))
         }
         let .Some(lease) = ls.session_leases_by_link.get_view(link_name) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
         }
+        let snap = ClockSnapshot.capture()
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let exps = Vec.with_capacity<i64>(renew_req.lock_tokens.len())
         let lost = for tok_opt in renew_req.lock_tokens {
             let .Some(tok) = tok_opt else { break true }
             match sq.renew_message_lock(lease.session_id, lease.session_lock_token, tok) {
-                .Ok(until_ns) => exps.push(servicebus_blood.amqp_management.mono_ns_to_wall_ms(until_ns)),
+                .Ok(until_ns) => exps.push(snap.mono_ns_to_wall_ms(until_ns)),
                 .Err(_) => { break true },
             }
         } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if lost {
-            return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
         }
-        return servicebus_blood.amqp_management.make_response(
+        return .Ready(servicebus_blood.amqp_management.make_response(
             req,
             200,
             "OK",
             servicebus_blood.amqp_management.build_renew_lock_response_body(exps),
-        )
+        ))
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_RECEIVE_BY_SEQUENCE_NUMBER {
         let recv_req = match try servicebus_blood.amqp_management.parse_receive_by_sequence_number_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let .Some(sid) = recv_req.session_id else {
-            return servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null))
         }
         let .Some(lease) = ls.find_session_lease(skey, req.associated_link_name, sid) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null))
         }
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
-        let items = Vec.with_capacity<servicebus_blood.amqp_management.ReceiveDeferredItem>(recv_req.sequence_numbers.len())
+        let items = Vec.with_capacity<(u64, servicebus_blood.LockedDelivery)>(recv_req.sequence_numbers.len())
         let not_found = for seq in recv_req.sequence_numbers {
             match sq.receive_deferred(lease.session_id, lease.session_lock_token, seq) {
                 .Ok(.Some(delivery)) => {
-                    let locked_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(delivery.locked_until_ns)
-                    let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
-                    match try encode_queued_message_full(delivery.message, prior, .Some(locked_ms)) {
-                        .Ok(b) => items.push(servicebus_blood.amqp_management.ReceiveDeferredItem {
-                            lock_token: .Some(delivery.lock_token),
-                            message_bytes: move b,
-                        }),
-                        .Err(_) => { break true },
-                    }
+                    let tok = delivery.lock_token
+                    items.push((tok, move delivery))
                 },
                 _ => { break true },
             }
         } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if not_found {
-            return servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "com.microsoft:message-not-found", .Null))
         }
-        return servicebus_blood.amqp_management.make_response(
-            req,
-            200,
-            "OK",
-            servicebus_blood.amqp_management.build_receive_deferred_response_body(items),
-        )
+        return .DeferredPeekLock { req, items: move items }
     }
 
     if req.operation == servicebus_blood.amqp_management.OP_UPDATE_DISPOSITION {
         let disp_req = match try servicebus_blood.amqp_management.parse_update_disposition_request(req.body) {
             .Ok(r) => r,
-            .Err(_) => return servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null),
+            .Err(_) => return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Bad Request", .Null)),
         }
         let .Some(sid) = disp_req.session_id else {
-            return servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Missing session-id", .Null))
         }
         let .Some(lease) = ls.find_session_lease(skey, req.associated_link_name, sid) else {
-            return servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, "com.microsoft:session-lock-lost", .Null))
         }
         let reason = disp_req.dead_letter_reason ?? ""
         let .Some(sq) = state.session_queues.remove(skey) else {
-            return servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 404, "Not Found", .Null))
         }
         let lost = for tok_opt in disp_req.lock_tokens {
             let .Some(tok) = tok_opt else { break true }
@@ -1917,13 +2382,15 @@ fn execute_session_management(
         } else { false }
         state.session_queues.insert(skey.clone(), move sq)
         if lost {
-            return servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null)
+            return .Ready(servicebus_blood.amqp_management.make_response(req, 410, SYM_MESSAGE_LOCK_LOST, .Null))
         }
-        state.notify_waiters()
-        return servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null)
+        if disp_req.disposition_status == .Abandoned || disp_req.disposition_status == .Suspended {
+            state.notify_session_waiters()
+        }
+        return .Ready(servicebus_blood.amqp_management.make_response(req, 200, "OK", .Null))
     }
 
-    servicebus_blood.amqp_management.make_response(req, 400, "Unsupported operation", .Null)
+    .Ready(servicebus_blood.amqp_management.make_response(req, 400, "Unsupported operation", .Null))
 }
 
 // =============================================================================
@@ -2021,7 +2488,7 @@ fn commit_txn_ops(
             },
         }
     }
-    state.notify_waiters()
+    state.notify_waiters_all()
     true
 }
 
@@ -2029,106 +2496,50 @@ fn commit_txn_ops(
 // Link Attach / Flow / Transfer / Disposition / Detach & Outgoing Pump
 // =============================================================================
 
-fn BrokerLinkSession.pump_outgoing(
-    mut ls: BrokerLinkSession,
-    mut state: FullBrokerState,
-) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
-    let out = Vec.new<Vec<u8>>()
-    state.sync_session_entities()
+enum PendingOutgoing {
+    Destructive {
+        channel: u16,
+        handle: u32,
+        delivery_id: u32,
+        msg: servicebus_blood.QueuedMessage,
+    },
+    PeekLock {
+        channel: u16,
+        handle: u32,
+        delivery_id: u32,
+        delivery: servicebus_blood.LockedDelivery,
+        target: EntityTarget,
+        has_dlq_forward: bool,
+        session_id: Option<str>,
+        session_lock_token: u64,
+    },
+}
 
-    // 1. Pump pending $management responses respecting receiver link credit.
+fn BrokerLinkSession.pump_pending_mgmt_into(
+    mut ls: BrokerLinkSession,
+    mut out: std.bytes.Bytes,
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
+    if ls.pending_mgmt.is_empty() { return }
     let mkeys = ls.pending_mgmt.keys()
     for rkey in mkeys {
         let .Some(queue) = ls.pending_mgmt.remove(rkey) else { continue }
+        let .Some(r) = ls.receivers.remove(rkey) else {
+            ls.pending_mgmt.insert(rkey, move queue)
+            continue
+        }
+        let seq = ls.ensure_session(r.channel)
+        let did = seq.next_outgoing_id
         let remaining = Vec.new<Vec<u8>>()
         for payload in move queue {
-            let sent = false
-            if ls.receivers.get_cloned(rkey) is .Some(r) {
-                if r.link_credit > 0 {
-                    let seq = ls.ensure_session(r.channel)
-                    let did = seq.next_outgoing_id
-                    let tag: Vec<u8> = [
-                        ((did >> 24) & 0xff).to_u8(),
-                        ((did >> 16) & 0xff).to_u8(),
-                        ((did >> 8) & 0xff).to_u8(),
-                        (did & 0xff).to_u8(),
-                    ]
-                    let frames = encode_transfer_frames(
-                        r.channel,
-                        r.handle,
-                        did,
-                        tag,
-                        0,
-                        true,
-                        payload,
-                        ls.max_frame_size,
-                    )?
-                    for f in move frames { out.push(move f) }
-                    ls.sessions.insert(r.channel, SessionSeq {
-                        next_outgoing_id: did.wrapping_add(1),
-                        ..seq
-                    })
-                    ls.receivers.insert(rkey, ReceiverLink {
-                        delivery_count: r.delivery_count.wrapping_add(1),
-                        link_credit: r.link_credit - 1,
-                        ..r
-                    })
-                    sent = true
-                }
-            }
-            if !sent { remaining.push(move payload) }
-        }
-        if !remaining.is_empty() {
-            ls.pending_mgmt.insert(rkey, move remaining)
-        }
-    }
-
-    // 2. Pump entity & session messages respecting receiver link credit and settle mode.
-    let rkeys = ls.receivers.keys()
-    for rkey in rkeys {
-        while ls.unsettled.len() < DEFAULT_MAX_UNSETTLED {
-            let .Some(r) = ls.receivers.get_cloned(rkey) else { break }
-            if r.link_credit == 0 { break }
-            let (path, session_id, session_lock_token) = match r.kind {
-                .Entity { path: p, session_id: sid, session_lock_token: slt } => (p.clone(), sid.clone(), slt),
-                _ => break,
-            }
-            let receive_and_delete = r.snd_settle_mode == servicebus_blood.amqp_links.SND_SETTLE_SETTLED
-
-            if receive_and_delete {
-                let msg_opt: Option<servicebus_blood.QueuedMessage> = match session_id {
-                    .Some(sid) => {
-                        match state.session_key_for_path(path) {
-                            .Some(skey) => match state.session_queues.remove(skey) {
-                                .Some(sq) => {
-                                    let res = sq.receive_destructive(sid, session_lock_token)
-                                    state.session_queues.insert(skey.clone(), move sq)
-                                    match res { .Ok(m) => m, .Err(_) => .None }
-                                },
-                                .None => .None,
-                            },
-                            .None => .None,
-                        }
-                    },
-                    .None => match state.registry.receive_destructive(path) {
-                        .Ok(m) => m,
-                        .Err(_) => .None,
-                    },
-                }
-                let .Some(msg) = msg_opt else { break }
-                let payload = match try encode_queued_message_full(msg, 0, .None) {
-                    .Ok(p) => p,
-                    .Err(_) => break,
-                }
-                let seq = ls.ensure_session(r.channel)
-                let did = seq.next_outgoing_id
+            if r.link_credit > 0 {
                 let tag: Vec<u8> = [
                     ((did >> 24) & 0xff).to_u8(),
                     ((did >> 16) & 0xff).to_u8(),
                     ((did >> 8) & 0xff).to_u8(),
                     (did & 0xff).to_u8(),
                 ]
-                let frames = encode_transfer_frames(
+                encode_transfer_into(
+                    mut out,
                     r.channel,
                     r.handle,
                     did,
@@ -2138,115 +2549,357 @@ fn BrokerLinkSession.pump_outgoing(
                     payload,
                     ls.max_frame_size,
                 )?
-                for f in move frames { out.push(move f) }
-                ls.sessions.insert(r.channel, SessionSeq {
-                    next_outgoing_id: did.wrapping_add(1),
-                    ..seq
-                })
-                ls.receivers.insert(rkey, ReceiverLink {
-                    delivery_count: r.delivery_count.wrapping_add(1),
-                    link_credit: r.link_credit - 1,
-                    ..r
-                })
+                did = did.wrapping_add(1)
+                r.delivery_count = r.delivery_count.wrapping_add(1)
+                r.link_credit = r.link_credit - 1
             } else {
-                let deliv_opt: Option<servicebus_blood.LockedDelivery> = match session_id {
-                    .Some(sid) => {
-                        match state.session_key_for_path(path) {
-                            .Some(skey) => match state.session_queues.remove(skey) {
-                                .Some(sq) => {
-                                    let res = sq.receive_peek_lock(sid, session_lock_token)
-                                    state.session_queues.insert(skey.clone(), move sq)
-                                    match res { .Ok(d) => d, .Err(_) => .None }
-                                },
-                                .None => .None,
+                remaining.push(move payload)
+            }
+        }
+        ls.sessions.insert(r.channel, SessionSeq { next_outgoing_id: did, ..seq })
+        ls.receivers.insert(rkey, move r)
+        if !remaining.is_empty() {
+            ls.pending_mgmt.insert(rkey, move remaining)
+        }
+    }
+}
+
+/// Acquires dequeued messages for all credited entity/session receiver links.
+/// Call this while holding `FullBrokerState`; encode the returned batch OUTSIDE the lock.
+fn BrokerLinkSession.dequeue_outgoing_batch(
+    mut ls: BrokerLinkSession,
+    mut state: FullBrokerState,
+) -> Vec<PendingOutgoing> needs { std.sys.Clock } {
+    ls.sync_waiter_targets(mut state)
+    let batch = Vec.new<PendingOutgoing>()
+    if ls.receivers.is_empty() || ls.unsettled.len() >= DEFAULT_MAX_UNSETTLED {
+        return batch
+    }
+    if !state.session_queues.is_empty() {
+        state.sync_session_entities()
+    }
+
+    let rkeys = ls.receivers.keys()
+    for rkey in rkeys {
+        let .Some(r) = ls.receivers.remove(rkey) else { continue }
+        if r.link_credit == 0 || !(r.kind is .Entity { .. }) {
+            ls.receivers.insert(rkey, move r)
+            continue
+        }
+        let receive_and_delete = r.snd_settle_mode == servicebus_blood.amqp_links.SND_SETTLE_SETTLED
+        let seq = ls.ensure_session(r.channel)
+        let did = seq.next_outgoing_id
+        let credit_changed = false
+        let (target, path, has_dlq_forward, session_id, session_lock_token) = match r.kind {
+            .Entity { target: t, path: p, has_dlq_forward: hdf, session_id: sid, session_lock_token: slt } => {
+                (t.clone(), p.clone(), hdf, sid.clone(), slt)
+            },
+            _ => {
+                ls.receivers.insert(rkey, move r)
+                continue
+            },
+        }
+        while r.link_credit > 0 && ls.unsettled.len() < DEFAULT_MAX_UNSETTLED {
+            if receive_and_delete {
+                let msg_opt: Option<servicebus_blood.QueuedMessage> = match target {
+                    .Session { key: skey } => match session_id {
+                        .Some(sid) => match state.session_queues.remove(skey) {
+                            .Some(sq) => {
+                                let res = sq.receive_destructive(sid, session_lock_token)
+                                state.session_queues.insert(skey.clone(), move sq)
+                                match res { .Ok(m) => m, .Err(_) => .None }
                             },
                             .None => .None,
-                        }
+                        },
+                        .None => .None,
                     },
-                    .None => match state.registry.receive_peek_lock(path) {
+                    .Registry(.Queue { id, is_dlq }) => match state.registry.receive_destructive_by_id(id, is_dlq) {
+                        .Ok(m) => m,
+                        .Err(_) => .None,
+                    },
+                    .Registry(.Topic { .. }) => .None,
+                }
+                let .Some(msg) = msg_opt else { break }
+                batch.push(.Destructive {
+                    channel: r.channel,
+                    handle: r.handle,
+                    delivery_id: did,
+                    msg: move msg,
+                })
+                did = did.wrapping_add(1)
+                r.delivery_count = r.delivery_count.wrapping_add(1)
+                r.link_credit = r.link_credit - 1
+                credit_changed = true
+            } else {
+                let deliv_opt: Option<servicebus_blood.LockedDelivery> = match target {
+                    .Session { key: skey } => match session_id {
+                        .Some(sid) => match state.session_queues.remove(skey) {
+                            .Some(sq) => {
+                                let res = sq.receive_peek_lock(sid, session_lock_token)
+                                state.session_queues.insert(skey.clone(), move sq)
+                                match res { .Ok(d) => d, .Err(_) => .None }
+                            },
+                            .None => .None,
+                        },
+                        .None => .None,
+                    },
+                    .Registry(.Queue { id, is_dlq }) => match state.registry.receive_peek_lock_by_id(id, is_dlq) {
                         .Ok(d) => d,
                         .Err(_) => .None,
                     },
+                    .Registry(.Topic { .. }) => .None,
                 }
                 let .Some(delivery) = deliv_opt else { break }
-                let locked_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(delivery.locked_until_ns)
-                let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
-                let payload = match try encode_queued_message_full(delivery.message, prior, .Some(locked_ms)) {
-                    .Ok(p) => p,
-                    .Err(_) => {
-                        let _ = apply_settlement_to_state(mut state, path, session_id, session_lock_token, delivery.lock_token, .Released)
-                        break
-                    },
-                }
-                let seq = ls.ensure_session(r.channel)
-                let did = seq.next_outgoing_id
-                let tag = servicebus_blood.amqp_links.encode_lock_token_tag(delivery.lock_token)
-                let frames = encode_transfer_frames(
-                    r.channel,
-                    r.handle,
-                    did,
-                    tag,
-                    0,
-                    false,
-                    payload,
-                    ls.max_frame_size,
-                )?
-                for f in move frames { out.push(move f) }
-                ls.sessions.insert(r.channel, SessionSeq {
-                    next_outgoing_id: did.wrapping_add(1),
-                    ..seq
-                })
-                ls.receivers.insert(rkey, ReceiverLink {
-                    delivery_count: r.delivery_count.wrapping_add(1),
-                    link_credit: r.link_credit - 1,
-                    ..r
-                })
+                let lock_token = delivery.lock_token
                 ls.unsettled.insert(delivery_key(r.channel, did), UnsettledMsg {
                     channel: r.channel,
                     handle: r.handle,
                     delivery_id: did,
+                    target: target.clone(),
                     entity_path: path.clone(),
+                    has_dlq_forward,
                     session_id: session_id.clone(),
                     session_lock_token,
-                    lock_token: delivery.lock_token,
+                    lock_token,
                 })
+                batch.push(.PeekLock {
+                    channel: r.channel,
+                    handle: r.handle,
+                    delivery_id: did,
+                    delivery: move delivery,
+                    target: target.clone(),
+                    has_dlq_forward,
+                    session_id: session_id.clone(),
+                    session_lock_token,
+                })
+                did = did.wrapping_add(1)
+                r.delivery_count = r.delivery_count.wrapping_add(1)
+                r.link_credit = r.link_credit - 1
+                credit_changed = true
             }
         }
+        let exhausted = r.link_credit == 0
+        ls.sessions.insert(r.channel, SessionSeq { next_outgoing_id: did, ..seq })
+        ls.receivers.insert(rkey, move r)
+        if credit_changed && exhausted {
+            ls.waiter_dirty = true
+        }
     }
-
-    out
+    ls.sync_waiter_targets(mut state)
+    batch
 }
 
-fn BrokerLinkSession.handle_attach(
+struct FailedDeliveryRelease {
+    target: EntityTarget,
+    has_dlq_forward: bool,
+    session_id: Option<str>,
+    session_lock_token: u64,
+    lock_token: u64,
+}
+
+fn encode_outgoing_batch_into(
+    move batch: Vec<PendingOutgoing>,
+    max_frame_size: u32,
+    mut out: std.bytes.Bytes,
+    mut msg_buf: std.bytes.Bytes,
+) -> Vec<FailedDeliveryRelease> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
+    let failed = Vec.new<FailedDeliveryRelease>()
+    if batch.is_empty() { return failed }
+    let snap = ClockSnapshot.capture()
+    for item in move batch {
+        match item {
+            .Destructive { channel, handle, delivery_id, msg } => {
+                msg_buf.clear()
+                if (try encode_queued_message_into(mut msg_buf, msg, 0, .None, snap)).is_err() {
+                    continue
+                }
+                let tag: Vec<u8> = [
+                    ((delivery_id >> 24) & 0xff).to_u8(),
+                    ((delivery_id >> 16) & 0xff).to_u8(),
+                    ((delivery_id >> 8) & 0xff).to_u8(),
+                    (delivery_id & 0xff).to_u8(),
+                ]
+                encode_transfer_into(
+                    mut out,
+                    channel,
+                    handle,
+                    delivery_id,
+                    tag,
+                    0,
+                    true,
+                    msg_buf.view_of(),
+                    max_frame_size,
+                )?
+            },
+            .PeekLock { channel, handle, delivery_id, delivery, target, has_dlq_forward, session_id, session_lock_token } => {
+                let locked_ms = snap.mono_ns_to_wall_ms(delivery.locked_until_ns)
+                let prior = if delivery.delivery_count > 0 { (delivery.delivery_count - 1).to_u32() } else { 0u32 }
+                let lock_token = delivery.lock_token
+                msg_buf.clear()
+                if (try encode_queued_message_into(mut msg_buf, delivery.message, prior, .Some(locked_ms), snap)).is_err() {
+                    failed.push(FailedDeliveryRelease {
+                        target,
+                        has_dlq_forward,
+                        session_id,
+                        session_lock_token,
+                        lock_token,
+                    })
+                    continue
+                }
+                let tag = servicebus_blood.amqp_links.encode_lock_token_tag(lock_token)
+                encode_transfer_into(
+                    mut out,
+                    channel,
+                    handle,
+                    delivery_id,
+                    tag,
+                    0,
+                    false,
+                    msg_buf.view_of(),
+                    max_frame_size,
+                )?
+            },
+        }
+    }
+    failed
+}
+
+fn BrokerLinkSession.pump_outgoing_into(
+    mut ls: BrokerLinkSession,
+    mut state: FullBrokerState,
+    mut out: std.bytes.Bytes,
+    mut msg_buf: std.bytes.Bytes,
+) -> () needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
+    ls.pump_pending_mgmt_into(mut out)?
+    let batch = ls.dequeue_outgoing_batch(mut state)
+    let failed = encode_outgoing_batch_into(move batch, ls.max_frame_size, mut out, mut msg_buf)?
+    for f in move failed {
+        let _ = apply_settlement_target(
+            mut state,
+            f.target,
+            f.has_dlq_forward,
+            f.session_id,
+            f.session_lock_token,
+            f.lock_token,
+            .Released,
+        )
+    }
+}
+
+enum AttachDbOutcome {
+    Rejected { condition: str, description: str },
+    Coordinator,
+    MgmtSender { canon: str },
+    MgmtReceiver { canon: str },
+    EntitySender { canon: str, target: EntityTarget, has_forward: bool },
+    EntityReceiver { canon: str, target: EntityTarget, has_dlq_forward: bool },
+    SessionReceiver {
+        canon: str,
+        skey: str,
+        session_id: str,
+        session_lock_token: u64,
+        locked_until_ns: u64,
+    },
+}
+
+fn resolve_attach_in_state(
+    mut state: FullBrokerState,
+    attach: RawAttach,
+    is_mgmt_path: Option<str>,
+    norm_addr: str,
+) -> AttachDbOutcome needs { std.sys.Clock } {
+    if attach.role == servicebus_blood.amqp_links.ROLE_SENDER {
+        if attach.is_coordinator {
+            return .Coordinator
+        }
+        if is_mgmt_path is .Some(mgmt_entity_raw) {
+            let .Some(canon) = state.canonical_entity_path(mgmt_entity_raw) else {
+                return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+            }
+            return .MgmtSender { canon }
+        }
+        let .Some(canon) = state.canonical_entity_path(norm_addr) else {
+            return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+        }
+        if !state.can_send_to_path(canon) {
+            return .Rejected { condition: "amqp:not-allowed", description: "Cannot send to target" }
+        }
+        let has_forward = match state.registry.entity_info(canon) {
+            .Ok(info) => info.forward_to.is_some() || info.forward_dead_lettered_messages_to.is_some(),
+            .Err(_) => true,
+        }
+        if state.session_key_for_path(canon) is .Some(skey) {
+            return .EntitySender { canon, target: .Session { key: skey }, has_forward }
+        }
+        let .Ok(handle) = state.registry.resolve_handle(canon) else {
+            return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+        }
+        return .EntitySender { canon, target: .Registry(handle), has_forward }
+    }
+
+    if is_mgmt_path is .Some(mgmt_entity_raw) {
+        let .Some(canon) = state.canonical_entity_path(mgmt_entity_raw) else {
+            return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+        }
+        return .MgmtReceiver { canon }
+    }
+    let .Some(canon) = state.canonical_entity_path(norm_addr) else {
+        return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+    }
+    if state.session_key_for_path(canon) is .Some(skey) {
+        state.sync_session_entities()
+        let .Some(sq) = state.session_queues.remove(skey) else {
+            return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+        }
+        let lease_res: Result<servicebus_blood.sessions.SessionLease, str> = match attach.session_filter {
+            .Specific(sid) => match sq.accept_session(sid) {
+                .Ok(l) => .Ok(l),
+                .Err(_) => .Err("session locked"),
+            },
+            .Any => match sq.accept_next_session() {
+                .Some(l) => .Ok(l),
+                .None => .Err("no unlocked session"),
+            },
+            .None => .Err("session filter required"),
+        }
+        state.session_queues.insert(skey.clone(), move sq)
+        let .Ok(lease) = lease_res else {
+            return .Rejected { condition: SYM_SESSION_CANNOT_BE_LOCKED, description: "Cannot lock session" }
+        }
+        return .SessionReceiver {
+            canon,
+            skey,
+            session_id: lease.session_id,
+            session_lock_token: lease.session_lock_token,
+            locked_until_ns: lease.locked_until_ns,
+        }
+    }
+    let .Ok(handle) = state.registry.resolve_handle(canon) else {
+        return .Rejected { condition: "amqp:not-found", description: "Entity not found" }
+    }
+    let has_dlq_forward = match state.registry.entity_info(canon) {
+        .Ok(info) => info.forward_dead_lettered_messages_to.is_some(),
+        .Err(_) => true,
+    }
+    .EntityReceiver { canon, target: .Registry(handle), has_dlq_forward }
+}
+
+fn BrokerLinkSession.apply_attach_outcome(
     mut ls: BrokerLinkSession,
     channel: u16,
     attach: RawAttach,
-    mut state: FullBrokerState,
-) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
-    let out = Vec.new<Vec<u8>>()
+    move outcome: AttachDbOutcome,
+    mut out: std.bytes.Bytes,
+) -> () needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
     let seq = ls.ensure_session(channel)
     let key = link_key(channel, attach.handle)
-
-    if ls.senders.len() + ls.receivers.len() >= DEFAULT_MAX_LINKS {
-        out.push(encode_attach_reply_frame(
-            channel,
-            attach.name,
-            attach.handle,
-            !attach.role,
-            attach.snd_settle_mode,
-            attach.rcv_settle_mode,
-            .Null,
-            .Null,
-            .None,
-            .None,
-        )?)
-        out.push(encode_detach_error_frame(channel, attach.handle, "amqp:resource-limit-exceeded", "link limit exceeded")?)
-        return out
-    }
-
-    // Client sender -> Server receiver
-    if attach.role == servicebus_blood.amqp_links.ROLE_SENDER {
-        if attach.is_coordinator {
+    let reply_role = !attach.role
+    match move outcome {
+        .Rejected { condition, description } => {
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, reply_role, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?
+            encode_detach_error_into(mut out, channel, attach.handle, condition, description)?
+        },
+        .Coordinator => {
             let assembler = match try servicebus_blood.amqp_batch.TransferAssembler.new(DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_FRAGMENTS) {
                 .Ok(a) => a,
                 .Err(_) => { fail servicebus_blood.amqp_transport.FrameError.InvalidConfig },
@@ -2265,29 +2918,10 @@ fn BrokerLinkSession.handle_attach(
                 active_settled: false,
                 active_txn_id: .None,
             })
-            out.push(encode_attach_reply_frame(
-                channel,
-                attach.name,
-                attach.handle,
-                servicebus_blood.amqp_links.ROLE_RECEIVER,
-                attach.snd_settle_mode,
-                attach.rcv_settle_mode,
-                attach.source_value,
-                attach.target_value,
-                .None,
-                .None,
-            )?)
-            out.push(encode_flow_frame(channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?)
-            return out
-        }
-
-        let raw_addr = attach.target_address ?? ""
-        if servicebus_blood.amqp_management.parse_management_path(raw_addr) is .Some(mgmt_entity_raw) {
-            let .Some(canon) = state.canonical_entity_path(mgmt_entity_raw) else {
-                out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-                out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-found", "Entity not found")?)
-                return out
-            }
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .None, .None)?
+            encode_flow_into(mut out, channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?
+        },
+        .MgmtSender { canon } => {
             let assembler = match try servicebus_blood.amqp_batch.TransferAssembler.new(DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_FRAGMENTS) {
                 .Ok(a) => a,
                 .Err(_) => { fail servicebus_blood.amqp_transport.FrameError.InvalidConfig },
@@ -2306,164 +2940,166 @@ fn BrokerLinkSession.handle_attach(
                 active_settled: false,
                 active_txn_id: .None,
             })
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .None, .None)?)
-            out.push(encode_flow_frame(channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?)
-            return out
-        }
-
-        let norm_addr = servicebus_blood.amqp_auth.normalize_entity_address(raw_addr) ?? ""
-        let .Some(canon) = state.canonical_entity_path(norm_addr) else {
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-            out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-found", "Entity not found")?)
-            return out
-        }
-        if !state.can_send_to_path(canon) {
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-            out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-allowed", "Cannot send to target")?)
-            return out
-        }
-        let assembler = match try servicebus_blood.amqp_batch.TransferAssembler.new(DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_FRAGMENTS) {
-            .Ok(a) => a,
-            .Err(_) => { fail servicebus_blood.amqp_transport.FrameError.InvalidConfig },
-        }
-        ls.senders.insert(key, SenderLink {
-            channel,
-            handle: attach.handle,
-            name: attach.name.clone(),
-            kind: .Entity(canon),
-            delivery_count: attach.initial_delivery_count ?? 0,
-            link_credit: DEFAULT_SENDER_CREDIT,
-            assembler,
-            active_delivery_id: 0,
-            active_delivery_tag: [],
-            active_message_format: 0,
-            active_settled: false,
-            active_txn_id: .None,
-        })
-        out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .None, .None)?)
-        out.push(encode_flow_frame(channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?)
-        return out
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .None, .None)?
+            encode_flow_into(mut out, channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?
+        },
+        .EntitySender { canon, target, has_forward } => {
+            let assembler = match try servicebus_blood.amqp_batch.TransferAssembler.new(DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_FRAGMENTS) {
+                .Ok(a) => a,
+                .Err(_) => { fail servicebus_blood.amqp_transport.FrameError.InvalidConfig },
+            }
+            ls.senders.insert(key, SenderLink {
+                channel,
+                handle: attach.handle,
+                name: attach.name.clone(),
+                kind: .Entity { target, path: canon, has_forward },
+                delivery_count: attach.initial_delivery_count ?? 0,
+                link_credit: DEFAULT_SENDER_CREDIT,
+                assembler,
+                active_delivery_id: 0,
+                active_delivery_tag: [],
+                active_message_format: 0,
+                active_settled: false,
+                active_txn_id: .None,
+            })
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_RECEIVER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .None, .None)?
+            encode_flow_into(mut out, channel, .Some(seq.next_incoming_id), seq.next_outgoing_id, attach.handle, attach.initial_delivery_count ?? 0, DEFAULT_SENDER_CREDIT)?
+        },
+        .MgmtReceiver { canon } => {
+            ls.receivers.insert(key, ReceiverLink {
+                channel,
+                handle: attach.handle,
+                name: attach.name.clone(),
+                kind: .Management { entity_path: canon },
+                delivery_count: 0,
+                link_credit: 0,
+                snd_settle_mode: attach.snd_settle_mode,
+                rcv_settle_mode: attach.rcv_settle_mode,
+            })
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .Some(0), .None)?
+        },
+        .EntityReceiver { canon, target, has_dlq_forward } => {
+            ls.receivers.insert(key, ReceiverLink {
+                channel,
+                handle: attach.handle,
+                name: attach.name.clone(),
+                kind: .Entity {
+                    target,
+                    path: canon,
+                    has_dlq_forward,
+                    session_id: .None,
+                    session_lock_token: 0,
+                },
+                delivery_count: 0,
+                link_credit: 0,
+                snd_settle_mode: attach.snd_settle_mode,
+                rcv_settle_mode: attach.rcv_settle_mode,
+            })
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .Some(0), .None)?
+        },
+        .SessionReceiver { canon, skey, session_id, session_lock_token, locked_until_ns } => {
+            let snap = ClockSnapshot.capture()
+            let locked_ms = snap.mono_ns_to_wall_ms(locked_until_ns)
+            let locked_ticks = unix_ms_to_dotnet_ticks(locked_ms)
+            let reply_source = encode_session_source(attach.source_address, session_id)
+            let reply_props = servicebus_blood.amqp_codec.AmqpValue.Map([
+                .Symbol(SYM_LOCKED_UNTIL_UTC),
+                .Long(locked_ticks),
+            ])
+            ls.session_leases_by_link.insert(attach.name.clone(), ActiveSessionLease {
+                entity_key: skey.clone(),
+                session_id: session_id.clone(),
+                session_lock_token,
+            })
+            ls.receivers.insert(key, ReceiverLink {
+                channel,
+                handle: attach.handle,
+                name: attach.name.clone(),
+                kind: .Entity {
+                    target: .Session { key: skey },
+                    path: canon,
+                    has_dlq_forward: false,
+                    session_id: .Some(session_id),
+                    session_lock_token,
+                },
+                delivery_count: 0,
+                link_credit: 0,
+                snd_settle_mode: attach.snd_settle_mode,
+                rcv_settle_mode: attach.rcv_settle_mode,
+            })
+            encode_attach_reply_into(
+                mut out,
+                channel,
+                attach.name,
+                attach.handle,
+                servicebus_blood.amqp_links.ROLE_SENDER,
+                attach.snd_settle_mode,
+                attach.rcv_settle_mode,
+                reply_source,
+                attach.target_value,
+                .Some(0),
+                .Some(reply_props),
+            )?
+        },
     }
-
-    // Client receiver -> Server sender
-    let raw_addr = attach.source_address ?? ""
-    if servicebus_blood.amqp_management.parse_management_path(raw_addr) is .Some(mgmt_entity_raw) {
-        let .Some(canon) = state.canonical_entity_path(mgmt_entity_raw) else {
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-            out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-found", "Entity not found")?)
-            return out
-        }
-        ls.receivers.insert(key, ReceiverLink {
-            channel,
-            handle: attach.handle,
-            name: attach.name.clone(),
-            kind: .Management { entity_path: canon },
-            delivery_count: 0,
-            link_credit: 0,
-            snd_settle_mode: attach.snd_settle_mode,
-            rcv_settle_mode: attach.rcv_settle_mode,
-        })
-        out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .Some(0), .None)?)
-        return out
-    }
-
-    let norm_addr = servicebus_blood.amqp_auth.normalize_entity_address(raw_addr) ?? ""
-    let .Some(canon) = state.canonical_entity_path(norm_addr) else {
-        out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-        out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-found", "Entity not found")?)
-        return out
-    }
-
-    if state.session_key_for_path(canon) is .Some(skey) {
-        state.sync_session_entities()
-        let .Some(sq) = state.session_queues.remove(skey) else {
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-            out.push(encode_detach_error_frame(channel, attach.handle, "amqp:not-found", "Entity not found")?)
-            return out
-        }
-        let lease_res: Result<servicebus_blood.sessions.SessionLease, str> = match attach.session_filter {
-            .Specific(sid) => match sq.accept_session(sid) {
-                .Ok(l) => .Ok(l),
-                .Err(_) => .Err("session locked"),
-            },
-            .Any => match sq.accept_next_session() {
-                .Some(l) => .Ok(l),
-                .None => .Err("no unlocked session"),
-            },
-            .None => .Err("session filter required"),
-        }
-        state.session_queues.insert(skey.clone(), move sq)
-        let .Ok(lease) = lease_res else {
-            out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?)
-            out.push(encode_detach_error_frame(channel, attach.handle, SYM_SESSION_CANNOT_BE_LOCKED, "Cannot lock session")?)
-            return out
-        }
-        let locked_ms = servicebus_blood.amqp_management.mono_ns_to_wall_ms(lease.locked_until_ns)
-        let locked_ticks = unix_ms_to_dotnet_ticks(locked_ms)
-        let reply_source = encode_session_source(attach.source_address, lease.session_id)
-        let reply_props = servicebus_blood.amqp_codec.AmqpValue.Map([
-            .Symbol(SYM_LOCKED_UNTIL_UTC),
-            .Long(locked_ticks),
-        ])
-        ls.session_leases_by_link.insert(attach.name.clone(), ActiveSessionLease {
-            entity_key: skey,
-            session_id: lease.session_id.clone(),
-            session_lock_token: lease.session_lock_token,
-        })
-        ls.receivers.insert(key, ReceiverLink {
-            channel,
-            handle: attach.handle,
-            name: attach.name.clone(),
-            kind: .Entity {
-                path: canon,
-                session_id: .Some(lease.session_id),
-                session_lock_token: lease.session_lock_token,
-            },
-            delivery_count: 0,
-            link_credit: 0,
-            snd_settle_mode: attach.snd_settle_mode,
-            rcv_settle_mode: attach.rcv_settle_mode,
-        })
-        out.push(encode_attach_reply_frame(
-            channel,
-            attach.name,
-            attach.handle,
-            servicebus_blood.amqp_links.ROLE_SENDER,
-            attach.snd_settle_mode,
-            attach.rcv_settle_mode,
-            reply_source,
-            attach.target_value,
-            .Some(0),
-            .Some(reply_props),
-        )?)
-        return out
-    }
-
-    ls.receivers.insert(key, ReceiverLink {
-        channel,
-        handle: attach.handle,
-        name: attach.name.clone(),
-        kind: .Entity { path: canon, session_id: .None, session_lock_token: 0 },
-        delivery_count: 0,
-        link_credit: 0,
-        snd_settle_mode: attach.snd_settle_mode,
-        rcv_settle_mode: attach.rcv_settle_mode,
-    })
-    out.push(encode_attach_reply_frame(channel, attach.name, attach.handle, servicebus_blood.amqp_links.ROLE_SENDER, attach.snd_settle_mode, attach.rcv_settle_mode, attach.source_value, attach.target_value, .Some(0), .None)?)
-    out
 }
 
-fn BrokerLinkSession.handle_transfer(
+enum PreparedTransfer {
+    Skip,
+    RefillOnly {
+        sender_handle: u32,
+        delivery_count: u32,
+        link_credit: u32,
+    },
+    EntitySend {
+        delivery_id: u32,
+        pre_settled: bool,
+        target: EntityTarget,
+        path: str,
+        has_forward: bool,
+        msgs: Vec<ParsedIncomingMessage>,
+        refill_flow: Option<(u32, u32, u32)>,
+    },
+    EntityTxnSend {
+        delivery_id: u32,
+        pre_settled: bool,
+        path: str,
+        txn_id: Vec<u8>,
+        encoded_msgs: Vec<Vec<u8>>,
+        refill_flow: Option<(u32, u32, u32)>,
+    },
+    CoordinatorCmd {
+        delivery_id: u32,
+        cmd: servicebus_blood.amqp_txn.CoordinatorCommand,
+        refill_flow: Option<(u32, u32, u32)>,
+    },
+    MgmtReq {
+        delivery_id: u32,
+        pre_settled: bool,
+        entity_path: str,
+        req: servicebus_blood.amqp_management.ManagementRequest,
+        refill_flow: Option<(u32, u32, u32)>,
+    },
+    DecodeFailed {
+        delivery_id: u32,
+        pre_settled: bool,
+        condition: str,
+        reason: str,
+        refill_flow: Option<(u32, u32, u32)>,
+    },
+}
+
+/// Phase A (lock-free): assemble fragments, update sender credit/sequence, and
+/// decode message / management / coordinator payloads OUTSIDE `Mutex<FullBrokerState>`.
+fn BrokerLinkSession.prepare_transfer(
     mut ls: BrokerLinkSession,
     channel: u16,
     xfer: RawTransfer,
-    payload: Vec<u8>,
-    mut state: FullBrokerState,
-) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
-    let out = Vec.new<Vec<u8>>()
+    move payload: Vec<u8>,
+) -> PreparedTransfer needs { std.sys.Clock } {
     let key = link_key(channel, xfer.handle)
     let .Some(s) = ls.senders.remove(key) else {
-        return out
+        return .Skip
     }
 
     if !s.assembler.active {
@@ -2488,24 +3124,24 @@ fn BrokerLinkSession.handle_transfer(
         .Final
     }
 
-    let assembled_opt = match try s.assembler.push_fragment(
+    let assembled_opt = match try s.assembler.push_fragment_owned(
         s.active_delivery_id,
         s.active_delivery_tag,
         s.active_message_format,
-        payload,
+        move payload,
         status,
     ) {
         .Ok(opt) => opt,
         .Err(_) => {
             s.active_txn_id = .None
             ls.senders.insert(key, move s)
-            return out
+            return .Skip
         },
     }
 
     let .Some(assembled) = assembled_opt else {
         ls.senders.insert(key, move s)
-        return out
+        return .Skip
     }
 
     let did = assembled.delivery_id
@@ -2514,30 +3150,157 @@ fn BrokerLinkSession.handle_transfer(
     s.active_txn_id = .None
     s.delivery_count = s.delivery_count.wrapping_add(1)
     if s.link_credit > 0 { s.link_credit = s.link_credit - 1 }
+    let refill_flow: Option<(u32, u32, u32)> = if s.link_credit <= DEFAULT_SENDER_CREDIT_LOW_WATER {
+        s.link_credit = DEFAULT_SENDER_CREDIT
+        .Some((s.handle, s.delivery_count, s.link_credit))
+    } else {
+        .None
+    }
 
     let seq = ls.ensure_session(channel)
     let next_in = did.wrapping_add(1)
     ls.sessions.insert(channel, SessionSeq { next_incoming_id: next_in, ..seq })
 
-    match s.kind {
+    let prepared: PreparedTransfer = match s.kind {
         .Coordinator => {
-            let cmd = match servicebus_blood.amqp_txn.decode_coordinator_message_body(assembled.payload, default_decode_limits()) {
-                .Ok(c) => c,
-                .Err(_) => {
-                    out.push(encode_raw_disposition_frame(
-                        channel,
-                        servicebus_blood.amqp_links.ROLE_RECEIVER,
-                        did,
-                        true,
-                        servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
-                            condition: servicebus_blood.amqp_txn.TXN_ERROR_ROLLBACK,
-                            description: .Some("invalid coordinator command"),
-                        }))),
-                    )?)
-                    ls.senders.insert(key, move s)
-                    return out
+            match servicebus_blood.amqp_txn.decode_coordinator_message_body(assembled.payload, default_decode_limits()) {
+                .Ok(cmd) => .CoordinatorCmd { delivery_id: did, cmd, refill_flow },
+                .Err(_) => .DecodeFailed {
+                    delivery_id: did,
+                    pre_settled: false,
+                    condition: servicebus_blood.amqp_txn.TXN_ERROR_ROLLBACK,
+                    reason: "invalid coordinator command",
+                    refill_flow,
                 },
             }
+        },
+        .Management(entity_path) => {
+            match try servicebus_blood.amqp_management.decode_management_request(assembled.payload, default_decode_limits()) {
+                .Ok(req) => .MgmtReq {
+                    delivery_id: did,
+                    pre_settled,
+                    entity_path: entity_path.clone(),
+                    req,
+                    refill_flow,
+                },
+                .Err(_) => match refill_flow {
+                    .Some((sh, dc, lc)) => .RefillOnly { sender_handle: sh, delivery_count: dc, link_credit: lc },
+                    .None => .Skip,
+                },
+            }
+        },
+        .Entity { target, path, has_forward } => {
+            let decoded = match try servicebus_blood.amqp_batch.decode_transfer_messages(
+                assembled.message_format,
+                move assembled.payload,
+                default_decode_limits(),
+                DEFAULT_MAX_BATCH_MESSAGES,
+            ) {
+                .Ok(m) => m,
+                .Err(_) => {
+                    ls.senders.insert(key, move s)
+                    return .DecodeFailed {
+                        delivery_id: did,
+                        pre_settled,
+                        condition: "amqp:invalid-field",
+                        reason: "invalid message payload",
+                        refill_flow,
+                    }
+                },
+            }
+            match txn_id_opt {
+                .Some(tid) => {
+                    let encoded_msgs = Vec.with_capacity<Vec<u8>>(decoded.len())
+                    let ok = !decoded.is_empty()
+                    if ok {
+                        for m in decoded {
+                            match try servicebus_blood.amqp_batch.encode_full_message(m) {
+                                .Ok(b) => encoded_msgs.push(move b),
+                                .Err(_) => { ok = false; break },
+                            }
+                        }
+                    }
+                    if ok {
+                        .EntityTxnSend {
+                            delivery_id: did,
+                            pre_settled,
+                            path: path.clone(),
+                            txn_id: tid,
+                            encoded_msgs: move encoded_msgs,
+                            refill_flow,
+                        }
+                    } else {
+                        .DecodeFailed {
+                            delivery_id: did,
+                            pre_settled,
+                            condition: servicebus_blood.amqp_txn.TXN_ERROR_UNKNOWN_ID,
+                            reason: "failed to stage transactional send",
+                            refill_flow,
+                        }
+                    }
+                },
+                .None => {
+                    let parsed_msgs = Vec.with_capacity<ParsedIncomingMessage>(decoded.len())
+                    for m in move decoded {
+                        parsed_msgs.push(full_message_to_parsed(move m))
+                    }
+                    .EntitySend {
+                        delivery_id: did,
+                        pre_settled,
+                        target: target.clone(),
+                        path: path.clone(),
+                        has_forward,
+                        msgs: move parsed_msgs,
+                        refill_flow,
+                    }
+                },
+            }
+        },
+    }
+    ls.senders.insert(key, move s)
+    prepared
+}
+
+enum TransferDbOutcome {
+    Done,
+    EntitySendDone { delivery_id: u32, pre_settled: bool, err_opt: Option<str> },
+    EntityTxnDone { delivery_id: u32, pre_settled: bool, txn_id: Vec<u8>, ok: bool },
+    CoordDone { delivery_id: u32, outcome: servicebus_blood.amqp_codec.AmqpValue },
+    MgmtDone { delivery_id: u32, pre_settled: bool, entity_path: str, result: MgmtMutationResult },
+}
+
+/// Phase B (minimal lock hold): apply decoded transfer mutation against `FullBrokerState`.
+fn BrokerLinkSession.apply_transfer_in_state(
+    mut ls: BrokerLinkSession,
+    move prepared: PreparedTransfer,
+    mut state: FullBrokerState,
+) -> TransferDbOutcome needs { std.sys.Clock } {
+    match move prepared {
+        .EntitySend { delivery_id, pre_settled, target, path, has_forward, msgs, .. } => {
+            let err_opt: Option<str> = .None
+            for parsed in msgs {
+                if state.enqueue_parsed_message_target(target, path, has_forward, parsed) is .Err(err) {
+                    err_opt = .Some(err)
+                    break
+                }
+            }
+            .EntitySendDone { delivery_id, pre_settled, err_opt }
+        },
+        .EntityTxnSend { delivery_id, pre_settled, path, txn_id, encoded_msgs, .. } => {
+            let ok = for encoded in move encoded_msgs {
+                if state.txns.stage_send(txn_id, servicebus_blood.amqp_txn.TxnSend {
+                    entity: path.clone(),
+                    via_entity: .None,
+                    body: [],
+                    message_id: .None,
+                    raw_payload: move encoded,
+                }).is_err() {
+                    break false
+                }
+            } else { true }
+            .EntityTxnDone { delivery_id, pre_settled, txn_id, ok }
+        },
+        .CoordinatorCmd { delivery_id, cmd, .. } => {
             let outcome_val: servicebus_blood.amqp_codec.AmqpValue = match cmd {
                 .Declare(_) => {
                     match state.txns.declare_for_connection(ls.connection_id) {
@@ -2577,144 +3340,138 @@ fn BrokerLinkSession.handle_transfer(
                     }
                 },
             }
-            out.push(encode_raw_disposition_frame(
-                channel,
-                servicebus_blood.amqp_links.ROLE_RECEIVER,
-                did,
-                true,
-                outcome_val,
-            )?)
+            .CoordDone { delivery_id, outcome: outcome_val }
         },
-        .Management(entity_path) => {
-            if (try servicebus_blood.amqp_management.decode_management_request(assembled.payload, default_decode_limits())) is .Ok(req) {
-                let resp = match state.session_key_for_path(entity_path) {
-                    .Some(skey) => execute_session_management(mut ls, mut state, entity_path, skey, req),
-                    .None => execute_registry_management(mut state, entity_path, req),
-                }
-                if (try servicebus_blood.amqp_management.encode_management_response(resp)) is .Ok(resp_bytes) {
-                    if ls.find_mgmt_receiver_key(channel, entity_path) is .Some(rkey) {
-                        let q = ls.pending_mgmt.remove(rkey) ?? Vec.new<Vec<u8>>()
-                        q.push(move resp_bytes)
-                        ls.pending_mgmt.insert(rkey, move q)
-                    }
-                }
-            }
-            if !pre_settled {
-                out.push(encode_raw_disposition_frame(
-                    channel,
-                    servicebus_blood.amqp_links.ROLE_RECEIVER,
-                    did,
-                    true,
-                    servicebus_blood.amqp_links.encode_outcome(.Accepted),
-                )?)
-            }
+        .MgmtReq { delivery_id, pre_settled, entity_path, req, .. } => {
+        let result = match state.session_key_for_path(entity_path) {
+            .Some(skey) => execute_session_management(mut ls, mut state, skey, move req),
+            .None => execute_registry_management(mut state, entity_path, move req),
+        }
+            .MgmtDone { delivery_id, pre_settled, entity_path, result }
         },
-        .Entity(entity_path) => {
-            let outcome: servicebus_blood.amqp_codec.AmqpValue = match txn_id_opt {
-                .Some(tid) => {
-                    let msgs = match try servicebus_blood.amqp_batch.decode_transfer_messages(
-                        assembled.message_format,
-                        assembled.payload,
-                        default_decode_limits(),
-                        DEFAULT_MAX_BATCH_MESSAGES,
-                    ) {
-                        .Ok(m) => m,
-                        .Err(_) => [],
-                    }
-                    let staged_ok = !msgs.is_empty()
-                    if staged_ok {
-                        for m in msgs {
-                            let encoded = match try servicebus_blood.amqp_batch.encode_full_message(m) {
-                                .Ok(b) => b,
-                                .Err(_) => { staged_ok = false; break },
-                            }
-                            if state.txns.stage_send(tid, servicebus_blood.amqp_txn.TxnSend {
-                                entity: entity_path.clone(),
-                                via_entity: .None,
-                                body: [],
-                                message_id: .None,
-                                raw_payload: move encoded,
-                            }).is_err() {
-                                staged_ok = false
-                                break
-                            }
-                        }
-                    }
-                    if staged_ok {
-                        servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
-                            txn_id: tid.clone(), outcome: .Some(.Accepted),
-                        })
-                    } else {
-                        servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
-                            condition: servicebus_blood.amqp_txn.TXN_ERROR_UNKNOWN_ID,
-                            description: .Some("failed to stage transactional send"),
-                        })))
-                    }
-                },
-                .None => {
-                    match state.enqueue_raw_payload(entity_path, assembled.message_format, assembled.payload) {
-                        .Ok(()) => servicebus_blood.amqp_links.encode_outcome(.Accepted),
-                        .Err(msg) => servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
-                            condition: "amqp:invalid-field",
-                            description: .Some(msg),
-                        }))),
-                    }
-                },
-            }
-            if !pre_settled {
-                out.push(encode_raw_disposition_frame(
-                    channel,
-                    servicebus_blood.amqp_links.ROLE_RECEIVER,
-                    did,
-                    true,
-                    outcome,
-                )?)
-            }
-        },
+        _ => .Done,
     }
-
-    if s.link_credit <= DEFAULT_SENDER_CREDIT_LOW_WATER {
-        s.link_credit = DEFAULT_SENDER_CREDIT
-        let seq_now = ls.ensure_session(channel)
-        out.push(encode_flow_frame(
-            channel,
-            .Some(seq_now.next_incoming_id),
-            seq_now.next_outgoing_id,
-            s.handle,
-            s.delivery_count,
-            s.link_credit,
-        )?)
-    }
-    ls.senders.insert(key, move s)
-
-    let pumped = ls.pump_outgoing(mut state)?
-    for f in move pumped { out.push(move f) }
-    out
 }
 
-fn BrokerLinkSession.handle_disposition(
+fn prepared_transfer_refill(prepared: PreparedTransfer) -> Option<(u32, u32, u32)> {
+    match prepared {
+        .RefillOnly { sender_handle, delivery_count, link_credit } => .Some((sender_handle, delivery_count, link_credit)),
+        .EntitySend { refill_flow, .. } => refill_flow,
+        .EntityTxnSend { refill_flow, .. } => refill_flow,
+        .CoordinatorCmd { refill_flow, .. } => refill_flow,
+        .MgmtReq { refill_flow, .. } => refill_flow,
+        .DecodeFailed { refill_flow, .. } => refill_flow,
+        .Skip => .None,
+    }
+}
+
+/// Phase C (lock-free): encode transfer reply Disposition + Flow refill directly into `out`.
+fn BrokerLinkSession.encode_transfer_outcome_into(
+    mut ls: BrokerLinkSession,
+    channel: u16,
+    move outcome: TransferDbOutcome,
+    refill_flow: Option<(u32, u32, u32)>,
+    mut out: std.bytes.Bytes,
+) -> () needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
+    match move outcome {
+        .Done => {},
+        .EntitySendDone { delivery_id, pre_settled, err_opt } => {
+            if !pre_settled {
+                let wire: servicebus_blood.amqp_codec.AmqpValue = match err_opt {
+                    .None => servicebus_blood.amqp_links.encode_outcome(.Accepted),
+                    .Some(msg) => servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                        condition: "amqp:invalid-field",
+                        description: .Some(msg),
+                    }))),
+                }
+                encode_raw_disposition_into(mut out, channel, servicebus_blood.amqp_links.ROLE_RECEIVER, delivery_id, true, wire)?
+            }
+        },
+        .EntityTxnDone { delivery_id, pre_settled, txn_id, ok } => {
+            if !pre_settled {
+                let wire: servicebus_blood.amqp_codec.AmqpValue = if ok {
+                    servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
+                        txn_id,
+                        outcome: .Some(.Accepted),
+                    })
+                } else {
+                    servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                        condition: servicebus_blood.amqp_txn.TXN_ERROR_UNKNOWN_ID,
+                        description: .Some("failed to stage transactional send"),
+                    })))
+                }
+                encode_raw_disposition_into(mut out, channel, servicebus_blood.amqp_links.ROLE_RECEIVER, delivery_id, true, wire)?
+            }
+        },
+        .CoordDone { delivery_id, outcome: wire } => {
+            encode_raw_disposition_into(mut out, channel, servicebus_blood.amqp_links.ROLE_RECEIVER, delivery_id, true, wire)?
+        },
+        .MgmtDone { delivery_id, pre_settled, entity_path, result } => {
+            let snap = ClockSnapshot.capture()
+            if finalize_mgmt_result(move result, snap) is .Some(resp_bytes) {
+                if ls.find_mgmt_receiver_key(channel, entity_path) is .Some(rkey) {
+                    let q = ls.pending_mgmt.remove(rkey) ?? Vec.new<Vec<u8>>()
+                    q.push(move resp_bytes)
+                    ls.pending_mgmt.insert(rkey, move q)
+                }
+            }
+            if !pre_settled {
+                encode_raw_disposition_into(
+                    mut out,
+                    channel,
+                    servicebus_blood.amqp_links.ROLE_RECEIVER,
+                    delivery_id,
+                    true,
+                    servicebus_blood.amqp_links.encode_outcome(.Accepted),
+                )?
+            }
+        },
+    }
+    if refill_flow is .Some((sh, dc, lc)) {
+        let seq_now = ls.ensure_session(channel)
+        encode_flow_into(mut out, channel, .Some(seq_now.next_incoming_id), seq_now.next_outgoing_id, sh, dc, lc)?
+    }
+}
+
+struct PreparedSettle {
+    delivery_id: u32,
+    entry: Option<UnsettledMsg>,
+}
+
+fn BrokerLinkSession.prepare_disposition(
     mut ls: BrokerLinkSession,
     channel: u16,
     disp: RawDisposition,
-    mut state: FullBrokerState,
-) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
-    let out = Vec.new<Vec<u8>>()
-    if disp.role != servicebus_blood.amqp_links.ROLE_RECEIVER { return out }
-    let .Some(outcome) = disp.outcome else { return out }
-    let wire_outcome: servicebus_blood.amqp_links.DeliveryOutcome = match outcome {
-        .Accepted => .Accepted,
-        .Released => .Released,
-        .Modified { delivery_failed, undeliverable_here } => .Modified { delivery_failed, undeliverable_here },
-        .Rejected { reason } => .Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
-            condition: "amqp:rejected", description: .Some(reason.clone()),
-        })),
+) -> Vec<PreparedSettle> {
+    let items = Vec.new<PreparedSettle>()
+    if disp.role != servicebus_blood.amqp_links.ROLE_RECEIVER || disp.outcome.is_none() {
+        return items
     }
     let last = disp.last ?? disp.first
     let did = disp.first
     while did <= last {
         let ukey = delivery_key(channel, did)
+        let entry: Option<UnsettledMsg> = match disp.txn_id {
+            .Some(_) => ls.unsettled.get_cloned(ukey),
+            .None => ls.unsettled.remove(ukey),
+        }
+        items.push(PreparedSettle { delivery_id: did, entry })
+        if did == last { break }
+        did = did.wrapping_add(1)
+    }
+    items
+}
+
+fn apply_disposition_in_state(
+    items: [PreparedSettle],
+    disp: RawDisposition,
+    mut state: FullBrokerState,
+) -> Vec<(u32, bool)> needs { std.sys.Clock } {
+    let results = Vec.with_capacity<(u32, bool)>(items.len())
+    let .Some(outcome) = disp.outcome else { return results }
+    for item in items {
         let ok = false
-        if ls.unsettled.get_cloned(ukey) is .Some(u) {
+        if item.entry is .Some(u) {
             match disp.txn_id {
                 .Some(tid) => {
                     let txn_outcome: servicebus_blood.amqp_txn.TxnSettlement = match outcome {
@@ -2730,10 +3487,10 @@ fn BrokerLinkSession.handle_disposition(
                     }).is_ok()
                 },
                 .None => {
-                    let _ = ls.unsettled.remove(ukey)
-                    ok = apply_settlement_to_state(
+                    ok = apply_settlement_target(
                         mut state,
-                        u.entity_path,
+                        u.target,
+                        u.has_dlq_forward,
                         u.session_id,
                         u.session_lock_token,
                         u.lock_token,
@@ -2742,77 +3499,321 @@ fn BrokerLinkSession.handle_disposition(
                 },
             }
         }
-        if !disp.settled {
-            let reply = if !ok {
-                servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
-                    condition: "com.microsoft:message-lock-lost", description: .None,
-                })))
-            } else {
-                match disp.txn_id {
-                    .Some(tid) => servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
-                        txn_id: tid.clone(), outcome: .Some(wire_outcome.clone()),
-                    }),
-                    .None => servicebus_blood.amqp_links.encode_outcome(.Accepted),
-                }
-            }
-            out.push(encode_raw_disposition_frame(channel, servicebus_blood.amqp_links.ROLE_SENDER, did, true, reply)?)
-        }
-        if did == last { break }
-        did = did.wrapping_add(1)
+        results.push((item.delivery_id, ok))
     }
-    let pumped = ls.pump_outgoing(mut state)?
-    for f in move pumped { out.push(move f) }
-    out
+    results
 }
 
+fn encode_disposition_replies_into(
+    channel: u16,
+    disp: RawDisposition,
+    results: [(u32, bool)],
+    mut out: std.bytes.Bytes,
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
+    if disp.settled { return }
+    let .Some(outcome) = disp.outcome else { return }
+    let wire_outcome: servicebus_blood.amqp_links.DeliveryOutcome = match outcome {
+        .Accepted => .Accepted,
+        .Released => .Released,
+        .Modified { delivery_failed, undeliverable_here } => .Modified { delivery_failed, undeliverable_here },
+        .Rejected { reason } => .Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+            condition: "amqp:rejected", description: .Some(reason.clone()),
+        })),
+    }
+    for pair in results {
+        let did = pair.0
+        let ok = pair.1
+        let reply = if !ok {
+            servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                condition: "com.microsoft:message-lock-lost", description: .None,
+            })))
+        } else {
+            match disp.txn_id {
+                .Some(tid) => servicebus_blood.amqp_txn.encode_transactional_state(servicebus_blood.amqp_txn.TransactionalState {
+                    txn_id: tid.clone(), outcome: .Some(wire_outcome.clone()),
+                }),
+                .None => servicebus_blood.amqp_links.encode_outcome(.Accepted),
+            }
+        }
+        encode_raw_disposition_into(mut out, channel, servicebus_blood.amqp_links.ROLE_SENDER, did, true, reply)?
+    }
+}
+
+fn BrokerLinkSession.apply_flow_credit(
+    mut ls: BrokerLinkSession,
+    channel: u16,
+    fields: [servicebus_blood.amqp_codec.AmqpValue],
+) -> Option<(u32, bool, bool)> {
+    let drain = decode_opt_bool_raw(fields, 8) ?? false
+    let echo = decode_opt_bool_raw(fields, 9) ?? false
+    if decode_opt_u32_raw(fields, 4) is .Some(handle) {
+        let key = link_key(channel, handle)
+        if ls.receivers.remove(key) is .Some(r) {
+            let dc = decode_opt_u32_raw(fields, 5) ?? 0
+            let lc = decode_opt_u32_raw(fields, 6) ?? 0
+            let peer_limit = dc.to_u64() + lc.to_u64()
+            let cur = r.delivery_count.to_u64()
+            let avail = if peer_limit > cur { peer_limit - cur } else { 0 }
+            let credit = if avail > std.u32.MAX.to_u64() { std.u32.MAX } else { avail.to_u32() }
+            if (r.link_credit == 0) != (credit == 0) {
+                ls.waiter_dirty = true
+            }
+            ls.receivers.insert(key, ReceiverLink { link_credit: credit, ..r })
+        }
+        if drain || echo {
+            return .Some((handle, drain, echo))
+        }
+    }
+    .None
+}
+
+fn BrokerLinkSession.encode_drain_flow_into(
+    mut ls: BrokerLinkSession,
+    channel: u16,
+    drain_info: Option<(u32, bool, bool)>,
+    mut out: std.bytes.Bytes,
+) -> () fails { servicebus_blood.amqp_transport.FrameError } {
+    let .Some((handle, drain, echo)) = drain_info else { return }
+    if !drain && !echo { return }
+    let key = link_key(channel, handle)
+    if ls.receivers.remove(key) is .Some(r) {
+        let dc = if drain { r.delivery_count.wrapping_add(r.link_credit) } else { r.delivery_count }
+        let credit = if drain { 0 } else { r.link_credit }
+        if r.link_credit > 0 && credit == 0 {
+            ls.waiter_dirty = true
+        }
+        let seq = ls.ensure_session(channel)
+        encode_drain_flow_into(mut out, channel, seq.next_incoming_id, seq.next_outgoing_id, handle, dc, credit, drain)?
+        ls.receivers.insert(key, ReceiverLink { delivery_count: dc, link_credit: credit, ..r })
+    }
+}
+
+/// Processes one performative with minimal `Mutex<FullBrokerState>` hold time:
+/// Phase A (decode/assemble/parse) and Phase C (encode into `send_buf`) execute
+/// completely outside the lock; only Phase B touches `FullBrokerState`.
+fn BrokerLinkSession.process_performative_locked(
+    mut ls: BrokerLinkSession,
+    channel: u16,
+    descriptor: u64,
+    value: servicebus_blood.amqp_codec.AmqpValue,
+    move payload: Vec<u8>,
+    broker_state: view std.sync.Mutex<FullBrokerState>,
+    mut send_buf: std.bytes.Bytes,
+    mut msg_buf: std.bytes.Bytes,
+) -> () needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
+    if descriptor == servicebus_blood.amqp_links.DESC_ATTACH {
+        let .Some(attach) = decode_raw_attach(value) else { return }
+        if ls.senders.len() + ls.receivers.len() >= DEFAULT_MAX_LINKS {
+            encode_attach_reply_into(mut send_buf, channel, attach.name, attach.handle, !attach.role, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?
+            encode_detach_error_into(mut send_buf, channel, attach.handle, "amqp:resource-limit-exceeded", "link limit exceeded")?
+            return
+        }
+        let raw_addr = if attach.role == servicebus_blood.amqp_links.ROLE_SENDER {
+            attach.target_address ?? ""
+        } else {
+            attach.source_address ?? ""
+        }
+        let is_mgmt_path = servicebus_blood.amqp_management.parse_management_path(raw_addr)
+        let norm_addr = if is_mgmt_path.is_none() && !attach.is_coordinator {
+            servicebus_blood.amqp_auth.normalize_entity_address(raw_addr) ?? ""
+        } else {
+            ""
+        }
+        let outcome = broker_state.with { mut st =>
+            resolve_attach_in_state(mut st, attach, is_mgmt_path, norm_addr)
+        }
+        ls.apply_attach_outcome(channel, attach, move outcome, mut send_buf)?
+        return
+    }
+    if descriptor == servicebus_blood.amqp_links.DESC_FLOW {
+        let .List(fields) = value else { return }
+        let drain_info = ls.apply_flow_credit(channel, fields)
+        ls.pump_pending_mgmt_into(mut send_buf)?
+        if ls.has_credited_receivers() {
+            let batch = broker_state.with { mut st => ls.dequeue_outgoing_batch(mut st) }
+            let failed = encode_outgoing_batch_into(move batch, ls.max_frame_size, mut send_buf, mut msg_buf)?
+            if !failed.is_empty() {
+                broker_state.with { mut st =>
+                    for f in move failed {
+                        let _ = apply_settlement_target(mut st, f.target, f.has_dlq_forward, f.session_id, f.session_lock_token, f.lock_token, .Released)
+                    }
+                }
+            }
+        }
+        ls.encode_drain_flow_into(channel, drain_info, mut send_buf)?
+        return
+    }
+    if descriptor == servicebus_blood.amqp_links.DESC_TRANSFER {
+        let .Some(xfer) = decode_raw_transfer(value) else { return }
+        let prepared = ls.prepare_transfer(channel, xfer, move payload)
+        let refill_flow = prepared_transfer_refill(prepared)
+        match prepared {
+            .Skip => return,
+            .RefillOnly { sender_handle, delivery_count, link_credit } => {
+                let seq_now = ls.ensure_session(channel)
+                encode_flow_into(mut send_buf, channel, .Some(seq_now.next_incoming_id), seq_now.next_outgoing_id, sender_handle, delivery_count, link_credit)?
+                return
+            },
+            .DecodeFailed { delivery_id, pre_settled, condition, reason, .. } => {
+                if !pre_settled {
+                    encode_raw_disposition_into(
+                        mut send_buf,
+                        channel,
+                        servicebus_blood.amqp_links.ROLE_RECEIVER,
+                        delivery_id,
+                        true,
+                        servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                            condition: condition.clone(),
+                            description: .Some(reason.clone()),
+                        }))),
+                    )?
+                }
+                if refill_flow is .Some((sh, dc, lc)) {
+                    let seq_now = ls.ensure_session(channel)
+                    encode_flow_into(mut send_buf, channel, .Some(seq_now.next_incoming_id), seq_now.next_outgoing_id, sh, dc, lc)?
+                }
+                return
+            },
+            _ => {},
+        }
+        let db_outcome = broker_state.with { mut st =>
+            ls.apply_transfer_in_state(move prepared, mut st)
+        }
+        ls.encode_transfer_outcome_into(channel, move db_outcome, refill_flow, mut send_buf)?
+        ls.pump_pending_mgmt_into(mut send_buf)?
+        return
+    }
+    if descriptor == servicebus_blood.amqp_links.DESC_DISPOSITION {
+        let .Some(disp) = decode_raw_disposition(value) else { return }
+        let items = ls.prepare_disposition(channel, disp)
+        if items.is_empty() { return }
+        let results = broker_state.with { mut st =>
+            apply_disposition_in_state(items, disp, mut st)
+        }
+        encode_disposition_replies_into(channel, disp, results, mut send_buf)?
+        return
+    }
+    if descriptor == servicebus_blood.amqp_links.DESC_DETACH {
+        let .List(fields) = value else { return }
+        let .Some(handle) = decode_opt_u32_raw(fields, 0) else { return }
+        let closed = decode_opt_bool_raw(fields, 1) ?? false
+        let key = link_key(channel, handle)
+        if ls.senders.remove(key).is_some() {
+            encode_detach_ok_into(mut send_buf, channel, handle, closed)?
+            return
+        }
+        if ls.receivers.remove(key) is .Some(r) {
+            if r.kind is .Management { .. } {
+                ls.pump_pending_mgmt_into(mut send_buf)?
+                let _ = ls.pending_mgmt.remove(key)
+            } else {
+                let needs_lock = r.session_lock_token_opt()
+                if needs_lock || !ls.unsettled.is_empty() {
+                    broker_state.with { mut st => ls.release_receiver_resources(r, mut st) }
+                } else {
+                    ls.waiter_dirty = true
+                }
+            }
+            encode_detach_ok_into(mut send_buf, channel, handle, closed)?
+            return
+        }
+    }
+}
+
+fn ReceiverLink.session_lock_token_opt(r: ReceiverLink) -> bool {
+    match r.kind {
+        .Entity { session_id: .Some(_), .. } => true,
+        _ => false,
+    }
+}
+
+/// Direct single-state entry point (used by unit tests), executing the exact
+/// same 3-phase decode/mutate/encode helpers as `process_performative_locked`.
 fn BrokerLinkSession.handle_performative(
     mut ls: BrokerLinkSession,
     channel: u16,
     descriptor: u64,
     value: servicebus_blood.amqp_codec.AmqpValue,
-    payload: Vec<u8>,
+    move payload: Vec<u8>,
     mut state: FullBrokerState,
 ) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { servicebus_blood.amqp_transport.FrameError } {
+    let out = std.bytes.Bytes.new()
+    let msg_buf = std.bytes.Bytes.new()
     if descriptor == servicebus_blood.amqp_links.DESC_ATTACH {
         let .Some(attach) = decode_raw_attach(value) else { return [] }
-        return ls.handle_attach(channel, attach, mut state)?
+        if ls.senders.len() + ls.receivers.len() >= DEFAULT_MAX_LINKS {
+            encode_attach_reply_into(mut out, channel, attach.name, attach.handle, !attach.role, attach.snd_settle_mode, attach.rcv_settle_mode, .Null, .Null, .None, .None)?
+            encode_detach_error_into(mut out, channel, attach.handle, "amqp:resource-limit-exceeded", "link limit exceeded")?
+            return split_wire_frames(out.view_of())
+        }
+        let raw_addr = if attach.role == servicebus_blood.amqp_links.ROLE_SENDER {
+            attach.target_address ?? ""
+        } else {
+            attach.source_address ?? ""
+        }
+        let is_mgmt_path = servicebus_blood.amqp_management.parse_management_path(raw_addr)
+        let norm_addr = if is_mgmt_path.is_none() && !attach.is_coordinator {
+            servicebus_blood.amqp_auth.normalize_entity_address(raw_addr) ?? ""
+        } else {
+            ""
+        }
+        let outcome = resolve_attach_in_state(mut state, attach, is_mgmt_path, norm_addr)
+        ls.apply_attach_outcome(channel, attach, move outcome, mut out)?
+        return split_wire_frames(out.view_of())
     }
     if descriptor == servicebus_blood.amqp_links.DESC_FLOW {
         let .List(fields) = value else { return [] }
-        let drain = decode_opt_bool_raw(fields, 8) ?? false
-        let echo = decode_opt_bool_raw(fields, 9) ?? false
-        if decode_opt_u32_raw(fields, 4) is .Some(handle) {
-            let key = link_key(channel, handle)
-            if ls.receivers.remove(key) is .Some(r) {
-                let dc = decode_opt_u32_raw(fields, 5) ?? 0
-                let lc = decode_opt_u32_raw(fields, 6) ?? 0
-                let peer_limit = dc.to_u64() + lc.to_u64()
-                let cur = r.delivery_count.to_u64()
-                let avail = if peer_limit > cur { peer_limit - cur } else { 0 }
-                let credit = if avail > std.u32.MAX.to_u64() { std.u32.MAX } else { avail.to_u32() }
-                ls.receivers.insert(key, ReceiverLink { link_credit: credit, ..r })
-            }
-        }
-        let out = ls.pump_outgoing(mut state)?
-        if (drain || echo) && decode_opt_u32_raw(fields, 4) is .Some(handle) {
-            let key = link_key(channel, handle)
-            if ls.receivers.remove(key) is .Some(r) {
-                let dc = if drain { r.delivery_count.wrapping_add(r.link_credit) } else { r.delivery_count }
-                let credit = if drain { 0 } else { r.link_credit }
-                let seq = ls.ensure_session(channel)
-                out.push(encode_drain_flow_frame(channel, seq.next_incoming_id, seq.next_outgoing_id, handle, dc, credit, drain)?)
-                ls.receivers.insert(key, ReceiverLink { delivery_count: dc, link_credit: credit, ..r })
-            }
-        }
-        return out
+        let drain_info = ls.apply_flow_credit(channel, fields)
+        ls.pump_outgoing_into(mut state, mut out, mut msg_buf)?
+        ls.encode_drain_flow_into(channel, drain_info, mut out)?
+        return split_wire_frames(out.view_of())
     }
     if descriptor == servicebus_blood.amqp_links.DESC_TRANSFER {
         let .Some(xfer) = decode_raw_transfer(value) else { return [] }
-        return ls.handle_transfer(channel, xfer, payload, mut state)?
+        let prepared = ls.prepare_transfer(channel, xfer, move payload)
+        let refill_flow = prepared_transfer_refill(prepared)
+        match prepared {
+            .Skip => return [],
+            .RefillOnly { sender_handle, delivery_count, link_credit } => {
+                let seq_now = ls.ensure_session(channel)
+                encode_flow_into(mut out, channel, .Some(seq_now.next_incoming_id), seq_now.next_outgoing_id, sender_handle, delivery_count, link_credit)?
+                return split_wire_frames(out.view_of())
+            },
+            .DecodeFailed { delivery_id, pre_settled, condition, reason, .. } => {
+                if !pre_settled {
+                    encode_raw_disposition_into(
+                        mut out,
+                        channel,
+                        servicebus_blood.amqp_links.ROLE_RECEIVER,
+                        delivery_id,
+                        true,
+                        servicebus_blood.amqp_links.encode_outcome(.Rejected(.Some(servicebus_blood.amqp_transport.AmqpErrorCondition {
+                            condition: condition.clone(),
+                            description: .Some(reason.clone()),
+                        }))),
+                    )?
+                }
+                if refill_flow is .Some((sh, dc, lc)) {
+                    let seq_now = ls.ensure_session(channel)
+                    encode_flow_into(mut out, channel, .Some(seq_now.next_incoming_id), seq_now.next_outgoing_id, sh, dc, lc)?
+                }
+                return split_wire_frames(out.view_of())
+            },
+            _ => {},
+        }
+        let db_outcome = ls.apply_transfer_in_state(move prepared, mut state)
+        ls.encode_transfer_outcome_into(channel, move db_outcome, refill_flow, mut out)?
+        ls.pump_outgoing_into(mut state, mut out, mut msg_buf)?
+        return split_wire_frames(out.view_of())
     }
     if descriptor == servicebus_blood.amqp_links.DESC_DISPOSITION {
         let .Some(disp) = decode_raw_disposition(value) else { return [] }
-        return ls.handle_disposition(channel, disp, mut state)?
+        let items = ls.prepare_disposition(channel, disp)
+        if items.is_empty() { return [] }
+        let results = apply_disposition_in_state(items, disp, mut state)
+        encode_disposition_replies_into(channel, disp, results, mut out)?
+        ls.pump_outgoing_into(mut state, mut out, mut msg_buf)?
+        return split_wire_frames(out.view_of())
     }
     if descriptor == servicebus_blood.amqp_links.DESC_DETACH {
         let .List(fields) = value else { return [] }
@@ -2820,11 +3821,13 @@ fn BrokerLinkSession.handle_performative(
         let closed = decode_opt_bool_raw(fields, 1) ?? false
         let key = link_key(channel, handle)
         if ls.senders.remove(key).is_some() {
-            return [encode_detach_ok_frame(channel, handle, closed)?]
+            encode_detach_ok_into(mut out, channel, handle, closed)?
+            return split_wire_frames(out.view_of())
         }
         if ls.receivers.remove(key) is .Some(r) {
             ls.release_receiver_resources(r, mut state)
-            return [encode_detach_ok_frame(channel, handle, closed)?]
+            encode_detach_ok_into(mut out, channel, handle, closed)?
+            return split_wire_frames(out.view_of())
         }
         return []
     }
@@ -2840,7 +3843,7 @@ fn serve_connection(
     move fd: std.os.Fd,
     server: servicebus_blood.amqp_transport.ServerConfig,
     broker_state: view std.sync.Mutex<FullBrokerState>,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let links = BrokerLinkSession.new(connection_id, server.max_frame_size)
     let slot = std.sync.IoSlot.new()
     let registered = false
@@ -2879,6 +3882,8 @@ fn serve_connection(
         let amqp_header = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
         let decoder = servicebus_blood.amqp_transport.FrameDecoder.new(server.max_frame_size)?
         let buf = std.bytes.Bytes.with_capacity(server.recv_chunk_size)
+        let send_buf = std.bytes.Bytes.with_capacity(65536)
+        let msg_buf = std.bytes.Bytes.with_capacity(4096)
         let closing = false
         while !closing {
             buf.clear()
@@ -2886,9 +3891,23 @@ fn serve_connection(
                 .Ok(n) => n,
                 .Err(err) => {
                     if err.kind != .WouldBlock { fail err }
-                    let frames = broker_state.with { mut st => try links.pump_outgoing(mut st) }?
-                    for frame in move frames { send_all(fd, frame)? }
-                    let timeout_ns: u64 = if !links.receivers.is_empty() { 10_000_000 } else { 250_000_000 }
+                    links.pump_pending_mgmt_into(mut send_buf)?
+                    let has_credited = links.has_credited_receivers()
+                    if has_credited || links.waiter_dirty {
+                        let batch = broker_state.with { mut st => links.dequeue_outgoing_batch(mut st) }
+                        let failed = encode_outgoing_batch_into(move batch, links.max_frame_size, mut send_buf, mut msg_buf)?
+                        if !failed.is_empty() {
+                            broker_state.with { mut st =>
+                                for f in move failed {
+                                    let _ = apply_settlement_target(mut st, f.target, f.has_dlq_forward, f.session_id, f.session_lock_token, f.lock_token, .Released)
+                                }
+                            }
+                        }
+                    }
+                    if send_buf.len() > 0 {
+                        flush_send_buf(fd, mut send_buf)?
+                    }
+                    let timeout_ns: u64 = if has_credited { 10_000_000 } else { 250_000_000 }
                     let deadline = std.sync.wait_clock_ns().wrapping_add(timeout_ns)
                     let wait_res: Option<Option<u32>> = try { std.sync.wait_any(mut slot, [io_src, inbox_src], .Some(deadline))? }
                     if wait_res.is_none() { break }
@@ -2910,8 +3929,11 @@ fn serve_connection(
                         .Some((header, consumed)) => {
                             pos = pos + consumed
                             match state.handle_protocol_header(header)? {
-                                .Send(bytes) => send_all(fd, bytes)?,
-                                .CloseWith(bytes) => { send_all(fd, bytes)?; closing = true },
+                                .Send(bytes) => send_buf.push_bytes(bytes),
+                                .CloseWith(bytes) => {
+                                    send_buf.push_bytes(bytes)
+                                    closing = true
+                                },
                                 _ => {},
                             }
                         },
@@ -2930,7 +3952,7 @@ fn serve_connection(
                         match action {
                             .None => {},
                             .Send(bytes) => {
-                                send_all(fd, bytes)?
+                                send_buf.push_bytes(bytes)
                                 decoder.set_max_frame_size(state.conn.negotiated_max_frame_size)?
                                 links.set_max_frame_size(state.conn.negotiated_max_frame_size)
                                 if had_session && !state.conn.sessions.contains(channel) {
@@ -2938,14 +3960,26 @@ fn serve_connection(
                                     state.release_channel(channel)
                                 }
                             },
-                            .CloseWith(bytes) => { send_all(fd, bytes)?; closing = true; break },
+                            .CloseWith(bytes) => {
+                                send_buf.push_bytes(bytes)
+                                closing = true
+                                break
+                            },
                             .UnhandledPerformative { channel, performative } => {
                                 match performative {
                                     .Other { descriptor, value, payload } => {
-                                        let out_frames = broker_state.with { mut st =>
-                                            try links.handle_performative(channel, descriptor, value, payload, mut st)
-                                        }?
-                                        for outgoing in move out_frames { send_all(fd, outgoing)? }
+                                        links.process_performative_locked(
+                                            channel,
+                                            descriptor,
+                                            value,
+                                            move payload,
+                                            broker_state,
+                                            mut send_buf,
+                                            mut msg_buf,
+                                        )?
+                                        if send_buf.len() >= 1_048_576 {
+                                            flush_send_buf(fd, mut send_buf)?
+                                        }
                                     },
                                     _ => {},
                                 }
@@ -2953,6 +3987,20 @@ fn serve_connection(
                         }
                     }
                 }
+            }
+            if !closing && links.has_credited_receivers() {
+                let batch = broker_state.with { mut st => links.dequeue_outgoing_batch(mut st) }
+                let failed = encode_outgoing_batch_into(move batch, links.max_frame_size, mut send_buf, mut msg_buf)?
+                if !failed.is_empty() {
+                    broker_state.with { mut st =>
+                        for f in move failed {
+                            let _ = apply_settlement_target(mut st, f.target, f.has_dlq_forward, f.session_id, f.session_lock_token, f.lock_token, .Released)
+                        }
+                    }
+                }
+            }
+            if send_buf.len() > 0 {
+                flush_send_buf(fd, mut send_buf)?
             }
         }
     }
@@ -3331,7 +4379,7 @@ fn test_send_transfer(
         .Null,
         state_val.clone(),
     ])
-    match try ls.handle_performative(channel, servicebus_blood.amqp_links.DESC_TRANSFER, val, payload, mut st) {
+    match try ls.handle_performative(channel, servicebus_blood.amqp_links.DESC_TRANSFER, val, payload.clone(), mut st) {
         .Ok(fs) => fs,
         .Err(_) => { fail std.Malformed { at: 0 } },
     }
