@@ -375,6 +375,7 @@ pub struct FullBrokerState {
     pub session_sub_paths: Vec<str>,
     pub txns: servicebus_blood.amqp_txn.TxnManager,
     priv waiters: Vec<WaiterEntry>,
+    priv finished_workers: Vec<u64>,
 }
 
 fn FullBrokerState.register_waiter(mut state: FullBrokerState, connection_id: u64, move sig: std.sync.InboxSignal) {
@@ -468,6 +469,7 @@ pub fn FullBrokerState.from_config(
         session_sub_paths: move session_sub_paths,
         txns: servicebus_blood.amqp_txn.TxnManager.new(),
         waiters: Vec.new<WaiterEntry>(),
+        finished_workers: Vec.new<u64>(),
     })
 }
 
@@ -2899,6 +2901,31 @@ fn serve_connection(
     let _ = result
 }
 
+struct ConnTask {
+    worker_id: u64,
+    task: std.tasks.Task<(), std.tasks.NoError>,
+}
+
+fn reap_finished_workers(
+    mut workers: Vec<ConnTask>,
+    broker_state: view std.sync.Mutex<FullBrokerState>,
+) needs { std.tasks.Tasks } {
+    let done = broker_state.with { mut st => std.mem.take(mut st.finished_workers) }
+    for wid in done {
+        let i: u64 = 0
+        while i < workers.len() {
+            if workers[i].worker_id == wid {
+                if (try workers.swap_remove(i)) is .Ok(entry) {
+                    let ConnTask { task, .. } = move entry
+                    std.tasks.Task.join_ok(move task)
+                }
+                break
+            }
+            i = i + 1
+        }
+    }
+}
+
 fn run_server(
     move listener: std.os.Fd,
     server: servicebus_blood.amqp_transport.ServerConfig,
@@ -2911,24 +2938,30 @@ fn run_server(
         std.sys.Net.close_quiet(move item_fd)
     }
     let next_conn_id: u64 = 1
+    let next_worker_id: u64 = 1
     scope {
-        let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..8 {
-            workers.push(fork {
-                while true {
-                    match try conn_ch.recv() {
-                        .Ok((cid, fd)) => serve_connection(cid, move fd, server, broker_state),
-                        .Err(_) => break,
-                    }
-                }
-            })
+        let workers = Vec.new<ConnTask>()
+        defer std.Vec.drain_with(move workers) { move entry =>
+            let ConnTask { task, .. } = move entry
+            std.tasks.Task.join_ok(move task)
         }
         while true {
             match try std.sys.Net.accept(listener) {
                 .Ok(fd) => {
+                    reap_finished_workers(mut workers, broker_state)
                     let cid = next_conn_id
                     next_conn_id = next_conn_id + 1
-                    match conn_ch.try_send((cid, move fd)) {
+                    let wid = next_worker_id
+                    next_worker_id = next_worker_id + 1
+                    let task = fork {
+                        defer broker_state.with { mut st => st.finished_workers.push(wid) }
+                        match try conn_ch.recv() {
+                            .Ok((recv_cid, recv_fd)) => serve_connection(recv_cid, move recv_fd, server, broker_state),
+                            .Err(_) => {},
+                        }
+                    }
+                    workers.push(ConnTask { worker_id: wid, task: move task })
+                    match conn_ch.send((cid, move fd)) {
                         .Ok(()) => {},
                         .Err(.Full { item }) | .Err(.Closed { item }) => {
                             let (_, item_fd) = move item
@@ -2940,7 +2973,6 @@ fn run_server(
             }
         }
         std.sync.Channel.close(conn_ch)
-        for task in move workers { std.tasks.Task.join_ok(move task) }
     }
 }
 
