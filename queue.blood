@@ -1,4 +1,4 @@
-namespace servicebus_blood
+namespace serviceblood
 
 /// Default PeekLock duration: 30 seconds in nanoseconds.
 pub const DEFAULT_LOCK_DURATION_NS: u64 = 30_000_000_000

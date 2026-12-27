@@ -1,6 +1,6 @@
 # Emulator `Config.json` Format
 
-`servicebus_blood.config` (`config.blood`) loads and validates configuration files compatible with the official [Azure Service Bus Emulator](https://github.com/Azure/azure-service-bus-emulator-installer) `Config-schema.json`.
+`serviceblood.config` (`config.blood`) loads and validates configuration files compatible with the official [Azure Service Bus Emulator](https://github.com/Azure/azure-service-bus-emulator-installer) `Config-schema.json`.
 
 ## Parsing and safety limits
 

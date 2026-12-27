@@ -22,8 +22,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-blood build --frozen --opt=3 --lto=full servicebus_blood.broker.main -o "$work/servicebus-blood"
-SB_HOST=127.0.0.1 SB_PORT=0 "$work/servicebus-blood" >"$work/broker.log" 2>&1 &
+blood build --frozen --opt=3 --lto=full serviceblood.broker.main -o "$work/serviceblood"
+SB_HOST=127.0.0.1 SB_PORT=0 "$work/serviceblood" >"$work/broker.log" 2>&1 &
 pid=$!
 ready=""
 for ((i = 0; i < 50; i++)); do
@@ -47,8 +47,8 @@ wait "$pid" 2>/dev/null || true
 pid=""
 cp README.md "$work/README.md"
 mkdir -p dist
-archive="servicebus-blood-$version-$target.tar.gz"
-tar -czf "dist/$archive" -C "$work" servicebus-blood README.md
+archive="serviceblood-$version-$target.tar.gz"
+tar -czf "dist/$archive" -C "$work" serviceblood README.md
 (
   cd dist
   if command -v sha256sum >/dev/null 2>&1; then

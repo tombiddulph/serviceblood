@@ -1,4 +1,4 @@
-namespace servicebus_blood.sessions
+namespace serviceblood.sessions
 
 /// Errors returned by session-enabled queue operations.
 @derive(Copy)
@@ -16,7 +16,7 @@ pub enum SessionError {
     /// (never issued, already released, or superseded by a newer owner).
     InvalidSessionLockToken,
     /// An underlying message-level settlement, renewal, or deferral failed.
-    MessageSettlement(servicebus_blood.SettlementError),
+    MessageSettlement(serviceblood.SettlementError),
 }
 
 /// An active lease representing exclusive ownership of a session.
@@ -41,7 +41,7 @@ struct DedupRecord {
 }
 
 struct SessionEntry {
-    queue: servicebus_blood.Queue,
+    queue: serviceblood.Queue,
     /// 0 when unlocked; strictly monotonic values >= 1 when locked.
     session_lock_token: u64,
     /// Valid when `session_lock_token != 0`. Active iff `now < locked_until_ns`.
@@ -70,10 +70,10 @@ fn is_window_expired(seen_at_ns: u64, window_ns: u64, now: u64) -> bool {
 }
 
 fn remap_queued_message(
-    move msg: servicebus_blood.QueuedMessage,
+    move msg: serviceblood.QueuedMessage,
     global_seq: u64,
-) -> servicebus_blood.QueuedMessage {
-    servicebus_blood.QueuedMessage {
+) -> serviceblood.QueuedMessage {
+    serviceblood.QueuedMessage {
         sequence_number: global_seq,
         enqueued_at_ns: msg.enqueued_at_ns,
         body: msg.body,
@@ -83,11 +83,11 @@ fn remap_queued_message(
 }
 
 fn remap_locked_delivery(
-    move delivery: servicebus_blood.LockedDelivery,
+    move delivery: serviceblood.LockedDelivery,
     global_seq: u64,
     global_lock_token: u64,
-) -> servicebus_blood.LockedDelivery {
-    servicebus_blood.LockedDelivery {
+) -> serviceblood.LockedDelivery {
+    serviceblood.LockedDelivery {
         message: remap_queued_message(move delivery.message, global_seq),
         lock_token: global_lock_token,
         locked_until_ns: delivery.locked_until_ns,
@@ -96,10 +96,10 @@ fn remap_locked_delivery(
 }
 
 fn remap_dead_letter(
-    move dlq: servicebus_blood.DeadLetterMessage,
+    move dlq: serviceblood.DeadLetterMessage,
     global_seq: u64,
-) -> servicebus_blood.DeadLetterMessage {
-    servicebus_blood.DeadLetterMessage {
+) -> serviceblood.DeadLetterMessage {
+    serviceblood.DeadLetterMessage {
         message: remap_queued_message(move dlq.message, global_seq),
         delivery_count: dlq.delivery_count,
         reason: dlq.reason,
@@ -107,8 +107,8 @@ fn remap_dead_letter(
     }
 }
 
-fn make_inner_options(options: servicebus_blood.QueueOptions) -> servicebus_blood.QueueOptions {
-    servicebus_blood.QueueOptions {
+fn make_inner_options(options: serviceblood.QueueOptions) -> serviceblood.QueueOptions {
+    serviceblood.QueueOptions {
         lock_duration_ns: options.lock_duration_ns,
         max_delivery_count: options.max_delivery_count,
         default_message_ttl_ns: options.default_message_ttl_ns,
@@ -119,9 +119,9 @@ fn make_inner_options(options: servicebus_blood.QueueOptions) -> servicebus_bloo
     }
 }
 
-fn new_session_entry(inner_options: servicebus_blood.QueueOptions) -> SessionEntry {
+fn new_session_entry(inner_options: serviceblood.QueueOptions) -> SessionEntry {
     SessionEntry {
-        queue: servicebus_blood.Queue.with_options(inner_options),
+        queue: serviceblood.Queue.with_options(inner_options),
         session_lock_token: 0,
         locked_until_ns: 0,
         state: .None,
@@ -157,7 +157,7 @@ fn remove_local_lock_tracking(mut locks: Vec<u64>, target: u64) -> Vec<u64> {
     out
 }
 
-fn validate_session_id(metadata: servicebus_blood.MessageMetadata) -> Result<str, SessionError> {
+fn validate_session_id(metadata: serviceblood.MessageMetadata) -> Result<str, SessionError> {
     match metadata.session_id {
         .Some(sid) => {
             if sid.is_empty() {
@@ -190,29 +190,29 @@ pub struct SessionQueue {
     priv next_global_sequence: u64,
     priv next_session_lock_token: u64,
     priv next_msg_lock_token: u64,
-    priv options: servicebus_blood.QueueOptions,
+    priv options: serviceblood.QueueOptions,
     priv session_lock_duration_ns: u64,
 }
 
 /// Creates a session-enabled queue with default `QueueOptions`.
 pub fn SessionQueue.new() -> SessionQueue {
-    SessionQueue.with_options(servicebus_blood.QueueOptions.default())
+    SessionQueue.with_options(serviceblood.QueueOptions.default())
 }
 
 /// Creates a session-enabled queue using `options.lock_duration_ns` for both
 /// session locks and message PeekLocks.
-pub fn SessionQueue.with_options(options: servicebus_blood.QueueOptions) -> SessionQueue {
+pub fn SessionQueue.with_options(options: serviceblood.QueueOptions) -> SessionQueue {
     SessionQueue.with_session_lock_duration(options, options.lock_duration_ns)
 }
 
 /// Creates a session-enabled queue with an explicit session lock duration distinct
 /// from the per-message PeekLock duration in `options`.
 pub fn SessionQueue.with_session_lock_duration(
-    options: servicebus_blood.QueueOptions,
+    options: serviceblood.QueueOptions,
     session_lock_duration_ns: u64,
 ) -> SessionQueue {
     let clamped_max = if options.max_delivery_count == 0 { 1 } else { options.max_delivery_count }
-    let normalized = servicebus_blood.QueueOptions {
+    let normalized = serviceblood.QueueOptions {
         max_delivery_count: clamped_max,
         ..options
     }
@@ -356,8 +356,8 @@ pub fn SessionQueue.enqueue_message(
     mut sq: SessionQueue,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
-) -> Result<servicebus_blood.EnqueueOutcome, SessionError> needs { std.sys.Clock } {
+    metadata: serviceblood.MessageMetadata,
+) -> Result<serviceblood.EnqueueOutcome, SessionError> needs { std.sys.Clock } {
     let session_id = match validate_session_id(metadata) {
         .Ok(sid) => sid,
         .Err(err) => return .Err(err),
@@ -411,7 +411,7 @@ pub fn SessionQueue.schedule_message(
     mut sq: SessionQueue,
     body: [u8],
     message_id: Option<str>,
-    metadata: servicebus_blood.MessageMetadata,
+    metadata: serviceblood.MessageMetadata,
     enqueue_at_ns: u64,
 ) -> Result<u64, SessionError> needs { std.sys.Clock } {
     let session_id = match validate_session_id(metadata) {
@@ -608,7 +608,7 @@ pub fn SessionQueue.receive_peek_lock(
     mut sq: SessionQueue,
     session_id: str,
     session_lock_token: u64,
-) -> Result<Option<servicebus_blood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
         return .Err(err)
@@ -617,7 +617,7 @@ pub fn SessionQueue.receive_peek_lock(
     let .Some(entry) = sq.sessions.remove(session_id) else {
         return .Err(.SessionNotFound)
     }
-    let result: Option<servicebus_blood.LockedDelivery> = match entry.queue.receive_peek_lock() {
+    let result: Option<serviceblood.LockedDelivery> = match entry.queue.receive_peek_lock() {
         .Some(delivery) => {
             let global_seq = lookup_global_seq(entry, delivery.message.sequence_number)
             let local_tok = delivery.lock_token
@@ -638,7 +638,7 @@ pub fn SessionQueue.receive_destructive(
     mut sq: SessionQueue,
     session_id: str,
     session_lock_token: u64,
-) -> Result<Option<servicebus_blood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
         return .Err(err)
@@ -647,7 +647,7 @@ pub fn SessionQueue.receive_destructive(
     let .Some(entry) = sq.sessions.remove(session_id) else {
         return .Err(.SessionNotFound)
     }
-    let result: Option<servicebus_blood.QueuedMessage> = match entry.queue.receive() {
+    let result: Option<serviceblood.QueuedMessage> = match entry.queue.receive() {
         .Some(msg) => {
             let global_seq = lookup_global_seq(entry, msg.sequence_number)
             .Some(remap_queued_message(move msg, global_seq))
@@ -820,7 +820,7 @@ pub fn SessionQueue.receive_deferred(
     session_id: str,
     session_lock_token: u64,
     sequence_number: u64,
-) -> Result<Option<servicebus_blood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.LockedDelivery>, SessionError> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
         return .Err(err)
@@ -834,7 +834,7 @@ pub fn SessionQueue.receive_deferred(
         sq.sessions.insert(session_id.clone(), entry)
         return .Ok(.None)
     }
-    let result: Option<servicebus_blood.LockedDelivery> = match entry.queue.receive_deferred(local_seq) {
+    let result: Option<serviceblood.LockedDelivery> = match entry.queue.receive_deferred(local_seq) {
         .Some(delivery) => {
             let local_tok = delivery.lock_token
             let global_tok = sq.next_msg_lock_token
@@ -854,7 +854,7 @@ pub fn SessionQueue.peek_session(
     mut sq: SessionQueue,
     session_id: str,
     session_lock_token: u64,
-) -> Result<Option<servicebus_blood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.QueuedMessage>, SessionError> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
         return .Err(err)
@@ -862,7 +862,7 @@ pub fn SessionQueue.peek_session(
 
     match sq.sessions.get_view(session_id) {
         .Some(entry) => {
-            let result: Option<servicebus_blood.QueuedMessage> = match entry.queue.peek() {
+            let result: Option<serviceblood.QueuedMessage> = match entry.queue.peek() {
                 .Some(msg) => {
                     let global_seq = lookup_global_seq(entry, msg.sequence_number)
                     .Some(remap_queued_message(move msg, global_seq))
@@ -904,7 +904,7 @@ pub fn SessionQueue.receive_dead_letter(
     mut sq: SessionQueue,
     session_id: str,
     session_lock_token: u64,
-) -> Result<Option<servicebus_blood.DeadLetterMessage>, SessionError> needs { std.sys.Clock } {
+) -> Result<Option<serviceblood.DeadLetterMessage>, SessionError> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     if sq.validate_and_reclaim(session_id, session_lock_token, now) is .Err(err) {
         return .Err(err)
@@ -913,7 +913,7 @@ pub fn SessionQueue.receive_dead_letter(
     let .Some(entry) = sq.sessions.remove(session_id) else {
         return .Err(.SessionNotFound)
     }
-    let result: Option<servicebus_blood.DeadLetterMessage> = match entry.queue.receive_dead_letter() {
+    let result: Option<serviceblood.DeadLetterMessage> = match entry.queue.receive_dead_letter() {
         .Some(dlq) => {
             let global_seq = lookup_global_seq(entry, dlq.message.sequence_number)
             .Some(remap_dead_letter(move dlq, global_seq))
@@ -976,9 +976,9 @@ pub fn SessionQueue.check_invariants(sq: SessionQueue) -> bool needs { std.sys.C
     true
 }
 
-fn meta_with_session(session_id: str) -> servicebus_blood.MessageMetadata {
-    let base = servicebus_blood.MessageMetadata.empty()
-    servicebus_blood.MessageMetadata {
+fn meta_with_session(session_id: str) -> serviceblood.MessageMetadata {
+    let base = serviceblood.MessageMetadata.empty()
+    serviceblood.MessageMetadata {
         session_id: .Some(session_id.clone()),
         ..base
     }
@@ -987,9 +987,9 @@ fn meta_with_session(session_id: str) -> servicebus_blood.MessageMetadata {
 test "missing or empty session id is rejected" {
     provide { std.sys.Clock.Test } {
         let sq = SessionQueue.new()
-        assert sq.enqueue_message([1u8], .None, servicebus_blood.MessageMetadata.empty()) is .Err(.MissingSessionId)
+        assert sq.enqueue_message([1u8], .None, serviceblood.MessageMetadata.empty()) is .Err(.MissingSessionId)
         assert sq.enqueue_message([1u8], .None, meta_with_session("")) is .Err(.MissingSessionId)
-        assert sq.schedule_message([1u8], .None, servicebus_blood.MessageMetadata.empty(), 100) is .Err(.MissingSessionId)
+        assert sq.schedule_message([1u8], .None, serviceblood.MessageMetadata.empty(), 100) is .Err(.MissingSessionId)
         assert sq.schedule_message([1u8], .None, meta_with_session(""), 100) is .Err(.MissingSessionId)
         assert sq.accept_session("") is .Err(.MissingSessionId)
         assert sq.session_len() == 0
@@ -999,7 +999,7 @@ test "missing or empty session id is rejected" {
 
 test "per-session FIFO ordering preserved across interleaved enqueues" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 0,
@@ -1060,7 +1060,7 @@ test "per-session FIFO ordering preserved across interleaved enqueues" {
 
 test "accept_next_session selects lowest global sequence among unlocked sessions" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 0,
@@ -1086,7 +1086,7 @@ test "accept_next_session selects lowest global sequence among unlocked sessions
 
 test "accept_session rejects already locked session and expires at exact boundary" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 0,
@@ -1136,7 +1136,7 @@ test "accept_session rejects already locked session and expires at exact boundar
 
 test "renew_session_lock extends expiry and rejects stale tokens" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 0,
@@ -1164,7 +1164,7 @@ test "renew_session_lock extends expiry and rejects stale tokens" {
 
 test "session state persists across release and re-accept and rejects stale tokens" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 0,
@@ -1217,7 +1217,7 @@ test "session state persists across release and re-accept and rejects stale toke
 
 test "DLQ exhaustion, explicit dead-letter, and deferral within a session" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 2,
             default_message_ttl_ns: 0,
@@ -1261,7 +1261,7 @@ test "DLQ exhaustion, explicit dead-letter, and deferral within a session" {
         // Drain DLQ in order.
         let .Ok(.Some(dlq1)) = sq.receive_dead_letter("s1", lease.session_lock_token) else { assert false; return }
         assert dlq1.message.sequence_number == 1
-        assert dlq1.reason == servicebus_blood.MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert dlq1.reason == serviceblood.MAX_DELIVERY_COUNT_EXCEEDED_REASON
         assert dlq1.delivery_count == 2
 
         let .Ok(.Some(dlq2)) = sq.receive_dead_letter("s1", lease.session_lock_token) else { assert false; return }
@@ -1274,7 +1274,7 @@ test "DLQ exhaustion, explicit dead-letter, and deferral within a session" {
 
 test "global dedup, scheduling, and TTL expiration inside session queue" {
     provide { std.sys.Clock.Test } {
-        let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        let sq = SessionQueue.with_options(serviceblood.QueueOptions {
             lock_duration_ns: 100,
             max_delivery_count: 3,
             default_message_ttl_ns: 50,
@@ -1297,7 +1297,7 @@ test "global dedup, scheduling, and TTL expiration inside session queue" {
         sq.reclaim()
         let .Ok(.Some(dlq)) = sq.receive_dead_letter("s1", first_l1.session_lock_token) else { assert false; return }
         assert dlq.message.sequence_number == 1
-        assert dlq.reason == servicebus_blood.TTL_EXPIRED_REASON
+        assert dlq.reason == serviceblood.TTL_EXPIRED_REASON
 
         // Advance to 100: scheduled msg 2 becomes visible in s2.
         std.sys.Clock.Test.advance(std.time.Duration { ns: 50 })
@@ -1317,7 +1317,7 @@ test "global dedup, scheduling, and TTL expiration inside session queue" {
 test "release_session abandons unsettled message locks in that session" {
     provide { std.sys.Clock.Test } {
         let sq = SessionQueue.with_session_lock_duration(
-            servicebus_blood.QueueOptions {
+            serviceblood.QueueOptions {
                 lock_duration_ns: 500,
                 max_delivery_count: 3,
                 default_message_ttl_ns: 0,

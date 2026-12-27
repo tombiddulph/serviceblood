@@ -19,8 +19,8 @@ ARM64, install the Xcode command-line tools (`xcode-select --install`), Git,
 curl and tar. Then:
 
 ```sh
-git clone https://github.com/tombiddulph/servicebus-blood.git
-cd servicebus-blood
+git clone https://github.com/tombiddulph/serviceblood.git
+cd serviceblood
 ./scripts/install-blood.sh
 export PATH="$PWD/.blood/toolchain/0.0.25:$PATH"
 blood --version

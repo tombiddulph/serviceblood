@@ -1,4 +1,4 @@
-namespace servicebus_blood.amqp_codec
+namespace serviceblood.amqp_codec
 
 /// Resource limits for untrusted AMQP input.
 @derive(Copy)

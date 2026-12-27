@@ -1,4 +1,4 @@
-namespace servicebus_blood.config
+namespace serviceblood.config
 
 /// Maximum allowed size of a `Config.json` input in bytes (1 MiB).
 pub const MAX_CONFIG_BYTES: u64 = 1_048_576

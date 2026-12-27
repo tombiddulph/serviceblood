@@ -1,6 +1,6 @@
 # AMQP 1.0 Links and Queue Settlement (`amqp_links.blood`)
 
-This module implements AMQP 1.0 link performatives (`Attach`, `Flow`, `Transfer`, `Disposition`, `Detach`), terminus types (`Source`, `Target`), delivery outcomes (`Accepted`, `Rejected`, `Released`, `Modified`), and a queue-backed link engine (`LinkSession` + `serve_queue_listener`) connected to `servicebus_blood.Queue`.
+This module implements AMQP 1.0 link performatives (`Attach`, `Flow`, `Transfer`, `Disposition`, `Detach`), terminus types (`Source`, `Target`), delivery outcomes (`Accepted`, `Rejected`, `Released`, `Modified`), and a queue-backed link engine (`LinkSession` + `serve_queue_listener`) connected to `serviceblood.Queue`.
 
 ## Performative and Message Mapping
 

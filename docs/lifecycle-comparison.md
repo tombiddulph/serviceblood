@@ -19,7 +19,7 @@ dotnet run --project tests/lifecycle-compare/LifecycleCompare.csproj -- --host 1
 Stop Lite after the run. On a machine with the pinned Blood toolchain (see [toolchain setup](blood-toolchain.md)), start a fresh Blood broker separately:
 
 ```sh
-blood build --frozen servicebus_blood.broker.main -o /tmp/blood-broker
+blood build --frozen serviceblood.broker.main -o /tmp/blood-broker
 SB_HOST=127.0.0.1 SB_PORT=25673 SB_QUEUE=orders SB_LOCK_SECONDS=5 /tmp/blood-broker
 ```
 

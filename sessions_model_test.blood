@@ -1,4 +1,4 @@
-namespace servicebus_blood.sessions
+namespace serviceblood.sessions
 
 // Bounded model checking for exclusive session lock ownership, stale session
 // lock token rejection (renew/release/set_state), and trace replay against
@@ -644,7 +644,7 @@ fn sid_from_name(name: str) -> u8 {
 }
 
 fn replay_session_sequence(actions: [SessionModelAction]) -> bool needs { std.sys.Clock, std.sys.Clock.TestControl } {
-    let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+    let sq = SessionQueue.with_options(serviceblood.QueueOptions {
         lock_duration_ns: MODEL_LOCK_DURATION_NS,
         max_delivery_count: 3,
         default_message_ttl_ns: 0,
@@ -652,13 +652,13 @@ fn replay_session_sequence(actions: [SessionModelAction]) -> bool needs { std.sy
         requires_duplicate_detection: false,
         duplicate_detection_window_ns: 1000,
     })
-    let m1 = servicebus_blood.MessageMetadata {
+    let m1 = serviceblood.MessageMetadata {
         session_id: .Some("s1"),
-        ..servicebus_blood.MessageMetadata.empty()
+        ..serviceblood.MessageMetadata.empty()
     }
-    let m2 = servicebus_blood.MessageMetadata {
+    let m2 = serviceblood.MessageMetadata {
         session_id: .Some("s2"),
-        ..servicebus_blood.MessageMetadata.empty()
+        ..serviceblood.MessageMetadata.empty()
     }
     if !(sq.enqueue_message([1u8], .Some("m1"), m1) is .Ok(.Enqueued(1))) {
         return false
