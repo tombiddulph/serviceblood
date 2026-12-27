@@ -27,7 +27,7 @@ jobs:
       - name: Check and test
         run: |
           blood --version
-          blood pkg fetch --frozen
+          blood pkg fetch
           blood check --frozen
           blood test --frozen
           blood lint
