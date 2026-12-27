@@ -3,6 +3,12 @@ namespace servicebus_blood
 /// Default PeekLock duration: 30 seconds in nanoseconds.
 pub const DEFAULT_LOCK_DURATION_NS: u64 = 30_000_000_000
 
+/// Default maximum delivery attempts before a message is moved to the dead-letter queue.
+pub const DEFAULT_MAX_DELIVERY_COUNT: u64 = 10
+
+/// Dead-letter reason recorded when a message exhausts `max_delivery_count`.
+pub const MAX_DELIVERY_COUNT_EXCEEDED_REASON: str = "MaxDeliveryCountExceeded"
+
 /// An owned snapshot of a message accepted by the queue.
 pub struct QueuedMessage {
     pub sequence_number: u64,
@@ -28,7 +34,42 @@ pub struct LockedDelivery {
     pub delivery_count: u64,
 }
 
-/// Errors returned when completing or abandoning a PeekLock delivery fails.
+/// An owned snapshot of a message moved to the dead-letter queue.
+///
+/// Exhaustion transition semantics:
+/// Each `receive_peek_lock` increments `delivery_count` (`1` on first delivery,
+/// up to `max_delivery_count`). A message delivered on attempt
+/// `delivery_count == max_delivery_count` may still be completed before its lock
+/// expires. Exhaustion occurs on the settlement or reclaim transition out of
+/// that final delivery:
+/// - Calling `abandon(lock_token)` while the lock is active and
+///   `delivery_count >= max_delivery_count` moves the message directly to the
+///   dead-letter queue with `MAX_DELIVERY_COUNT_EXCEEDED_REASON`.
+/// - Reclaiming an expired lock (`now >= locked_until_ns`) when
+///   `delivery_count >= max_delivery_count` moves the message directly to the
+///   dead-letter queue with `MAX_DELIVERY_COUNT_EXCEEDED_REASON`.
+///
+/// Calling `dead_letter(lock_token, reason)` on any active lock immediately
+/// moves the message to the dead-letter queue with the supplied `reason`,
+/// preserving the original `message` (body, `sequence_number`, `message_id`,
+/// `enqueued_at_ns`) and `delivery_count`.
+pub struct DeadLetterMessage {
+    pub message: QueuedMessage,
+    pub delivery_count: u64,
+    pub reason: str,
+    pub dead_lettered_at_ns: u64,
+}
+
+/// Exclusive membership state of a message sequence number in the queue.
+@derive(Copy)
+pub enum MessageState {
+    Active,
+    Locked,
+    DeadLettered,
+    Absent,
+}
+
+/// Errors returned when completing, abandoning, or dead-lettering a PeekLock delivery fails.
 @derive(Copy)
 pub enum SettlementError {
     /// The lock token was never issued, was already settled, or was superseded
@@ -59,49 +100,86 @@ struct QueueEntry {
 /// `now < locked_until_ns` (half-open interval `[delivered_at_ns, locked_until_ns)`).
 /// At `now == locked_until_ns` or `now > locked_until_ns`, the lock is expired,
 /// settlement with that token is rejected, and the message is eligible for
-/// redelivery in sequence-number order.
+/// redelivery in sequence-number order — unless `delivery_count >= max_delivery_count`,
+/// in which case it is exhausted and moved to the dead-letter queue with
+/// `MAX_DELIVERY_COUNT_EXCEEDED_REASON`.
+///
+/// Delivery-count and dead-letter semantics:
+/// `max_delivery_count` is clamped to at least `1` in `Queue.with_config`.
+/// Each `receive_peek_lock` increments `delivery_count` by 1. Completing the
+/// final delivery (`delivery_count == max_delivery_count`) before expiry
+/// succeeds normally and removes the message. Abandoning or letting the lock
+/// expire on that final delivery immediately transitions the message into the
+/// dead-letter queue with reason `MAX_DELIVERY_COUNT_EXCEEDED_REASON`.
+///
+/// Exclusive membership:
+/// Every unsettled message belongs to strictly one of `Active`, `Locked`, or
+/// `DeadLettered`, and `active_len() + locked_len() + dead_letter_len() == total_len()`.
+/// Read-only inspection methods classify expired exhausted locks as
+/// `DeadLettered` so counts and `message_state` remain consistent even before
+/// a mutating operation or `reclaim()` materializes them into the DLQ.
 pub struct Queue {
     priv entries: Map<u64, QueueEntry>,
     priv locks: Map<u64, u64>,
+    priv dlq_entries: Map<u64, DeadLetterMessage>,
+    priv dlq_order: Map<u64, u64>,
+    priv dlq_front_index: u64,
+    priv dlq_next_index: u64,
     priv next_sequence: u64,
     priv next_lock_token: u64,
     priv front_sequence: u64,
     priv lock_duration_ns: u64,
+    priv max_delivery_count: u64,
 }
 
 pub fn Queue.new() -> Queue {
-    Queue.with_lock_duration(DEFAULT_LOCK_DURATION_NS)
+    Queue.with_config(DEFAULT_LOCK_DURATION_NS, DEFAULT_MAX_DELIVERY_COUNT)
 }
 
 pub fn Queue.with_lock_duration(lock_duration_ns: u64) -> Queue {
+    Queue.with_config(lock_duration_ns, DEFAULT_MAX_DELIVERY_COUNT)
+}
+
+/// Creates a queue with an explicit lock duration and maximum delivery count.
+///
+/// `max_delivery_count == 0` is clamped to `1`.
+pub fn Queue.with_config(lock_duration_ns: u64, max_delivery_count: u64) -> Queue {
+    let limit = if max_delivery_count == 0 { 1 } else { max_delivery_count }
     Queue {
         entries: Map.new<u64, QueueEntry>(),
         locks: Map.new<u64, u64>(),
+        dlq_entries: Map.new<u64, DeadLetterMessage>(),
+        dlq_order: Map.new<u64, u64>(),
+        dlq_front_index: 1,
+        dlq_next_index: 1,
         next_sequence: 1,
         next_lock_token: 1,
         front_sequence: 1,
         lock_duration_ns,
+        max_delivery_count: limit,
     }
 }
 
-/// Total number of uncompleted messages in the queue (available + locked).
+/// Total number of uncompleted messages in the main queue (unlocked + locked).
 pub fn Queue.len(q: Queue) -> u64 {
     q.entries.len()
 }
 
-/// Total number of uncompleted messages in the queue (available + locked).
+/// Total number of unsettled messages across active, locked, and dead-lettered states.
 pub fn Queue.total_len(q: Queue) -> u64 {
-    q.entries.len()
+    q.entries.len() + q.dlq_entries.len()
 }
 
-/// Number of messages currently available for delivery (unlocked or lock-expired).
+/// Number of messages currently available for delivery (unlocked, or expired and not exhausted).
 pub fn Queue.active_len(q: Queue) -> u64 needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let count = 0u64
     let seq = q.front_sequence
     while seq < q.next_sequence {
         if q.entries.get_view(seq) is .Some(entry) {
-            if entry.lock_token == 0 || now >= entry.locked_until_ns {
+            if entry.lock_token == 0
+                || (now >= entry.locked_until_ns && entry.delivery_count < q.max_delivery_count)
+            {
                 count = count + 1
             }
         }
@@ -126,8 +204,40 @@ pub fn Queue.locked_len(q: Queue) -> u64 needs { std.sys.Clock } {
     count
 }
 
+/// Number of messages in the dead-letter queue (including expired exhausted locks).
+pub fn Queue.dead_letter_len(q: Queue) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let count = q.dlq_entries.len()
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.lock_token != 0
+                && now >= entry.locked_until_ns
+                && entry.delivery_count >= q.max_delivery_count
+            {
+                count = count + 1
+            }
+        }
+        seq = seq + 1
+    }
+    count
+}
+
 pub fn Queue.is_empty(q: Queue) -> bool {
     q.entries.len() == 0
+}
+
+fn Queue.push_dead_letter(mut q: Queue, move entry: QueueEntry, reason: str, dead_lettered_at_ns: u64) {
+    let seq = entry.message.sequence_number
+    let idx = q.dlq_next_index
+    q.dlq_next_index = idx + 1
+    q.dlq_order.insert(idx, seq)
+    q.dlq_entries.insert(seq, DeadLetterMessage {
+        message: entry.message,
+        delivery_count: entry.delivery_count,
+        reason: reason.clone(),
+        dead_lettered_at_ns,
+    })
 }
 
 fn Queue.advance_front(mut q: Queue) {
@@ -136,8 +246,18 @@ fn Queue.advance_front(mut q: Queue) {
     }
 }
 
-/// Releases all locks whose expiry boundary has been reached (`now >= locked_until_ns`),
-/// making their messages eligible for redelivery in sequence-number order.
+/// Materializes all expired locks: non-exhausted messages return to active
+/// state, while exhausted messages (`delivery_count >= max_delivery_count`)
+/// move to the dead-letter queue with `MAX_DELIVERY_COUNT_EXCEEDED_REASON`.
+pub fn Queue.reclaim(mut q: Queue) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    q.reclaim_expired(now)
+}
+
+/// Releases all locks whose expiry boundary has been reached (`now >= locked_until_ns`).
+/// Messages with `delivery_count >= max_delivery_count` move to the dead-letter
+/// queue with `MAX_DELIVERY_COUNT_EXCEEDED_REASON`; others become eligible for
+/// redelivery in sequence-number order.
 fn Queue.reclaim_expired(mut q: Queue, now: u64) {
     q.advance_front()
     let seq = q.front_sequence
@@ -155,23 +275,30 @@ fn Queue.reclaim_expired(mut q: Queue, now: u64) {
         if expired_token != 0 {
             if q.entries.remove(seq) is .Some(entry) {
                 q.locks.remove(expired_token)
-                q.entries.insert(seq, QueueEntry {
-                    message: entry.message,
-                    delivery_count: entry.delivery_count,
-                    lock_token: 0,
-                    locked_until_ns: 0,
-                })
+                if entry.delivery_count >= q.max_delivery_count {
+                    q.push_dead_letter(move entry, MAX_DELIVERY_COUNT_EXCEEDED_REASON, now)
+                } else {
+                    q.entries.insert(seq, QueueEntry {
+                        message: entry.message,
+                        delivery_count: entry.delivery_count,
+                        lock_token: 0,
+                        locked_until_ns: 0,
+                    })
+                }
             }
         }
         seq = seq + 1
     }
+    q.advance_front()
 }
 
 fn Queue.next_available_sequence(q: Queue, now: u64) -> Option<u64> {
     let seq = q.front_sequence
     while seq < q.next_sequence {
         if q.entries.get_view(seq) is .Some(entry) {
-            if entry.lock_token == 0 || now >= entry.locked_until_ns {
+            if entry.lock_token == 0
+                || (now >= entry.locked_until_ns && entry.delivery_count < q.max_delivery_count)
+            {
                 return .Some(seq)
             }
         }
@@ -288,8 +415,12 @@ pub fn Queue.complete(mut q: Queue, lock_token: u64) -> Result<(), SettlementErr
     .Ok(())
 }
 
-/// Releases the lock associated with an active `lock_token`, returning the
-/// message immediately to available state while preserving its sequence number.
+/// Releases the lock associated with an active `lock_token`.
+///
+/// If `entry.delivery_count >= max_delivery_count`, the message is immediately
+/// moved to the dead-letter queue with `MAX_DELIVERY_COUNT_EXCEEDED_REASON`
+/// instead of returning to active state. Otherwise it returns immediately to
+/// available state while preserving its sequence number.
 ///
 /// Reclaims expired locks. Succeeds only if `lock_token` matches an active lock
 /// (`now < locked_until_ns`); otherwise returns an error without mutating any
@@ -310,14 +441,210 @@ pub fn Queue.abandon(mut q: Queue, lock_token: u64) -> Result<(), SettlementErro
     }
     q.locks.remove(lock_token)
     if q.entries.remove(seq) is .Some(entry) {
-        q.entries.insert(seq, QueueEntry {
-            message: entry.message,
-            delivery_count: entry.delivery_count,
-            lock_token: 0,
-            locked_until_ns: 0,
-        })
+        if entry.delivery_count >= q.max_delivery_count {
+            q.push_dead_letter(move entry, MAX_DELIVERY_COUNT_EXCEEDED_REASON, now)
+            q.advance_front()
+        } else {
+            q.entries.insert(seq, QueueEntry {
+                message: entry.message,
+                delivery_count: entry.delivery_count,
+                lock_token: 0,
+                locked_until_ns: 0,
+            })
+        }
     }
     .Ok(())
+}
+
+/// Explicitly moves the message associated with an active `lock_token` to the
+/// dead-letter queue with `reason`, preserving the message body, sequence number,
+/// message ID, enqueue timestamp, and `delivery_count`.
+///
+/// Reclaims expired locks. Succeeds only if `lock_token` matches an active lock
+/// (`now < locked_until_ns`); otherwise returns an error without mutating any
+/// active or newer delivery.
+pub fn Queue.dead_letter(mut q: Queue, lock_token: u64, reason: str) -> Result<(), SettlementError> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(seq) = q.locks.get_cloned(lock_token) else {
+        q.reclaim_expired(now)
+        return .Err(.UnknownOrStaleToken)
+    }
+    let expired = match q.entries.get_view(seq) {
+        .Some(entry) => entry.lock_token != lock_token || now >= entry.locked_until_ns,
+        .None => true,
+    }
+    q.reclaim_expired(now)
+    if expired {
+        return .Err(.LockExpired)
+    }
+    q.locks.remove(lock_token)
+    if q.entries.remove(seq) is .Some(entry) {
+        q.push_dead_letter(move entry, reason, now)
+        q.advance_front()
+    }
+    .Ok(())
+}
+
+/// Returns an independent snapshot of the next dead-lettered message in FIFO
+/// order without removing it.
+///
+/// If no materialized dead-letter entry is queued yet, inspects expired
+/// exhausted locks so the result stays consistent with `dead_letter_len()`.
+pub fn Queue.peek_dead_letter(q: Queue) -> Option<DeadLetterMessage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if q.dlq_front_index < q.dlq_next_index {
+        if q.dlq_order.get_cloned(q.dlq_front_index) is .Some(seq) {
+            return q.dlq_entries.get_cloned(seq)
+        }
+    }
+    let seq = q.front_sequence
+    while seq < q.next_sequence {
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.lock_token != 0
+                && now >= entry.locked_until_ns
+                && entry.delivery_count >= q.max_delivery_count
+            {
+                return .Some(DeadLetterMessage {
+                    message: QueuedMessage {
+                        sequence_number: entry.message.sequence_number,
+                        enqueued_at_ns: entry.message.enqueued_at_ns,
+                        body: entry.message.body.clone(),
+                        message_id: entry.message.message_id.clone(),
+                    },
+                    delivery_count: entry.delivery_count,
+                    reason: MAX_DELIVERY_COUNT_EXCEEDED_REASON,
+                    dead_lettered_at_ns: now,
+                })
+            }
+        }
+        seq = seq + 1
+    }
+    .None
+}
+
+/// Reclaims expired locks (moving exhausted entries to the DLQ), then removes
+/// and returns the oldest dead-lettered message.
+pub fn Queue.receive_dead_letter(mut q: Queue) -> Option<DeadLetterMessage> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    q.reclaim_expired(now)
+    if q.dlq_front_index >= q.dlq_next_index {
+        return .None
+    }
+    let idx = q.dlq_front_index
+    q.dlq_front_index = idx + 1
+    let .Some(seq) = q.dlq_order.remove(idx) else { return .None }
+    q.dlq_entries.remove(seq)
+}
+
+/// Reports the exclusive membership state of `seq` at the current clock time.
+pub fn Queue.message_state(q: Queue, seq: u64) -> MessageState needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if q.entries.get_view(seq) is .Some(entry) {
+        if entry.lock_token == 0 {
+            return .Active
+        }
+        if now < entry.locked_until_ns {
+            return .Locked
+        }
+        if entry.delivery_count >= q.max_delivery_count {
+            return .DeadLettered
+        }
+        return .Active
+    }
+    if q.dlq_entries.get_view(seq).is_some() {
+        return .DeadLettered
+    }
+    .Absent
+}
+
+/// Verifies structural and exclusive-membership invariants for the queue:
+/// - `max_delivery_count >= 1`, `front_sequence <= next_sequence`, `dlq_front_index <= dlq_next_index`
+/// - Every unsettled message belongs to strictly one of active, locked, or dead-lettered
+/// - The lock table matches locked entries in `entries` 1:1
+/// - Dead-letter storage matches `dlq_order` 1:1
+/// - `active_len() + locked_len() + dead_letter_len() == total_len()`
+pub fn Queue.check_invariants(q: Queue) -> bool needs { std.sys.Clock } {
+    if q.max_delivery_count == 0 {
+        return false
+    }
+    if q.front_sequence > q.next_sequence {
+        return false
+    }
+    if q.dlq_front_index > q.dlq_next_index {
+        return false
+    }
+
+    let now = std.sys.Clock.now()
+    let active_count = 0u64
+    let locked_count = 0u64
+    let dlq_count = 0u64
+    let dlq_stored_count = 0u64
+    let entry_lock_count = 0u64
+
+    let seq = 1u64
+    while seq < q.next_sequence {
+        let in_entries = q.entries.get_view(seq).is_some()
+        let in_dlq = q.dlq_entries.get_view(seq).is_some()
+        if in_entries && in_dlq {
+            return false
+        }
+        if q.entries.get_view(seq) is .Some(entry) {
+            if entry.message.sequence_number != seq {
+                return false
+            }
+            if entry.lock_token == 0 {
+                active_count = active_count + 1
+            } else {
+                match q.locks.get_cloned(entry.lock_token) {
+                    .Some(locked_seq) => {
+                        if locked_seq != seq {
+                            return false
+                        }
+                    }
+                    .None => return false,
+                }
+                entry_lock_count = entry_lock_count + 1
+                if now < entry.locked_until_ns {
+                    locked_count = locked_count + 1
+                } else if entry.delivery_count >= q.max_delivery_count {
+                    dlq_count = dlq_count + 1
+                } else {
+                    active_count = active_count + 1
+                }
+            }
+        }
+        if q.dlq_entries.get_view(seq) is .Some(dlq_msg) {
+            if dlq_msg.message.sequence_number != seq {
+                return false
+            }
+            dlq_count = dlq_count + 1
+            dlq_stored_count = dlq_stored_count + 1
+        }
+        seq = seq + 1
+    }
+
+    if entry_lock_count != q.locks.len() {
+        return false
+    }
+    if dlq_stored_count != q.dlq_entries.len() {
+        return false
+    }
+    if dlq_stored_count != q.dlq_next_index - q.dlq_front_index {
+        return false
+    }
+    if active_count != q.active_len() {
+        return false
+    }
+    if locked_count != q.locked_len() {
+        return false
+    }
+    if dlq_count != q.dead_letter_len() {
+        return false
+    }
+    if active_count + locked_count + dlq_count != q.total_len() {
+        return false
+    }
+    true
 }
 
 test "empty queue and drained queue return none" {
@@ -652,5 +979,424 @@ test "redelivery preserves sequence-number FIFO order relative to later messages
         assert d2_retry.delivery_count == 2
         assert q.complete(d2_retry.lock_token) is .Ok(())
         assert q.is_empty()
+    }
+}
+
+test "abandoning on final delivery exhausts limit and dead-letters" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_config(100, 3)
+        let body: Vec<u8> = [0x01, 0x02, 0x03, 0xfe]
+        let seq = q.enqueue_with_id(body, .Some("exhaust-abandon"))
+        assert seq == 1
+        assert q.check_invariants()
+        assert q.message_state(seq) is .Active
+
+        // Delivery 1 -> abandon returns to active.
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.delivery_count == 1
+        assert q.message_state(seq) is .Locked
+        assert q.check_invariants()
+        assert q.abandon(d1.lock_token) is .Ok(())
+        assert q.message_state(seq) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 1
+        assert q.check_invariants()
+
+        // Delivery 2 -> abandon returns to active.
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.delivery_count == 2
+        assert d2.lock_token > d1.lock_token
+        assert q.message_state(seq) is .Locked
+        assert q.abandon(d2.lock_token) is .Ok(())
+        assert q.message_state(seq) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.check_invariants()
+
+        // Delivery 3 (final attempt) -> abandon immediately moves to DLQ.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25 })
+        let .Some(d3) = q.receive_peek_lock() else { assert false; return }
+        assert d3.delivery_count == 3
+        assert d3.lock_token > d2.lock_token
+        assert q.message_state(seq) is .Locked
+        assert q.dead_letter_len() == 0
+        assert q.abandon(d3.lock_token) is .Ok(())
+
+        // Main queue is empty; no 4th delivery is possible.
+        assert q.is_empty()
+        assert q.len() == 0
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 1
+        assert q.message_state(seq) is .DeadLettered
+        assert q.check_invariants()
+        assert q.peek().is_none()
+        assert q.receive().is_none()
+        assert q.receive_peek_lock().is_none()
+
+        // Dead-letter message preserves body, identity, delivery_count, and reason.
+        let .Some(peeked) = q.peek_dead_letter() else { assert false; return }
+        assert peeked.message.sequence_number == seq
+        assert peeked.message.body == body
+        assert peeked.message.message_id is .Some("exhaust-abandon")
+        assert peeked.delivery_count == 3
+        assert peeked.reason == MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert peeked.dead_lettered_at_ns == 25
+        assert q.dead_letter_len() == 1
+
+        let .Some(dlq) = q.receive_dead_letter() else { assert false; return }
+        assert dlq.message.sequence_number == seq
+        assert dlq.message.body == body
+        assert dlq.message.message_id is .Some("exhaust-abandon")
+        assert dlq.delivery_count == 3
+        assert dlq.reason == MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert dlq.dead_lettered_at_ns == 25
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 0
+        assert q.message_state(seq) is .Absent
+        assert q.receive_dead_letter().is_none()
+        assert q.check_invariants()
+    }
+}
+
+test "expiry at exact boundary on final delivery exhausts limit and dead-letters" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_config(100, 3)
+        let body: Vec<u8> = [0xaa, 0xbb, 0xcc]
+        let seq = q.enqueue_with_id(body, .Some("exhaust-expiry"))
+        assert q.check_invariants()
+
+        // Delivery 1 expires at t=100.
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.delivery_count == 1
+        assert d1.locked_until_ns == 100
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.message_state(seq) is .Active
+        assert q.check_invariants()
+
+        // Delivery 2 expires at t=200.
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.delivery_count == 2
+        assert d2.locked_until_ns == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.message_state(seq) is .Active
+        assert q.check_invariants()
+
+        // Delivery 3 expires at exact boundary t=300 -> exhausted & dead-lettered.
+        let .Some(d3) = q.receive_peek_lock() else { assert false; return }
+        assert d3.delivery_count == 3
+        assert d3.locked_until_ns == 300
+        assert q.message_state(seq) is .Locked
+        assert q.check_invariants()
+
+        // Still locked at t=299.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert q.locked_len() == 1
+        assert q.dead_letter_len() == 0
+        assert q.message_state(seq) is .Locked
+        assert q.check_invariants()
+
+        // Exact expiry boundary t=300: immediately classified as dead-lettered.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1 })
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 1
+        assert q.message_state(seq) is .DeadLettered
+        assert q.check_invariants()
+        assert q.peek().is_none()
+
+        // Peek before explicit reclaim matches dead-letter state.
+        let .Some(peeked) = q.peek_dead_letter() else { assert false; return }
+        assert peeked.message.sequence_number == seq
+        assert peeked.message.body == body
+        assert peeked.delivery_count == 3
+        assert peeked.reason == MAX_DELIVERY_COUNT_EXCEEDED_REASON
+
+        // Settlement with the expired token fails and materializes DLQ entry.
+        assert q.complete(d3.lock_token) is .Err(.LockExpired)
+        assert q.complete(d3.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.is_empty()
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 1
+        assert q.message_state(seq) is .DeadLettered
+        assert q.check_invariants()
+
+        // No 4th delivery is ever possible.
+        assert q.receive().is_none()
+        assert q.receive_peek_lock().is_none()
+
+        let .Some(dlq) = q.receive_dead_letter() else { assert false; return }
+        assert dlq.message.sequence_number == seq
+        assert dlq.message.body == body
+        assert dlq.message.message_id is .Some("exhaust-expiry")
+        assert dlq.delivery_count == 3
+        assert dlq.reason == MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert dlq.dead_lettered_at_ns == 300
+        assert q.message_state(seq) is .Absent
+        assert q.check_invariants()
+    }
+}
+
+test "mixed abandon and expiry exhaust limit while completing final delivery succeeds" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_config(100, 3)
+
+        // Message 1: abandon (1), expire (2), complete on final delivery (3) before expiry.
+        let seq1 = q.enqueue_with_id([10u8], .Some("complete-on-3"))
+        let .Some(a1) = q.receive_peek_lock() else { assert false; return }
+        assert a1.delivery_count == 1
+        assert q.abandon(a1.lock_token) is .Ok(())
+        assert q.check_invariants()
+
+        let .Some(a2) = q.receive_peek_lock() else { assert false; return }
+        assert a2.delivery_count == 2
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.message_state(seq1) is .Active
+        assert q.check_invariants()
+
+        let .Some(a3) = q.receive_peek_lock() else { assert false; return }
+        assert a3.delivery_count == 3
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 99 })
+        assert q.complete(a3.lock_token) is .Ok(())
+        assert q.is_empty()
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 0
+        assert q.message_state(seq1) is .Absent
+        assert q.check_invariants()
+
+        // Message 2: expire (1), abandon (2), expire (3) -> dead-lettered.
+        let seq2 = q.enqueue_with_id([20u8], .Some("mixed-exhaust"))
+        let .Some(b1) = q.receive_peek_lock() else { assert false; return }
+        assert b1.delivery_count == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+
+        let .Some(b2) = q.receive_peek_lock() else { assert false; return }
+        assert b2.delivery_count == 2
+        assert q.abandon(b2.lock_token) is .Ok(())
+
+        let .Some(b3) = q.receive_peek_lock() else { assert false; return }
+        assert b3.delivery_count == 3
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.message_state(seq2) is .DeadLettered
+        assert q.dead_letter_len() == 1
+        assert q.check_invariants()
+
+        let .Some(dlq) = q.receive_dead_letter() else { assert false; return }
+        assert dlq.message.sequence_number == seq2
+        assert dlq.delivery_count == 3
+        assert dlq.reason == MAX_DELIVERY_COUNT_EXCEEDED_REASON
+        assert q.check_invariants()
+
+        // Zero max_delivery_count clamps cleanly to 1.
+        let q_min = Queue.with_config(50, 0)
+        let seq3 = q_min.enqueue([30u8])
+        let .Some(c1) = q_min.receive_peek_lock() else { assert false; return }
+        assert c1.delivery_count == 1
+        assert q_min.abandon(c1.lock_token) is .Ok(())
+        assert q_min.message_state(seq3) is .DeadLettered
+        assert q_min.dead_letter_len() == 1
+        assert q_min.check_invariants()
+    }
+}
+
+test "explicit dead_letter preserves binary body and validates tokens" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_config(100, 5)
+        let binary: Vec<u8> = [0x00, 0x7f, 0x80, 0xff]
+        let seq1 = q.enqueue_with_id(binary, .Some("bad-payload"))
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10 })
+        let seq2 = q.enqueue_with_id([0x42u8], .Some("good-payload"))
+        assert q.check_invariants()
+
+        // Unknown token is rejected without changing queue state.
+        assert q.dead_letter(999, "ValidationFailed") is .Err(.UnknownOrStaleToken)
+        assert q.dead_letter_len() == 0
+        assert q.active_len() == 2
+        assert q.check_invariants()
+
+        // Lock seq1, let it expire, then verify dead_letter on expired token fails.
+        let .Some(stale) = q.receive_peek_lock() else { assert false; return }
+        assert stale.message.sequence_number == seq1
+        assert stale.delivery_count == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.dead_letter(stale.lock_token, "TooLate") is .Err(.LockExpired)
+        assert q.dead_letter_len() == 0
+        assert q.active_len() == 2
+        assert q.check_invariants()
+
+        // Redeliver seq1 as a new delivery; stale token cannot affect it.
+        let .Some(d1) = q.receive_peek_lock() else { assert false; return }
+        assert d1.message.sequence_number == seq1
+        assert d1.delivery_count == 2
+        assert d1.lock_token > stale.lock_token
+        assert q.dead_letter(stale.lock_token, "StaleAttempt") is .Err(.UnknownOrStaleToken)
+        assert q.locked_len() == 1
+        assert q.dead_letter_len() == 0
+        assert q.check_invariants()
+
+        // Explicitly dead-letter seq1 while active.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 20 })
+        assert q.dead_letter(d1.lock_token, "ValidationFailed") is .Ok(())
+        assert q.message_state(seq1) is .DeadLettered
+        assert q.message_state(seq2) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        // Repeated dead_letter, complete, and abandon on d1 fail cleanly.
+        assert q.dead_letter(d1.lock_token, "Again") is .Err(.UnknownOrStaleToken)
+        assert q.complete(d1.lock_token) is .Err(.UnknownOrStaleToken)
+        assert q.abandon(d1.lock_token) is .Err(.UnknownOrStaleToken)
+
+        // Deliver and dead-letter seq2; verify DLQ preserves FIFO order.
+        let .Some(d2) = q.receive_peek_lock() else { assert false; return }
+        assert d2.message.sequence_number == seq2
+        assert q.dead_letter(d1.lock_token, "StaleAgain") is .Err(.UnknownOrStaleToken)
+        assert q.dead_letter(d2.lock_token, "SchemaError") is .Ok(())
+        assert q.is_empty()
+        assert q.dead_letter_len() == 2
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        let .Some(first_dlq) = q.receive_dead_letter() else { assert false; return }
+        assert first_dlq.message.sequence_number == seq1
+        assert first_dlq.message.enqueued_at_ns == 0
+        assert first_dlq.message.body == binary
+        assert first_dlq.message.message_id is .Some("bad-payload")
+        assert first_dlq.delivery_count == 2
+        assert first_dlq.reason == "ValidationFailed"
+        assert first_dlq.dead_lettered_at_ns == 130
+        assert q.message_state(seq1) is .Absent
+        assert q.message_state(seq2) is .DeadLettered
+        assert q.check_invariants()
+
+        let .Some(second_dlq) = q.receive_dead_letter() else { assert false; return }
+        assert second_dlq.message.sequence_number == seq2
+        assert second_dlq.message.enqueued_at_ns == 10
+        assert second_dlq.message.body[0] == 0x42
+        assert second_dlq.message.message_id is .Some("good-payload")
+        assert second_dlq.delivery_count == 1
+        assert second_dlq.reason == "SchemaError"
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 0
+        assert q.message_state(seq2) is .Absent
+        assert q.check_invariants()
+    }
+}
+
+test "exclusive membership invariant holds across multi-message lifecycle" {
+    provide { std.sys.Clock.Test } {
+        let q = Queue.with_config(100, 2)
+        let s1 = q.enqueue([1u8])
+        let s2 = q.enqueue([2u8])
+        let s3 = q.enqueue([3u8])
+        assert q.message_state(s1) is .Active
+        assert q.message_state(s2) is .Active
+        assert q.message_state(s3) is .Active
+        assert q.message_state(999) is .Absent
+        assert q.active_len() == 3
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 3
+        assert q.check_invariants()
+
+        // Lock s1 and s2; s3 remains active.
+        let .Some(l1) = q.receive_peek_lock() else { assert false; return }
+        let .Some(l2) = q.receive_peek_lock() else { assert false; return }
+        assert q.message_state(s1) is .Locked
+        assert q.message_state(s2) is .Locked
+        assert q.message_state(s3) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 2
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 3
+        assert q.check_invariants()
+
+        // Complete s1; abandon s2 (returns active with delivery_count == 1).
+        assert q.complete(l1.lock_token) is .Ok(())
+        assert q.abandon(l2.lock_token) is .Ok(())
+        assert q.message_state(s1) is .Absent
+        assert q.message_state(s2) is .Active
+        assert q.message_state(s3) is .Active
+        assert q.active_len() == 2
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        // Lock s2 (attempt 2, final) and s3 (attempt 1).
+        let .Some(l2_final) = q.receive_peek_lock() else { assert false; return }
+        let .Some(l3) = q.receive_peek_lock() else { assert false; return }
+        assert l2_final.message.sequence_number == s2
+        assert l2_final.delivery_count == 2
+        assert l3.message.sequence_number == s3
+        assert l3.delivery_count == 1
+        assert q.message_state(s2) is .Locked
+        assert q.message_state(s3) is .Locked
+        assert q.check_invariants()
+
+        // Advance to expiry: s2 becomes DeadLettered (exhausted), s3 becomes Active.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 })
+        assert q.message_state(s1) is .Absent
+        assert q.message_state(s2) is .DeadLettered
+        assert q.message_state(s3) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        // Materialize reclaim explicitly and confirm counts/states stay identical.
+        q.reclaim()
+        assert q.message_state(s1) is .Absent
+        assert q.message_state(s2) is .DeadLettered
+        assert q.message_state(s3) is .Active
+        assert q.active_len() == 1
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 1
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        // Lock s3 and explicitly dead-letter it.
+        let .Some(l3_final) = q.receive_peek_lock() else { assert false; return }
+        assert l3_final.message.sequence_number == s3
+        assert q.dead_letter(l3_final.lock_token, "OperatorDeadLetter") is .Ok(())
+        assert q.message_state(s1) is .Absent
+        assert q.message_state(s2) is .DeadLettered
+        assert q.message_state(s3) is .DeadLettered
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 2
+        assert q.total_len() == 2
+        assert q.check_invariants()
+
+        // Drain DLQ completely.
+        assert q.receive_dead_letter().is_some()
+        assert q.message_state(s2) is .Absent
+        assert q.message_state(s3) is .DeadLettered
+        assert q.check_invariants()
+        assert q.receive_dead_letter().is_some()
+        assert q.message_state(s3) is .Absent
+        assert q.active_len() == 0
+        assert q.locked_len() == 0
+        assert q.dead_letter_len() == 0
+        assert q.total_len() == 0
+        assert q.is_empty()
+        assert q.check_invariants()
     }
 }
