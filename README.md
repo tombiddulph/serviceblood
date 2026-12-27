@@ -87,3 +87,7 @@ exports a reusable library and test helpers alongside its executable, so that
 executable-reachability rule flags library APIs and test helpers as unused.
 
 Protocol references: [OASIS AMQP 1.0](https://www.oasis-open.org/standard/amqp/) and [Microsoft's Service Bus AMQP guide](https://learn.microsoft.com/azure/service-bus-messaging/service-bus-amqp-protocol-guide).
+
+## License
+
+Licensed under the [MIT License](LICENSE).

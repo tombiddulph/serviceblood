@@ -45,10 +45,10 @@ echo "$ready"
 kill "$pid"
 wait "$pid" 2>/dev/null || true
 pid=""
-cp README.md "$work/README.md"
+cp README.md LICENSE "$work/"
 mkdir -p dist
 archive="serviceblood-$version-$target.tar.gz"
-tar -czf "dist/$archive" -C "$work" serviceblood README.md
+tar -czf "dist/$archive" -C "$work" serviceblood README.md LICENSE
 (
   cd dist
   if command -v sha256sum >/dev/null 2>&1; then
