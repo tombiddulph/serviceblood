@@ -29,6 +29,13 @@ pub enum EntityTarget {
     SubscriptionDlq { topic: str, subscription: str },
 }
 
+/// Compact numeric handle produced by `EntityRegistry.resolve_handle` for fast-path operations.
+@derive(Copy, Eq, Show)
+pub enum ResolvedEntity {
+    Queue { id: u64, is_dlq: bool },
+    Topic { id: u64 },
+}
+
 /// Read-only configuration metadata exposed for queues and subscriptions.
 @derive(Eq)
 pub struct EntityInfo {
@@ -95,6 +102,7 @@ struct CompiledRule {
 struct ManagedEntity {
     id: u64,
     path: str,
+    is_subscription: bool,
     main: servicebus_blood.Queue,
     dlq: servicebus_blood.Queue,
     main_hops: Map<u64, u64>,
@@ -139,6 +147,7 @@ struct TopicEntry {
 }
 
 struct ForwardJob {
+    handle: Option<ResolvedEntity>,
     target_path: str,
     body: Vec<u8>,
     message_id: Option<str>,
@@ -172,11 +181,14 @@ pub struct EntityRegistry {
     priv next_entity_id: u64,
     priv entities: Map<u64, ManagedEntity>,
     priv entity_order: Vec<u64>,
+    priv dlq_forward_entity_ids: Vec<u64>,
     priv queue_names: Vec<str>,
     priv queue_index: Map<str, u64>,
     priv topic_names: Vec<str>,
     priv topic_index: Map<str, u64>,
+    priv topic_order: Vec<u64>,
     priv topics: Map<u64, TopicEntry>,
+    priv scheduled_topic_count: u64,
 }
 
 // ============================================================================
@@ -567,6 +579,7 @@ fn compile_rule(
 priv fn new_managed_entity(
     id: u64,
     path: str,
+    is_subscription: bool,
     lock_duration_ns: u64,
     max_delivery_count: u64,
     default_message_ttl_ns: u64,
@@ -596,6 +609,7 @@ priv fn new_managed_entity(
     ManagedEntity {
         id,
         path: path.clone(),
+        is_subscription,
         main: servicebus_blood.Queue.with_options(main_opts),
         dlq: servicebus_blood.Queue.with_options(dlq_opts),
         main_hops: Map.new<u64, u64>(),
@@ -632,20 +646,25 @@ pub fn EntityRegistry.from_config(
         next_entity_id: 1,
         entities: Map.new<u64, ManagedEntity>(),
         entity_order: Vec.new<u64>(),
+        dlq_forward_entity_ids: Vec.new<u64>(),
         queue_names: Vec.new<str>(),
         queue_index: Map.new<str, u64>(),
         topic_names: Vec.new<str>(),
         topic_index: Map.new<str, u64>(),
+        topic_order: Vec.new<u64>(),
         topics: Map.new<u64, TopicEntry>(),
+        scheduled_topic_count: 0,
     }
 
     for qi in 0..ns.queues.len() {
         let qcfg = ns.queues[qi]
         let id = reg.next_entity_id
         reg.next_entity_id = id + 1
+        let has_dlq_forward = qcfg.forward_dead_lettered_messages_to.is_some()
         let entity = new_managed_entity(
             id,
             qcfg.name,
+            false,
             qcfg.lock_duration_ns,
             qcfg.max_delivery_count,
             qcfg.default_message_ttl_ns,
@@ -660,6 +679,9 @@ pub fn EntityRegistry.from_config(
         reg.queue_names.push(qcfg.name.clone())
         reg.queue_index.insert(move key, id)
         reg.entity_order.push(id)
+        if has_dlq_forward {
+            reg.dlq_forward_entity_ids.push(id)
+        }
         reg.entities.insert(id, move entity)
     }
 
@@ -683,9 +705,11 @@ pub fn EntityRegistry.from_config(
             } else {
                 tcfg.default_message_ttl_ns
             }
+            let has_dlq_forward = scfg.forward_dead_lettered_messages_to.is_some()
             let entity = new_managed_entity(
                 sub_id,
                 sub_path,
+                true,
                 scfg.lock_duration_ns,
                 scfg.max_delivery_count,
                 eff_ttl,
@@ -697,6 +721,9 @@ pub fn EntityRegistry.from_config(
                 scfg.forward_dead_lettered_messages_to,
             )
             reg.entity_order.push(sub_id)
+            if has_dlq_forward {
+                reg.dlq_forward_entity_ids.push(sub_id)
+            }
             reg.entities.insert(sub_id, move entity)
 
             let rules = Vec.new<CompiledRule>()
@@ -730,6 +757,7 @@ pub fn EntityRegistry.from_config(
         let topic_key = to_ascii_lower(tcfg.name)
         reg.topic_names.push(tcfg.name.clone())
         reg.topic_index.insert(move topic_key, topic_id)
+        reg.topic_order.push(topic_id)
         reg.topics.insert(topic_id, TopicEntry {
             name: tcfg.name.clone(),
             default_message_ttl_ns: tcfg.default_message_ttl_ns,
@@ -868,62 +896,78 @@ pub fn EntityRegistry.resolve_path(
     .Err(.EntityNotFound { path: path.clone() })
 }
 
-fn EntityRegistry.resolve_entity_id(
+/// Resolves an entity path case-insensitively into a compact numeric handle
+/// using a single normalization pass and a single index lookup per entity kind.
+pub fn EntityRegistry.resolve_handle(
     reg: EntityRegistry,
     path: str,
-) -> Result<(u64, bool, str), RegistryError> {
-    let target = match reg.resolve_path(path) {
-        .Ok(t) => t,
+) -> Result<ResolvedEntity, RegistryError> {
+    let .Some(normalized) = normalize_raw_path(path) else {
+        return .Err(.EntityNotFound { path: path.clone() })
+    }
+    let lower = to_ascii_lower(normalized)
+    let dlq_suffix = "/$$deadletterqueue"
+    let is_dlq = ends_with_str(lower, dlq_suffix)
+    let base_lower = if is_dlq {
+        slice_str(lower, 0, lower.len() - dlq_suffix.len())
+    } else {
+        lower
+    }
+    if base_lower.len() == 0 {
+        return .Err(.EntityNotFound { path: path.clone() })
+    }
+
+    let subs_marker = "/subscriptions/"
+    if find_substr(base_lower, subs_marker) is .Some(pos) {
+        let topic_key = slice_str(base_lower, 0, pos)
+        let sub_key = slice_str(base_lower, pos + subs_marker.len(), base_lower.len())
+        if topic_key.len() == 0 || sub_key.len() == 0 || contains_byte(sub_key, 47u8) {
+            return .Err(.EntityNotFound { path: path.clone() })
+        }
+        let .Some(topic_id) = reg.topic_index.get_cloned(topic_key) else {
+            return .Err(.EntityNotFound { path: path.clone() })
+        }
+        let .Some(topic) = reg.topics.get_view(topic_id) else {
+            return .Err(.EntityNotFound { path: path.clone() })
+        }
+        let .Some(sub_pos) = topic.sub_index.get_cloned(sub_key) else {
+            return .Err(.EntityNotFound { path: path.clone() })
+        }
+        return .Ok(.Queue { id: topic.subscriptions[sub_pos].entity_id, is_dlq })
+    }
+
+    if reg.queue_index.get_cloned(base_lower) is .Some(entity_id) {
+        return .Ok(.Queue { id: entity_id, is_dlq })
+    }
+
+    if !is_dlq {
+        if reg.topic_index.get_cloned(base_lower) is .Some(topic_id) {
+            return .Ok(.Topic { id: topic_id })
+        }
+    }
+
+    .Err(.EntityNotFound { path: path.clone() })
+}
+
+fn EntityRegistry.resolve_queue_id(
+    reg: EntityRegistry,
+    path: str,
+) -> Result<(u64, bool), RegistryError> {
+    let handle = match reg.resolve_handle(path) {
+        .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
-    match target {
-        .Queue(name) => {
-            let key = to_ascii_lower(name)
-            let .Some(id) = reg.queue_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
+    match handle {
+        .Queue { id, is_dlq } => .Ok((id, is_dlq)),
+        .Topic { id } => {
+            let topic_name = match reg.topics.get_view(id) {
+                .Some(t) => t.name.clone(),
+                .None => path.clone(),
             }
-            .Ok((id, false, name))
-        },
-        .QueueDlq(name) => {
-            let key = to_ascii_lower(name)
-            let .Some(id) = reg.queue_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            .Ok((id, true, "$name/$$deadletterqueue"))
-        },
-        .Topic(name) => .Err(.InvalidOperation {
-            path: name,
-            message: "cannot perform receive, peek, or settlement operations directly on a topic",
-        }),
-        .Subscription { topic, subscription } => {
-            let tkey = to_ascii_lower(topic)
-            let skey = to_ascii_lower(subscription)
-            let .Some(tid) = reg.topic_index.get_cloned(tkey) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let .Some(t) = reg.topics.get_view(tid) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let .Some(spos) = t.sub_index.get_cloned(skey) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let sid = t.subscriptions[spos].entity_id
-            .Ok((sid, false, "$topic/Subscriptions/$subscription"))
-        },
-        .SubscriptionDlq { topic, subscription } => {
-            let tkey = to_ascii_lower(topic)
-            let skey = to_ascii_lower(subscription)
-            let .Some(tid) = reg.topic_index.get_cloned(tkey) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let .Some(t) = reg.topics.get_view(tid) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let .Some(spos) = t.sub_index.get_cloned(skey) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            let sid = t.subscriptions[spos].entity_id
-            .Ok((sid, true, "$topic/Subscriptions/$subscription/$$deadletterqueue"))
+            .Err(.InvalidOperation {
+                path: topic_name,
+                message: "cannot perform receive, peek, or settlement operations directly on a topic",
+            })
         },
     }
 }
@@ -933,7 +977,7 @@ pub fn EntityRegistry.requires_session(
     reg: EntityRegistry,
     path: str,
 ) -> Result<bool, RegistryError> {
-    let (entity_id, _, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, _) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -948,7 +992,7 @@ pub fn EntityRegistry.entity_info(
     reg: EntityRegistry,
     path: str,
 ) -> Result<EntityInfo, RegistryError> {
-    let (entity_id, _, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, _) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1032,28 +1076,54 @@ fn TopicEntry.prune_dedup_history(mut topic: TopicEntry, now: u64) {
 fn EntityRegistry.pump_topic_schedules(
     mut reg: EntityRegistry,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
+    if reg.scheduled_topic_count == 0 {
+        return .Ok(())
+    }
     let due_jobs = Vec.new<ForwardJob>()
-    for ti in 0..reg.topic_names.len() {
-        let tkey = to_ascii_lower(reg.topic_names[ti])
-        if reg.topic_index.get_cloned(tkey) is .Some(topic_id) {
-            if reg.topics.remove(topic_id) is .Some(topic) {
-                let topic_name = topic.name.clone()
-                while topic.scheduled.receive() is .Some(msg) {
-                    due_jobs.push(ForwardJob {
-                        target_path: topic_name.clone(),
-                        body: msg.body,
-                        message_id: msg.message_id,
-                        metadata: msg.metadata,
-                        hop: 0,
-                    })
-                }
-                reg.topics.insert(topic_id, move topic)
+    for ti in 0..reg.topic_order.len() {
+        let topic_id = reg.topic_order[ti]
+        let has_scheduled = match reg.topics.get_view(topic_id) {
+            .Some(topic) => topic.scheduled.len() > 0,
+            .None => false,
+        }
+        if !has_scheduled {
+            continue
+        }
+        if reg.topics.remove(topic_id) is .Some(topic) {
+            let before = topic.scheduled.len()
+            let topic_name = topic.name.clone()
+            while topic.scheduled.receive() is .Some(msg) {
+                due_jobs.push(ForwardJob {
+                    handle: .Some(.Topic { id: topic_id }),
+                    target_path: topic_name.clone(),
+                    body: msg.body,
+                    message_id: msg.message_id,
+                    metadata: msg.metadata,
+                    hop: 0,
+                })
             }
+            let after = topic.scheduled.len()
+            if before > after {
+                let delta = before - after
+                reg.scheduled_topic_count = if reg.scheduled_topic_count >= delta {
+                    reg.scheduled_topic_count - delta
+                } else {
+                    0
+                }
+            }
+            reg.topics.insert(topic_id, move topic)
         }
     }
     for i in 0..due_jobs.len() {
         let job = due_jobs[i]
-        match reg.send_with_hop(job.target_path, job.body, job.message_id, job.metadata, job.hop) {
+        let handle = match job.handle {
+            .Some(h) => h,
+            .None => match reg.resolve_handle(job.target_path) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            },
+        }
+        match reg.send_with_hop_handle(handle, job.target_path, job.body, job.message_id, job.metadata, job.hop) {
             .Ok(_) => {},
             .Err(e) => return .Err(e),
         }
@@ -1067,13 +1137,29 @@ fn EntityRegistry.pump_topic_schedules(
 pub fn EntityRegistry.pump_dead_letter_forwards(
     mut reg: EntityRegistry,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
+    if reg.dlq_forward_entity_ids.is_empty() {
+        return .Ok(())
+    }
     let made_progress = true
     while made_progress {
         made_progress = false
         let pending = Vec.new<DlqForwardItem>()
 
-        for i in 0..reg.entity_order.len() {
-            let eid = reg.entity_order[i]
+        for i in 0..reg.dlq_forward_entity_ids.len() {
+            let eid = reg.dlq_forward_entity_ids[i]
+            let needs_sync = match reg.entities.get_view(eid) {
+                .Some(entity) => {
+                    if entity.main.total_len() == 0 && entity.dlq.is_empty() {
+                        false
+                    } else {
+                        entity.main.dead_letter_len() > 0 || !entity.dlq.is_empty()
+                    }
+                },
+                .None => false,
+            }
+            if !needs_sync {
+                continue
+            }
             if reg.entities.remove(eid) is .Some(entity) {
                 entity.sync_dlq()
                 if entity.forward_dead_lettered_messages_to is .Some(dest) && !entity.dlq.is_empty() {
@@ -1113,33 +1199,58 @@ pub fn EntityRegistry.pump_dead_letter_forwards(
             made_progress = true
             for p in 0..pending.len() {
                 let item = pending[p]
-                let dest_target = reg.resolve_path(item.dest_path)
-                let can_send = match dest_target {
-                    .Ok(.Queue(_)) | .Ok(.Topic(_)) => true,
-                    _ => false,
-                }
-                if !can_send {
-                    if reg.entities.remove(item.source_entity_id) is .Some(src) {
-                        src.enqueue_dlq_direct(
-                            item.body,
-                            item.message_id,
-                            item.metadata,
-                            FORWARD_TARGET_NOT_FOUND_REASON,
-                            MAX_FORWARD_HOPS,
-                        )
-                        reg.entities.insert(item.source_entity_id, move src)
-                    }
-                } else {
-                    match reg.send_with_hop(
-                        item.dest_path,
-                        item.body,
-                        item.message_id,
-                        item.metadata,
-                        item.hop,
-                    ) {
-                        .Ok(_) => {},
-                        .Err(e) => return .Err(e),
-                    }
+                match reg.resolve_handle(item.dest_path) {
+                    .Ok(dest_handle) => {
+                        let can_send = match dest_handle {
+                            .Queue { id, is_dlq } => {
+                                if is_dlq {
+                                    false
+                                } else {
+                                    match reg.entities.get_view(id) {
+                                        .Some(de) => !de.is_subscription,
+                                        .None => false,
+                                    }
+                                }
+                            },
+                            .Topic { .. } => true,
+                        }
+                        if !can_send {
+                            if reg.entities.remove(item.source_entity_id) is .Some(src) {
+                                src.enqueue_dlq_direct(
+                                    item.body,
+                                    item.message_id,
+                                    item.metadata,
+                                    FORWARD_TARGET_NOT_FOUND_REASON,
+                                    MAX_FORWARD_HOPS,
+                                )
+                                reg.entities.insert(item.source_entity_id, move src)
+                            }
+                        } else {
+                            match reg.send_with_hop_handle(
+                                dest_handle,
+                                item.dest_path,
+                                item.body,
+                                item.message_id,
+                                item.metadata,
+                                item.hop,
+                            ) {
+                                .Ok(_) => {},
+                                .Err(e) => return .Err(e),
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        if reg.entities.remove(item.source_entity_id) is .Some(src) {
+                            src.enqueue_dlq_direct(
+                                item.body,
+                                item.message_id,
+                                item.metadata,
+                                FORWARD_TARGET_NOT_FOUND_REASON,
+                                MAX_FORWARD_HOPS,
+                            )
+                            reg.entities.insert(item.source_entity_id, move src)
+                        }
+                    },
                 }
             }
         }
@@ -1151,17 +1262,57 @@ pub fn EntityRegistry.pump_dead_letter_forwards(
 // Send, Fan-out, Rule Evaluation & Auto-Forwarding
 // ============================================================================
 
-fn EntityRegistry.send_with_hop(
+fn EntityRegistry.send_with_hop_handle(
     mut reg: EntityRegistry,
-    path: str,
+    initial_handle: ResolvedEntity,
+    initial_path: str,
     body: [u8],
     message_id: Option<str>,
     metadata: servicebus_blood.MessageMetadata,
     initial_hop: u64,
 ) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
+    // Fast path for direct non-forwarding queue sends (zero worklist allocation, zero extra clones).
+    if initial_handle is .Queue { id, is_dlq } {
+        let .Some(entity) = reg.entities.remove(id) else {
+            let err_path = if initial_path.len() > 0 { initial_path.clone() } else { "#$id" }
+            return .Err(.EntityNotFound { path: err_path })
+        }
+        if is_dlq || entity.is_subscription {
+            let p = entity.path.clone()
+            let err_path = if initial_path.len() > 0 {
+                initial_path.clone()
+            } else if is_dlq {
+                "$p/$$deadletterqueue"
+            } else {
+                p
+            }
+            reg.entities.insert(id, move entity)
+            return .Err(.CannotSendToTarget { path: err_path })
+        }
+        if entity.forward_to.is_none() {
+            let qname = entity.path.clone()
+            let outcome = entity.main.enqueue_message(body, message_id, metadata)
+            let res = match outcome {
+                .Enqueued(seq) => {
+                    if initial_hop > 0 {
+                        entity.main_hops.insert(seq, initial_hop)
+                    }
+                    SendResult.Enqueued { target: qname, sequence_number: seq }
+                },
+                .DuplicateIgnored(seq) => {
+                    SendResult.DuplicateIgnored { target: qname, sequence_number: seq }
+                },
+            }
+            reg.entities.insert(id, move entity)
+            return .Ok(res)
+        }
+        reg.entities.insert(id, move entity)
+    }
+
     let worklist = Vec.new<ForwardJob>()
     worklist.push(ForwardJob {
-        target_path: path.clone(),
+        handle: .Some(initial_handle),
+        target_path: initial_path.clone(),
         body: body.to_vec(),
         message_id: message_id.clone(),
         metadata: clone_metadata(metadata),
@@ -1171,6 +1322,7 @@ fn EntityRegistry.send_with_hop(
     let first_result: Option<SendResult> = .None
     let wi: u64 = 0
     while wi < worklist.len() {
+        let cur_handle_opt = worklist[wi].handle
         let cur_target = worklist[wi].target_path.clone()
         let cur_body = worklist[wi].body.clone()
         let cur_msg_id = worklist[wi].message_id.clone()
@@ -1178,23 +1330,33 @@ fn EntityRegistry.send_with_hop(
         let cur_hop = worklist[wi].hop
         wi = wi + 1
 
-        let target = match reg.resolve_path(cur_target) {
-            .Ok(t) => t,
-            .Err(e) => return .Err(e),
+        let cur_handle = match cur_handle_opt {
+            .Some(h) => h,
+            .None => match reg.resolve_handle(cur_target) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            },
         }
 
-        match target {
-            .QueueDlq(_) | .Subscription { .. } | .SubscriptionDlq { .. } => {
-                return .Err(.CannotSendToTarget { path: cur_target.clone() })
-            },
-            .Queue(qname) => {
-                let key = to_ascii_lower(qname)
-                let .Some(eid) = reg.queue_index.get_cloned(key) else {
-                    return .Err(.EntityNotFound { path: cur_target.clone() })
-                }
+        match cur_handle {
+            .Queue { id: eid, is_dlq } => {
                 let .Some(entity) = reg.entities.remove(eid) else {
-                    return .Err(.EntityNotFound { path: cur_target.clone() })
+                    let err_path = if cur_target.len() > 0 { cur_target.clone() } else { "#$eid" }
+                    return .Err(.EntityNotFound { path: err_path })
                 }
+                if is_dlq || entity.is_subscription {
+                    let p = entity.path.clone()
+                    let err_path = if cur_target.len() > 0 {
+                        cur_target.clone()
+                    } else if is_dlq {
+                        "$p/$$deadletterqueue"
+                    } else {
+                        p
+                    }
+                    reg.entities.insert(eid, move entity)
+                    return .Err(.CannotSendToTarget { path: err_path })
+                }
+                let qname = entity.path.clone()
                 let fwd = entity.forward_to.clone()
                 match fwd {
                     .None => {
@@ -1232,48 +1394,62 @@ fn EntityRegistry.send_with_hop(
                                 })
                             }
                         } else {
-                            let dest_valid = match reg.resolve_path(dest) {
-                                .Ok(.Queue(_)) | .Ok(.Topic(_)) => true,
-                                _ => false,
+                            let dest_handle: Option<ResolvedEntity> = match reg.resolve_handle(dest) {
+                                .Ok(dh) => match dh {
+                                    .Queue { id: did, is_dlq: d_is_dlq } => {
+                                        if d_is_dlq {
+                                            .None
+                                        } else {
+                                            match reg.entities.get_view(did) {
+                                                .Some(de) => if de.is_subscription { .None } else { .Some(dh) },
+                                                .None => .None,
+                                            }
+                                        }
+                                    },
+                                    .Topic { .. } => .Some(dh),
+                                },
+                                .Err(_) => .None,
                             }
-                            if !dest_valid {
-                                entity.enqueue_dlq_direct(
-                                    cur_body,
-                                    cur_msg_id,
-                                    cur_meta,
-                                    FORWARD_TARGET_NOT_FOUND_REASON,
-                                    MAX_FORWARD_HOPS,
-                                )
-                                reg.entities.insert(eid, move entity)
-                                if first_result.is_none() {
-                                    first_result = .Some(.ForwardDeadLettered {
-                                        source: qname.clone(),
-                                        reason: FORWARD_TARGET_NOT_FOUND_REASON,
+                            match dest_handle {
+                                .None => {
+                                    entity.enqueue_dlq_direct(
+                                        cur_body,
+                                        cur_msg_id,
+                                        cur_meta,
+                                        FORWARD_TARGET_NOT_FOUND_REASON,
+                                        MAX_FORWARD_HOPS,
+                                    )
+                                    reg.entities.insert(eid, move entity)
+                                    if first_result.is_none() {
+                                        first_result = .Some(.ForwardDeadLettered {
+                                            source: qname.clone(),
+                                            reason: FORWARD_TARGET_NOT_FOUND_REASON,
+                                        })
+                                    }
+                                },
+                                .Some(dh) => {
+                                    reg.entities.insert(eid, move entity)
+                                    worklist.push(ForwardJob {
+                                        handle: .Some(dh),
+                                        target_path: dest,
+                                        body: cur_body,
+                                        message_id: cur_msg_id,
+                                        metadata: cur_meta,
+                                        hop: cur_hop + 1,
                                     })
-                                }
-                            } else {
-                                reg.entities.insert(eid, move entity)
-                                worklist.push(ForwardJob {
-                                    target_path: dest,
-                                    body: cur_body,
-                                    message_id: cur_msg_id,
-                                    metadata: cur_meta,
-                                    hop: cur_hop + 1,
-                                })
+                                },
                             }
                         }
                     },
                 }
             },
-            .Topic(tname) => {
+            .Topic { id: topic_id } => {
                 let now = std.sys.Clock.now()
-                let tkey = to_ascii_lower(tname)
-                let .Some(topic_id) = reg.topic_index.get_cloned(tkey) else {
-                    return .Err(.EntityNotFound { path: cur_target.clone() })
-                }
                 let .Some(topic) = reg.topics.remove(topic_id) else {
-                    return .Err(.EntityNotFound { path: cur_target.clone() })
+                    let err_path = if cur_target.len() > 0 { cur_target.clone() } else { "#$topic_id" }
+                    return .Err(.EntityNotFound { path: err_path })
                 }
+                let tname = topic.name.clone()
 
                 if topic.requires_duplicate_detection {
                     topic.prune_dedup_history(now)
@@ -1425,29 +1601,45 @@ fn EntityRegistry.send_with_hop(
                                     reg.entities.insert(sub_id, move se)
                                 }
                             } else {
-                                let dest_valid = match reg.resolve_path(dest) {
-                                    .Ok(.Queue(_)) | .Ok(.Topic(_)) => true,
-                                    _ => false,
+                                let dest_handle: Option<ResolvedEntity> = match reg.resolve_handle(dest) {
+                                    .Ok(dh) => match dh {
+                                        .Queue { id: did, is_dlq: d_is_dlq } => {
+                                            if d_is_dlq {
+                                                .None
+                                            } else {
+                                                match reg.entities.get_view(did) {
+                                                    .Some(de) => if de.is_subscription { .None } else { .Some(dh) },
+                                                    .None => .None,
+                                                }
+                                            }
+                                        },
+                                        .Topic { .. } => .Some(dh),
+                                    },
+                                    .Err(_) => .None,
                                 }
-                                if !dest_valid {
-                                    if reg.entities.remove(sub_id) is .Some(se) {
-                                        se.enqueue_dlq_direct(
-                                            del_body,
-                                            del_msg_id,
-                                            del_meta,
-                                            FORWARD_TARGET_NOT_FOUND_REASON,
-                                            MAX_FORWARD_HOPS,
-                                        )
-                                        reg.entities.insert(sub_id, move se)
-                                    }
-                                } else {
-                                    worklist.push(ForwardJob {
-                                        target_path: dest,
-                                        body: del_body,
-                                        message_id: del_msg_id,
-                                        metadata: del_meta,
-                                        hop: cur_hop + 1,
-                                    })
+                                match dest_handle {
+                                    .None => {
+                                        if reg.entities.remove(sub_id) is .Some(se) {
+                                            se.enqueue_dlq_direct(
+                                                del_body,
+                                                del_msg_id,
+                                                del_meta,
+                                                FORWARD_TARGET_NOT_FOUND_REASON,
+                                                MAX_FORWARD_HOPS,
+                                            )
+                                            reg.entities.insert(sub_id, move se)
+                                        }
+                                    },
+                                    .Some(dh) => {
+                                        worklist.push(ForwardJob {
+                                            handle: .Some(dh),
+                                            target_path: dest,
+                                            body: del_body,
+                                            message_id: del_msg_id,
+                                            metadata: del_meta,
+                                            hop: cur_hop + 1,
+                                        })
+                                    },
                                 }
                             }
                         },
@@ -1467,7 +1659,30 @@ fn EntityRegistry.send_with_hop(
 
     match first_result {
         .Some(res) => .Ok(res),
-        .None => .Err(.EntityNotFound { path: path.clone() }),
+        .None => .Err(.EntityNotFound { path: initial_path.clone() }),
+    }
+}
+
+/// Sends a message directly to a pre-resolved `ResolvedEntity` handle without
+/// re-normalizing or re-looking up the entity path.
+pub fn EntityRegistry.send_to_handle(
+    mut reg: EntityRegistry,
+    handle: ResolvedEntity,
+    body: [u8],
+    message_id: Option<str>,
+    metadata: servicebus_blood.MessageMetadata,
+) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
+    match reg.pump_topic_schedules() {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let res = match reg.send_with_hop_handle(handle, "", body, message_id, metadata, 0) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    match reg.pump_dead_letter_forwards() {
+        .Ok(_) => .Ok(res),
+        .Err(e) => .Err(e),
     }
 }
 
@@ -1484,11 +1699,15 @@ pub fn EntityRegistry.send_to_entity(
     message_id: Option<str>,
     metadata: servicebus_blood.MessageMetadata,
 ) -> Result<SendResult, RegistryError> needs { std.sys.Clock } {
+    let handle = match reg.resolve_handle(path) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
     match reg.pump_topic_schedules() {
         .Ok(_) => {},
         .Err(e) => return .Err(e),
     }
-    let res = match reg.send_with_hop(path, body, message_id, metadata, 0) {
+    let res = match reg.send_with_hop_handle(handle, path, body, message_id, metadata, 0) {
         .Ok(r) => r,
         .Err(e) => return .Err(e),
     }
@@ -1507,7 +1726,7 @@ pub fn EntityRegistry.reclaim(
     mut reg: EntityRegistry,
     path: str,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1527,46 +1746,52 @@ pub fn EntityRegistry.reclaim(
     reg.pump_dead_letter_forwards()
 }
 
+/// Receives the next available message under PeekLock by pre-resolved entity ID.
+pub fn EntityRegistry.receive_peek_lock_by_id(
+    mut reg: EntityRegistry,
+    id: u64,
+    is_dlq: bool,
+) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
+    match reg.pump_topic_schedules() {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    match reg.pump_dead_letter_forwards() {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e),
+    }
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
+    }
+    let result = if is_dlq {
+        entity.sync_dlq()
+        entity.dlq.receive_peek_lock()
+    } else {
+        entity.main.receive_peek_lock()
+    }
+    reg.entities.insert(id, move entity)
+    .Ok(move result)
+}
+
 /// Receives the next available message under PeekLock on a queue, subscription,
 /// or dead-letter subqueue (`<queue>/$deadletterqueue`, `<topic>/Subscriptions/<sub>/$deadletterqueue`).
 pub fn EntityRegistry.receive_peek_lock(
     mut reg: EntityRegistry,
     path: str,
 ) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    match reg.pump_topic_schedules() {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
-    match reg.pump_dead_letter_forwards() {
-        .Ok(_) => {},
-        .Err(e) => return .Err(e),
-    }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
-    }
-    let result = if is_dlq {
-        entity.dlq.receive_peek_lock()
-    } else {
-        entity.main.receive_peek_lock()
-    }
-    reg.entities.insert(entity_id, move entity)
-    .Ok(move result)
+    reg.receive_peek_lock_by_id(entity_id, is_dlq)
 }
 
-/// Receives and removes the next available message (ReceiveAndDelete) on a queue,
-/// subscription, or dead-letter subqueue.
-pub fn EntityRegistry.receive_destructive(
+/// Receives and removes the next available message (ReceiveAndDelete) by pre-resolved entity ID.
+pub fn EntityRegistry.receive_destructive_by_id(
     mut reg: EntityRegistry,
-    path: str,
+    id: u64,
+    is_dlq: bool,
 ) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(e),
-    }
     match reg.pump_topic_schedules() {
         .Ok(_) => {},
         .Err(e) => return .Err(e),
@@ -1575,10 +1800,11 @@ pub fn EntityRegistry.receive_destructive(
         .Ok(_) => {},
         .Err(e) => return .Err(e),
     }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
     }
     let result: Option<servicebus_blood.QueuedMessage> = if is_dlq {
+        entity.sync_dlq()
         match entity.dlq.receive() {
             .Some(msg) => {
                 let _ = entity.dlq_hops.remove(msg.sequence_number)
@@ -1595,8 +1821,43 @@ pub fn EntityRegistry.receive_destructive(
             .None => .None,
         }
     }
-    reg.entities.insert(entity_id, move entity)
+    reg.entities.insert(id, move entity)
     .Ok(move result)
+}
+
+/// Receives and removes the next available message (ReceiveAndDelete) on a queue,
+/// subscription, or dead-letter subqueue.
+pub fn EntityRegistry.receive_destructive(
+    mut reg: EntityRegistry,
+    path: str,
+) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    reg.receive_destructive_by_id(entity_id, is_dlq)
+}
+
+/// Completes a PeekLock delivery by pre-resolved entity ID.
+pub fn EntityRegistry.complete_by_id(
+    mut reg: EntityRegistry,
+    id: u64,
+    is_dlq: bool,
+    lock_token: u64,
+) -> Result<(), RegistryError> needs { std.sys.Clock } {
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
+    }
+    let res = if is_dlq {
+        entity.dlq.complete(lock_token)
+    } else {
+        entity.main.complete(lock_token)
+    }
+    reg.entities.insert(id, move entity)
+    match res {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err(.Settlement(e)),
+    }
 }
 
 /// Completes a PeekLock delivery on a queue, subscription, or dead-letter subqueue.
@@ -1605,19 +1866,32 @@ pub fn EntityRegistry.complete(
     path: str,
     lock_token: u64,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
+    reg.complete_by_id(entity_id, is_dlq, lock_token)
+}
+
+/// Abandons a PeekLock delivery by pre-resolved entity ID.
+pub fn EntityRegistry.abandon_by_id(
+    mut reg: EntityRegistry,
+    id: u64,
+    is_dlq: bool,
+    lock_token: u64,
+) -> Result<(), RegistryError> needs { std.sys.Clock } {
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
     }
     let res = if is_dlq {
-        entity.dlq.complete(lock_token)
+        entity.dlq.abandon(lock_token)
     } else {
-        entity.main.complete(lock_token)
+        entity.main.abandon(lock_token)
     }
-    reg.entities.insert(entity_id, move entity)
+    if !is_dlq && (res is .Ok(()) || res is .Err(.LockExpired)) && entity.main.dead_letter_len() > 0 {
+        entity.sync_dlq()
+    }
+    reg.entities.insert(id, move entity)
     let pump_res = reg.pump_dead_letter_forwards()
     match res {
         .Ok(()) => pump_res,
@@ -1634,19 +1908,37 @@ pub fn EntityRegistry.abandon(
     path: str,
     lock_token: u64,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
+    reg.abandon_by_id(entity_id, is_dlq, lock_token)
+}
+
+/// Explicitly dead-letters an active PeekLock delivery by pre-resolved entity ID.
+pub fn EntityRegistry.dead_letter_by_id(
+    mut reg: EntityRegistry,
+    id: u64,
+    is_dlq: bool,
+    lock_token: u64,
+    reason: str,
+) -> Result<(), RegistryError> needs { std.sys.Clock } {
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
     }
-    let res = if is_dlq {
-        entity.dlq.abandon(lock_token)
-    } else {
-        entity.main.abandon(lock_token)
+    if is_dlq {
+        let p = entity.path.clone()
+        reg.entities.insert(id, move entity)
+        return .Err(.InvalidOperation {
+            path: "$p/$$deadletterqueue",
+            message: "cannot dead-letter a message that is already in a dead-letter queue",
+        })
     }
-    reg.entities.insert(entity_id, move entity)
+    let res = entity.main.dead_letter(lock_token, reason)
+    if res is .Ok(()) || (res is .Err(.LockExpired) && entity.main.dead_letter_len() > 0) {
+        entity.sync_dlq()
+    }
+    reg.entities.insert(id, move entity)
     let pump_res = reg.pump_dead_letter_forwards()
     match res {
         .Ok(()) => pump_res,
@@ -1665,7 +1957,7 @@ pub fn EntityRegistry.dead_letter(
     lock_token: u64,
     reason: str,
 ) -> Result<(), RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1675,14 +1967,34 @@ pub fn EntityRegistry.dead_letter(
             message: "cannot dead-letter a message that is already in a dead-letter queue",
         })
     }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
+    reg.dead_letter_by_id(entity_id, false, lock_token, reason)
+}
+
+/// Defers an actively locked message by pre-resolved entity ID.
+pub fn EntityRegistry.defer_message_by_id(
+    mut reg: EntityRegistry,
+    id: u64,
+    is_dlq: bool,
+    lock_token: u64,
+) -> Result<u64, RegistryError> needs { std.sys.Clock } {
+    let .Some(entity) = reg.entities.remove(id) else {
+        return .Err(.EntityNotFound { path: "#$id" })
     }
-    let res = entity.main.dead_letter(lock_token, reason)
-    reg.entities.insert(entity_id, move entity)
-    let pump_res = reg.pump_dead_letter_forwards()
+    let res = if is_dlq {
+        entity.dlq.defer_message(lock_token)
+    } else {
+        entity.main.defer_message(lock_token)
+    }
+    let lock_expired = res is .Err(.LockExpired)
+    if lock_expired && !is_dlq && entity.main.dead_letter_len() > 0 {
+        entity.sync_dlq()
+    }
+    reg.entities.insert(id, move entity)
+    if lock_expired {
+        let _ = reg.pump_dead_letter_forwards()
+    }
     match res {
-        .Ok(()) => pump_res,
+        .Ok(seq) => .Ok(seq),
         .Err(e) => .Err(.Settlement(e)),
     }
 }
@@ -1693,24 +2005,11 @@ pub fn EntityRegistry.defer_message(
     path: str,
     lock_token: u64,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
-    let .Some(entity) = reg.entities.remove(entity_id) else {
-        return .Err(.EntityNotFound { path: path.clone() })
-    }
-    let res = if is_dlq {
-        entity.dlq.defer_message(lock_token)
-    } else {
-        entity.main.defer_message(lock_token)
-    }
-    reg.entities.insert(entity_id, move entity)
-    let _ = reg.pump_dead_letter_forwards()
-    match res {
-        .Ok(seq) => .Ok(seq),
-        .Err(e) => .Err(.Settlement(e)),
-    }
+    reg.defer_message_by_id(entity_id, is_dlq, lock_token)
 }
 
 /// Receives a deferred message by sequence number under PeekLock.
@@ -1719,7 +2018,7 @@ pub fn EntityRegistry.receive_deferred(
     path: str,
     sequence_number: u64,
 ) -> Result<Option<servicebus_blood.LockedDelivery>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1731,6 +2030,7 @@ pub fn EntityRegistry.receive_deferred(
         return .Err(.EntityNotFound { path: path.clone() })
     }
     let res = if is_dlq {
+        entity.sync_dlq()
         entity.dlq.receive_deferred(sequence_number)
     } else {
         entity.main.receive_deferred(sequence_number)
@@ -1745,7 +2045,7 @@ pub fn EntityRegistry.receive_deferred_destructive(
     path: str,
     sequence_number: u64,
 ) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1757,6 +2057,7 @@ pub fn EntityRegistry.receive_deferred_destructive(
         return .Err(.EntityNotFound { path: path.clone() })
     }
     let res: Option<servicebus_blood.QueuedMessage> = if is_dlq {
+        entity.sync_dlq()
         match entity.dlq.receive_deferred_destructive(sequence_number) {
             .Some(msg) => {
                 let _ = entity.dlq_hops.remove(msg.sequence_number)
@@ -1783,7 +2084,7 @@ pub fn EntityRegistry.renew_lock(
     path: str,
     lock_token: u64,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1795,8 +2096,14 @@ pub fn EntityRegistry.renew_lock(
     } else {
         entity.main.renew_lock(lock_token)
     }
+    let lock_expired = res is .Err(.LockExpired)
+    if lock_expired && !is_dlq && entity.main.dead_letter_len() > 0 {
+        entity.sync_dlq()
+    }
     reg.entities.insert(entity_id, move entity)
-    let _ = reg.pump_dead_letter_forwards()
+    if lock_expired {
+        let _ = reg.pump_dead_letter_forwards()
+    }
     match res {
         .Ok(until) => .Ok(until),
         .Err(e) => .Err(.Settlement(e)),
@@ -1812,35 +2119,33 @@ pub fn EntityRegistry.schedule_message(
     metadata: servicebus_blood.MessageMetadata,
     enqueue_at_ns: u64,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let target = match reg.resolve_path(path) {
-        .Ok(t) => t,
+    let handle = match reg.resolve_handle(path) {
+        .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
-    match target {
-        .QueueDlq(_) | .Subscription { .. } | .SubscriptionDlq { .. } => {
-            .Err(.CannotSendToTarget { path: path.clone() })
-        },
-        .Queue(qname) => {
-            let key = to_ascii_lower(qname)
-            let .Some(eid) = reg.queue_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
+    match handle {
+        .Queue { id: eid, is_dlq } => {
             let .Some(entity) = reg.entities.remove(eid) else {
                 return .Err(.EntityNotFound { path: path.clone() })
+            }
+            if is_dlq || entity.is_subscription {
+                reg.entities.insert(eid, move entity)
+                return .Err(.CannotSendToTarget { path: path.clone() })
             }
             let seq = entity.main.schedule_message(body, message_id, metadata, enqueue_at_ns)
             reg.entities.insert(eid, move entity)
             .Ok(seq)
         },
-        .Topic(tname) => {
-            let key = to_ascii_lower(tname)
-            let .Some(tid) = reg.topic_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
+        .Topic { id: tid } => {
             let .Some(topic) = reg.topics.remove(tid) else {
                 return .Err(.EntityNotFound { path: path.clone() })
             }
+            let before = topic.scheduled.len()
             let seq = topic.scheduled.schedule_message(body, message_id, metadata, enqueue_at_ns)
+            let after = topic.scheduled.len()
+            if after > before {
+                reg.scheduled_topic_count = reg.scheduled_topic_count + (after - before)
+            }
             reg.topics.insert(tid, move topic)
             .Ok(seq)
         },
@@ -1853,38 +2158,41 @@ pub fn EntityRegistry.cancel_scheduled(
     path: str,
     sequence_number: u64,
 ) -> Result<bool, RegistryError> needs { std.sys.Clock } {
-    let target = match reg.resolve_path(path) {
-        .Ok(t) => t,
+    let handle = match reg.resolve_handle(path) {
+        .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
-    match target {
-        .QueueDlq(_) | .Subscription { .. } | .SubscriptionDlq { .. } => {
-            .Err(.InvalidOperation {
-                path: path.clone(),
-                message: "cancel_scheduled is only supported on queues and topics",
-            })
-        },
-        .Queue(qname) => {
-            let key = to_ascii_lower(qname)
-            let .Some(eid) = reg.queue_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
+    match handle {
+        .Queue { id: eid, is_dlq } => {
             let .Some(entity) = reg.entities.remove(eid) else {
                 return .Err(.EntityNotFound { path: path.clone() })
+            }
+            if is_dlq || entity.is_subscription {
+                reg.entities.insert(eid, move entity)
+                return .Err(.InvalidOperation {
+                    path: path.clone(),
+                    message: "cancel_scheduled is only supported on queues and topics",
+                })
             }
             let cancelled = entity.main.cancel_scheduled(sequence_number)
             reg.entities.insert(eid, move entity)
             .Ok(cancelled)
         },
-        .Topic(tname) => {
-            let key = to_ascii_lower(tname)
-            let .Some(tid) = reg.topic_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
+        .Topic { id: tid } => {
             let .Some(topic) = reg.topics.remove(tid) else {
                 return .Err(.EntityNotFound { path: path.clone() })
             }
+            let before = topic.scheduled.len()
             let cancelled = topic.scheduled.cancel_scheduled(sequence_number)
+            let after = topic.scheduled.len()
+            if before > after {
+                let delta = before - after
+                reg.scheduled_topic_count = if reg.scheduled_topic_count >= delta {
+                    reg.scheduled_topic_count - delta
+                } else {
+                    0
+                }
+            }
             reg.topics.insert(tid, move topic)
             .Ok(cancelled)
         },
@@ -1896,7 +2204,7 @@ pub fn EntityRegistry.peek(
     reg: EntityRegistry,
     path: str,
 ) -> Result<Option<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1918,7 +2226,7 @@ pub fn EntityRegistry.peek_from(
     from_sequence_number: u64,
     max_count: u64,
 ) -> Result<Vec<servicebus_blood.QueuedMessage>, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1938,7 +2246,7 @@ pub fn EntityRegistry.active_len(
     reg: EntityRegistry,
     path: str,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1958,7 +2266,7 @@ pub fn EntityRegistry.locked_len(
     reg: EntityRegistry,
     path: str,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1978,7 +2286,7 @@ pub fn EntityRegistry.deferred_len(
     reg: EntityRegistry,
     path: str,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, is_dlq, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, is_dlq) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -1998,32 +2306,27 @@ pub fn EntityRegistry.scheduled_len(
     reg: EntityRegistry,
     path: str,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let target = match reg.resolve_path(path) {
-        .Ok(t) => t,
+    let handle = match reg.resolve_handle(path) {
+        .Ok(h) => h,
         .Err(e) => return .Err(e),
     }
-    match target {
-        .Topic(tname) => {
-            let key = to_ascii_lower(tname)
-            let .Some(tid) = reg.topic_index.get_cloned(key) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
+    match handle {
+        .Topic { id: tid } => {
             let .Some(topic) = reg.topics.get_view(tid) else {
                 return .Err(.EntityNotFound { path: path.clone() })
             }
             .Ok(topic.scheduled.scheduled_len())
         },
-        .Queue(_) | .Subscription { .. } => {
-            let (entity_id, _, _) = match reg.resolve_entity_id(path) {
-                .Ok(v) => v,
-                .Err(e) => return .Err(e),
+        .Queue { id: entity_id, is_dlq } => {
+            if is_dlq {
+                .Ok(0)
+            } else {
+                let .Some(entity) = reg.entities.get_view(entity_id) else {
+                    return .Err(.EntityNotFound { path: path.clone() })
+                }
+                .Ok(entity.main.scheduled_len())
             }
-            let .Some(entity) = reg.entities.get_view(entity_id) else {
-                return .Err(.EntityNotFound { path: path.clone() })
-            }
-            .Ok(entity.main.scheduled_len())
         },
-        .QueueDlq(_) | .SubscriptionDlq { .. } => .Ok(0),
     }
 }
 
@@ -2032,7 +2335,7 @@ pub fn EntityRegistry.dead_letter_len(
     reg: EntityRegistry,
     path: str,
 ) -> Result<u64, RegistryError> needs { std.sys.Clock } {
-    let (entity_id, _, _) = match reg.resolve_entity_id(path) {
+    let (entity_id, _) = match reg.resolve_queue_id(path) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
     }
@@ -2610,5 +2913,196 @@ test "defer, receive_deferred, renew_lock, schedule, cancel, and peek_from work 
         assert expect_u64(reg.scheduled_len("q"), 1)
         assert expect_bool(reg.cancel_scheduled("q", sched_seq), true)
         assert expect_u64(reg.scheduled_len("q"), 0)
+    }
+}
+
+test "resolve_handle and *_by_id fast paths match path-based APIs across queues, topics, subscriptions, DLQs, and forwarding" {
+    provide { std.sys.Clock.Test } {
+        let json = r#"{
+          "UserConfig": {
+            "Namespaces": [
+              {
+                "Name": "sbemulatorns",
+                "Queues": [
+                  { "Name": "orders", "Properties": { "LockDuration": "PT5S", "MaxDeliveryCount": 2 } },
+                  { "Name": "fwd-src", "Properties": { "ForwardTo": "fwd-dst" } },
+                  { "Name": "fwd-dst" },
+                  { "Name": "dlq-fwd-src", "Properties": { "LockDuration": "PT5S", "MaxDeliveryCount": 1, "ForwardDeadLetteredMessagesTo": "dlq-fwd-dst" } },
+                  { "Name": "dlq-fwd-dst" }
+                ],
+                "Topics": [
+                  {
+                    "Name": "events",
+                    "Subscriptions": [
+                      { "Name": "sub-all", "Properties": { "LockDuration": "PT5S", "MaxDeliveryCount": 2 } }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        }"#
+        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
+
+        let .Ok(orders_h) = reg.resolve_handle("/ORDERS") else { assert false; return }
+        let .Ok(orders_dlq_h) = reg.resolve_handle("orders/$$DeadLetterQueue") else { assert false; return }
+        let .Ok(fwd_src_h) = reg.resolve_handle("fwd-src") else { assert false; return }
+        let .Ok(fwd_dst_h) = reg.resolve_handle("fwd-dst") else { assert false; return }
+        let .Ok(dlq_fwd_src_h) = reg.resolve_handle("dlq-fwd-src") else { assert false; return }
+        let .Ok(dlq_fwd_dst_h) = reg.resolve_handle("dlq-fwd-dst") else { assert false; return }
+        let .Ok(topic_h) = reg.resolve_handle("EVENTS") else { assert false; return }
+        let .Ok(sub_h) = reg.resolve_handle("events/subscriptions/SUB-ALL") else { assert false; return }
+        let .Ok(sub_dlq_h) = reg.resolve_handle("events/Subscriptions/sub-all/$$deadletterqueue") else { assert false; return }
+
+        let .Queue { id: orders_id, is_dlq: orders_is_dlq } = orders_h else { assert false; return }
+        assert !orders_is_dlq
+        let .Queue { id: orders_dlq_id, is_dlq: orders_dlq_flag } = orders_dlq_h else { assert false; return }
+        assert orders_dlq_id == orders_id && orders_dlq_flag
+        let .Queue { id: fwd_dst_id, is_dlq: _ } = fwd_dst_h else { assert false; return }
+        let .Queue { id: dlq_fwd_src_id, is_dlq: _ } = dlq_fwd_src_h else { assert false; return }
+        let .Queue { id: dlq_fwd_dst_id, is_dlq: _ } = dlq_fwd_dst_h else { assert false; return }
+        let .Queue { id: sub_id, is_dlq: sub_is_dlq } = sub_h else { assert false; return }
+        assert !sub_is_dlq
+        let .Queue { id: sub_dlq_id, is_dlq: sub_dlq_flag } = sub_dlq_h else { assert false; return }
+        assert sub_dlq_id == sub_id && sub_dlq_flag
+
+        // Invalid / rejected handle targets match path-based API errors
+        assert reg.resolve_handle("missing") is .Err(.EntityNotFound { .. })
+        assert reg.send_to_handle(orders_dlq_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+            is .Err(.CannotSendToTarget { .. })
+        assert reg.send_to_handle(sub_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+            is .Err(.CannotSendToTarget { .. })
+        assert reg.send_to_handle(sub_dlq_h, [1u8], .None, servicebus_blood.MessageMetadata.empty())
+            is .Err(.CannotSendToTarget { .. })
+
+        // Queue fast path: send, peek-lock, defer, receive_deferred, abandon, complete
+        let .Ok(sr1) = reg.send_to_handle(orders_h, [1u8, 2u8], .Some("o1"), servicebus_blood.MessageMetadata.empty())
+            else { assert false; return }
+        assert sr1 == .Enqueued { target: "orders", sequence_number: 1 }
+
+        let .Ok(.Some(d1)) = reg.receive_peek_lock_by_id(orders_id, false) else { assert false; return }
+        assert d1.message.body == [1u8, 2u8]
+        let .Ok(def_seq) = reg.defer_message_by_id(orders_id, false, d1.lock_token) else { assert false; return }
+        assert def_seq == 1
+        assert expect_u64(reg.deferred_len("orders"), 1)
+        let .Ok(.Some(d1_def)) = reg.receive_deferred("orders", def_seq) else { assert false; return }
+        assert reg.abandon_by_id(orders_id, false, d1_def.lock_token) is .Ok(())
+        assert expect_u64(reg.dead_letter_len("orders"), 1)
+
+        // DLQ fast path: reject nested dead-letter, receive_peek_lock_by_id, abandon, complete
+        let .Ok(.Some(odlq1)) = reg.receive_peek_lock_by_id(orders_dlq_id, true) else { assert false; return }
+        assert reg.dead_letter_by_id(orders_dlq_id, true, odlq1.lock_token, "nested")
+            is .Err(.InvalidOperation { .. })
+        assert reg.abandon_by_id(orders_dlq_id, true, odlq1.lock_token) is .Ok(())
+        let .Ok(.Some(odlq2)) = reg.receive_peek_lock_by_id(orders_dlq_id, true) else { assert false; return }
+        assert reg.complete_by_id(orders_dlq_id, true, odlq2.lock_token) is .Ok(())
+        assert expect_u64(reg.dead_letter_len("orders"), 0)
+
+        // ForwardTo via send_to_handle
+        let .Ok(fr) = reg.send_to_handle(fwd_src_h, [9u8], .Some("f1"), servicebus_blood.MessageMetadata.empty())
+            else { assert false; return }
+        assert fr == .Enqueued { target: "fwd-dst", sequence_number: 1 }
+        let .Ok(.Some(fm)) = reg.receive_destructive_by_id(fwd_dst_id, false) else { assert false; return }
+        assert fm.body == [9u8]
+
+        // DLQ forwarding via dead_letter_by_id
+        let .Ok(_) = reg.send_to_handle(dlq_fwd_src_h, [5u8], .Some("df1"), servicebus_blood.MessageMetadata.empty())
+            else { assert false; return }
+        let .Ok(.Some(dfd)) = reg.receive_peek_lock_by_id(dlq_fwd_src_id, false) else { assert false; return }
+        assert reg.dead_letter_by_id(dlq_fwd_src_id, false, dfd.lock_token, "Boom") is .Ok(())
+        assert expect_u64(reg.dead_letter_len("dlq-fwd-src"), 0)
+        let .Ok(.Some(dfm)) = reg.receive_destructive_by_id(dlq_fwd_dst_id, false) else { assert false; return }
+        assert dfm.body == [5u8]
+        assert find_prop_str(dfm.metadata.application_properties, DEAD_LETTER_REASON_PROP) == .Some("Boom")
+
+        // Topic fan-out via send_to_handle + subscription & subscription DLQ by ID
+        let .Ok(tr) = reg.send_to_handle(topic_h, [42u8], .Some("t1"), servicebus_blood.MessageMetadata.empty())
+            else { assert false; return }
+        assert tr == .TopicPublished { topic: "events", sequence_number: 1, matched_subscriptions: 1 }
+        let .Ok(.Some(sd)) = reg.receive_peek_lock_by_id(sub_id, false) else { assert false; return }
+        assert reg.dead_letter_by_id(sub_id, false, sd.lock_token, "BadSub") is .Ok(())
+        let .Ok(.Some(sdm)) = reg.receive_destructive_by_id(sub_dlq_id, true) else { assert false; return }
+        assert sdm.body == [42u8]
+        assert find_prop_str(sdm.metadata.application_properties, DEAD_LETTER_REASON_PROP) == .Some("BadSub")
+
+        // Topic scheduling increments/decrements scheduled_topic_count accurately
+        let .Ok(tsched_cancel) = reg.schedule_message(
+            "events",
+            [7u8],
+            .Some("ts-cancel"),
+            servicebus_blood.MessageMetadata.empty(),
+            5_000_000_000,
+        ) else { assert false; return }
+        assert expect_bool(reg.cancel_scheduled("events", tsched_cancel), true)
+        assert reg.scheduled_topic_count == 0
+
+        let .Ok(_) = reg.schedule_message(
+            "events",
+            [8u8],
+            .Some("ts-due"),
+            servicebus_blood.MessageMetadata.empty(),
+            1_000_000_000,
+        ) else { assert false; return }
+        assert reg.scheduled_topic_count == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000 })
+        let .Ok(.Some(tsm)) = reg.receive_destructive_by_id(sub_id, false) else { assert false; return }
+        assert tsm.body == [8u8]
+        assert reg.scheduled_topic_count == 0
+    }
+}
+
+test "5000 orders send/receive/complete on 12-entity parity-like registry with DLQ forwarding and topic" {
+    provide { std.sys.Clock.Test } {
+        let json = r#"{
+          "UserConfig": {
+            "Namespaces": [{
+              "Name": "sbemulatorns",
+              "Queues": [
+                {"Name":"orders","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"ttl-drop","Properties":{"DefaultMessageTimeToLive":"PT2S","DeadLetteringOnMessageExpiration":false,"LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"ttl-dlq","Properties":{"DefaultMessageTimeToLive":"PT2S","DeadLetteringOnMessageExpiration":true,"LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"dedup-q","Properties":{"RequiresDuplicateDetection":true,"DuplicateDetectionHistoryTimeWindow":"PT10S","LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"forward-src","Properties":{"ForwardTo":"forward-dst","LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"forward-dst","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"forward-dlq-src","Properties":{"ForwardDeadLetteredMessagesTo":"forward-dlq-dst","LockDuration":"PT5S","MaxDeliveryCount":1}},
+                {"Name":"forward-dlq-dst","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}},
+                {"Name":"session-q","Properties":{"RequiresSession":true,"LockDuration":"PT5S","MaxDeliveryCount":3}}
+              ],
+              "Topics": [{"Name":"events","Subscriptions":[
+                {"Name":"sub-all"},
+                {"Name":"sub-corr","Rules":[{"Name":"corr","Properties":{"FilterType":"Correlation","CorrelationFilter":{"ContentType":"application/json","Label":"order-created","Properties":{"region":"west"}}}}]},
+                {"Name":"sub-sql","Rules":[{"Name":"sql","Properties":{"FilterType":"Sql","SqlFilter":{"SqlExpression":"priority >= 2 AND region IN ('west', 'east')"},"Action":{"SqlExpression":"SET routed = 'sql'"}}}]}
+              ]}]
+            }]
+          }
+        }"#
+        let .Ok(cfg) = servicebus_blood.config.parse_config(json) else { assert false; return }
+        let .Ok(reg) = EntityRegistry.from_config(cfg) else { assert false; return }
+
+        assert reg.dlq_forward_entity_ids.len() == 1
+        assert reg.scheduled_topic_count == 0
+
+        let .Ok(orders_h) = reg.resolve_handle("orders") else { assert false; return }
+        let .Queue { id: orders_id, is_dlq: false } = orders_h else { assert false; return }
+
+        let payload = [1u8, 2u8, 3u8, 4u8]
+        let empty_meta = servicebus_blood.MessageMetadata.empty()
+        let count: u64 = 5_000
+        let i: u64 = 0
+        while i < count {
+            let .Ok(sr) = reg.send_to_handle(orders_h, payload, .None, empty_meta)
+                else { assert false; return }
+            assert sr == .Enqueued { target: "orders", sequence_number: i + 1 }
+            let .Ok(.Some(del)) = reg.receive_peek_lock_by_id(orders_id, false)
+                else { assert false; return }
+            assert reg.complete_by_id(orders_id, false, del.lock_token) is .Ok(())
+            i = i + 1
+        }
+
+        assert expect_u64(reg.active_len("orders"), 0)
+        assert expect_u64(reg.locked_len("orders"), 0)
+        assert expect_u64(reg.dead_letter_len("forward-dlq-src"), 0)
+        assert expect_u64(reg.active_len("forward-dlq-dst"), 0)
     }
 }
