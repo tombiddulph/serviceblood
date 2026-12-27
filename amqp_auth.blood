@@ -1406,6 +1406,8 @@ pub struct HandshakeConfig {
     pub connection: servicebus_blood.amqp_transport.ConnectionConfig,
     pub queues: Vec<str>,
     pub max_links: u32 = 64,
+    /// Delegate queue links to a separate link engine.
+    pub queue_passthrough: bool = false,
 }
 
 /// Active link tracked within a session during handshake and CBS exchange.
@@ -1452,6 +1454,7 @@ pub struct HandshakeState {
     pub next_delivery_id: u32,
     pub cbs_reply_channel: Option<u16>,
     pub cbs_reply_handle: Option<u32>,
+    pub cbs_reply_remote_handle: Option<u32>,
     pub pending_cbs_responses: Vec<Vec<u8>>,
     pub authorizations: Vec<CbsAuthorization>,
     pub diagnostics: Vec<DiagnosticEvent>,
@@ -1459,6 +1462,22 @@ pub struct HandshakeState {
 
 fn link_key(channel: u16, remote_handle: u32) -> u64 {
     (channel.to_u64() << 32) | remote_handle.to_u64()
+}
+
+/// Drop CBS links belonging to an ended session before its channel is reused.
+pub fn HandshakeState.release_channel(mut state: HandshakeState, channel: u16) {
+    let keys = state.links.keys()
+    for key in keys {
+        if (key >> 32).to_u16() == channel {
+            let _ = state.links.remove(key)
+        }
+    }
+    if state.cbs_reply_channel == .Some(channel) {
+        state.cbs_reply_channel = .None
+        state.cbs_reply_handle = .None
+        state.cbs_reply_remote_handle = .None
+        state.pending_cbs_responses.clear()
+    }
 }
 
 pub fn HandshakeState.new(config: HandshakeConfig) -> HandshakeState fails { AuthError } {
@@ -1477,6 +1496,7 @@ pub fn HandshakeState.new(config: HandshakeConfig) -> HandshakeState fails { Aut
         next_delivery_id: 0,
         cbs_reply_channel: .None,
         cbs_reply_handle: .None,
+        cbs_reply_remote_handle: .None,
         pending_cbs_responses: Vec.new<Vec<u8>>(),
         authorizations: Vec.new<CbsAuthorization>(),
         diagnostics: Vec.new<DiagnosticEvent>(),
@@ -1562,6 +1582,38 @@ fn HandshakeState.build_cbs_transfer_bytes(
     encode_link_frame(channel, encode_transfer(xfer), payload)?
 }
 
+// Send queued CBS replies only when the peer has granted link credit.
+fn HandshakeState.pump_cbs_responses(mut state: HandshakeState) -> Vec<u8> fails { AuthError } {
+    let out = std.bytes.Bytes.new()
+    let remaining = Vec.new<Vec<u8>>()
+    let pending = std.mem.take(mut state.pending_cbs_responses)
+    for payload in move pending {
+        let sent = false
+        match (state.cbs_reply_channel, state.cbs_reply_handle, state.cbs_reply_remote_handle) {
+            (.Some(channel), .Some(handle), .Some(remote_handle)) => {
+                let key = link_key(channel, remote_handle)
+                if state.links.remove(key) is .Some(entry) {
+                    if entry.link_credit > 0 {
+                        out.push_bytes(state.build_cbs_transfer_bytes(channel, handle, payload)?)
+                        state.links.insert(key, LinkEntry {
+                            delivery_count: entry.delivery_count + 1,
+                            link_credit: entry.link_credit - 1,
+                            ..entry
+                        })
+                        sent = true
+                    } else {
+                        state.links.insert(key, move entry)
+                    }
+                }
+            },
+            _ => {},
+        }
+        if !sent { remaining.push(move payload) }
+    }
+    state.pending_cbs_responses = move remaining
+    std.bytes.Bytes.into_vec(move out)
+}
+
 fn HandshakeState.handle_attach(
     mut state: HandshakeState,
     channel: u16,
@@ -1570,7 +1622,7 @@ fn HandshakeState.handle_attach(
     if state.next_local_handle >= state.config.max_links {
         fail .LinkLimit
     }
-    let local_handle = state.next_local_handle
+    let local_handle = if state.config.queue_passthrough { attach.handle } else { state.next_local_handle }
     state.next_local_handle = state.next_local_handle + 1
 
     let raw_addr = if attach.role == ROLE_SENDER {
@@ -1664,11 +1716,8 @@ fn HandshakeState.handle_attach(
     if is_cbs_reply {
         state.cbs_reply_channel = .Some(channel)
         state.cbs_reply_handle = .Some(local_handle)
-        let pending = state.pending_cbs_responses.clone()
-        state.pending_cbs_responses = Vec.new<Vec<u8>>()
-        for payload in move pending {
-            out.push_bytes(state.build_cbs_transfer_bytes(channel, local_handle, payload)?)
-        }
+        state.cbs_reply_remote_handle = .Some(attach.handle)
+        out.push_bytes(state.pump_cbs_responses()?)
     }
 
     .Send(std.bytes.Bytes.into_vec(move out))
@@ -1681,6 +1730,37 @@ fn HandshakeState.handle_link_performative(
     value: servicebus_blood.amqp_codec.AmqpValue,
     payload: Vec<u8>,
 ) -> HandshakeAction fails { AuthError } {
+    if state.config.queue_passthrough {
+        let pass = if descriptor == DESC_ATTACH {
+            let attach = decode_attach(value)?
+            let address = if attach.role == ROLE_SENDER {
+                attach.target_address ?? ""
+            } else {
+                attach.source_address ?? ""
+            }
+            resolve_entity(address, state.config.queues) is .Queue(_)
+        } else if descriptor == DESC_FLOW {
+            let flow = decode_flow(value)?
+            match flow.handle {
+                .Some(handle) => !state.links.contains(link_key(channel, handle)),
+                .None => true,
+            }
+        } else if descriptor == DESC_TRANSFER {
+            let transfer = decode_transfer(value)?
+            !state.links.contains(link_key(channel, transfer.handle))
+        } else if descriptor == DESC_DETACH {
+            let detach = decode_detach(value)?
+            !state.links.contains(link_key(channel, detach.handle))
+        } else {
+            true
+        }
+        if pass {
+            return .UnhandledPerformative {
+                channel,
+                performative: .Other { descriptor, value: value.clone(), payload: payload.clone() },
+            }
+        }
+    }
     if descriptor == DESC_ATTACH {
         let attach = decode_attach(value)?
         state.handle_attach(channel, attach)?
@@ -1690,13 +1770,17 @@ fn HandshakeState.handle_link_performative(
             .Some(remote_handle) => {
                 let key = link_key(channel, remote_handle)
                 if state.links.remove(key) is .Some(entry) {
-                    let credit = flow.link_credit ?? entry.link_credit
+                    let peer_limit = (flow.delivery_count ?? 0).to_u64() + (flow.link_credit ?? 0).to_u64()
+                    let current = entry.delivery_count.to_u64()
+                    let available = if peer_limit > current { peer_limit - current } else { 0 }
+                    let credit = if available > std.u32.MAX.to_u64() { std.u32.MAX } else { available.to_u32() }
                     state.links.insert(key, LinkEntry { link_credit: credit, ..entry })
                 }
             },
             .None => {},
         }
-        .None
+        let out = state.pump_cbs_responses()?
+        if out.is_empty() { .None } else { .Send(move out) }
     } else if descriptor == DESC_TRANSFER {
         let xfer = decode_transfer(value)?
         let key = link_key(channel, xfer.handle)
@@ -1738,14 +1822,8 @@ fn HandshakeState.handle_link_performative(
                     .None => {},
                 }
             }
-            match (state.cbs_reply_channel, state.cbs_reply_handle) {
-                (.Some(rch), .Some(rhandle)) => {
-                    out.push_bytes(state.build_cbs_transfer_bytes(rch, rhandle, resp_bytes)?)
-                },
-                _ => {
-                    state.pending_cbs_responses.push(move resp_bytes)
-                },
-            }
+            state.pending_cbs_responses.push(move resp_bytes)
+            out.push_bytes(state.pump_cbs_responses()?)
             if out.is_empty() {
                 .None
             } else {
@@ -1771,6 +1849,7 @@ fn HandshakeState.handle_link_performative(
         if (entry.entity is .Cbs) && entry.server_role == ROLE_SENDER {
             state.cbs_reply_channel = .None
             state.cbs_reply_handle = .None
+            state.cbs_reply_remote_handle = .None
         }
         let cond_opt: Option<str> = match detach.error {
             .Some(err) => .Some(err.condition.clone()),
@@ -2170,6 +2249,73 @@ fn test_check_no_secrets(diags: [DiagnosticEvent], secrets: [str]) {
             assert !line.contains(secret)
         }
     }
+}
+
+test "CBS responses wait for credit and consume it" {
+    let state = HandshakeState.new(test_handshake_config())?
+    let channel: u16 = 2
+    let _ = state.handle_attach(channel, Attach {
+        name: "cbs-receiver",
+        handle: 7,
+        role: ROLE_RECEIVER,
+        source_address: .Some("$$cbs"),
+    })?
+    state.pending_cbs_responses.push([1u8])
+    state.pending_cbs_responses.push([2u8])
+    assert state.pump_cbs_responses()?.is_empty()
+    assert state.pending_cbs_responses.len() == 2
+
+    let .Described(_, flow) = encode_flow(Flow {
+        incoming_window: 100,
+        next_outgoing_id: 1,
+        outgoing_window: 100,
+        handle: .Some(7),
+        delivery_count: .Some(0),
+        link_credit: .Some(1),
+    }) else { assert false; return }
+    let action = state.handle_link_performative(channel, DESC_FLOW, flow, [])?
+    assert action is .Send(_)
+    assert state.pending_cbs_responses.len() == 1
+    assert state.pump_cbs_responses()?.is_empty()
+
+    let .Described(_, next_flow) = encode_flow(Flow {
+        incoming_window: 100,
+        next_outgoing_id: 1,
+        outgoing_window: 100,
+        handle: .Some(7),
+        delivery_count: .Some(1),
+        link_credit: .Some(1),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_FLOW, next_flow, [])? is .Send(_)
+    assert state.pending_cbs_responses.is_empty()
+}
+
+test "queue passthrough keeps CBS and queue links on the same session separate" {
+    let cfg = HandshakeConfig { queue_passthrough: true, ..test_handshake_config() }
+    let state = HandshakeState.new(cfg)?
+    let channel: u16 = 3
+    let .Described(_, cbs) = encode_attach(Attach {
+        name: "cbs",
+        handle: 0,
+        role: ROLE_RECEIVER,
+        source_address: .Some("$$cbs"),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_ATTACH, cbs, [])? is .Send(_)
+    let .Described(_, orders) = encode_attach(Attach {
+        name: "orders",
+        handle: 1,
+        role: ROLE_RECEIVER,
+        source_address: .Some("orders"),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_ATTACH, orders, [])? is .UnhandledPerformative { .. }
+    let .Described(_, flow) = encode_flow(Flow {
+        incoming_window: 100,
+        next_outgoing_id: 0,
+        outgoing_window: 100,
+        handle: .Some(1),
+        link_credit: .Some(1),
+    }) else { assert false; return }
+    assert state.handle_link_performative(channel, DESC_FLOW, flow, [])? is .UnhandledPerformative { .. }
 }
 
 test "SASL frame codec matches OASIS AMQP 1.0 wire bytes" {
@@ -2638,6 +2784,15 @@ test "loopback handshake supports MSSBCBS, CBS put-token, orders links, and unkn
                 assert disp.settled == .Some(true)
                 assert disp.first == 0
 
+                // The response remains queued until the receiving link grants credit.
+                std.sys.Net.send(cli, encode_link_frame(ch, encode_flow(Flow {
+                    incoming_window: 100,
+                    next_outgoing_id: 1,
+                    outgoing_window: 100,
+                    handle: .Some(1),
+                    delivery_count: .Some(0),
+                    link_credit: .Some(1),
+                }), [])?)?
                 let cbs_resp_frame = test_recv_one_frame(cli, mut dec)?
                 let (dx, vx, cbs_resp_payload) = test_decode_amqp_frame(cbs_resp_frame.body, limits)?
                 assert dx == DESC_TRANSFER

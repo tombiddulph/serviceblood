@@ -24,15 +24,17 @@ cd servicebus-blood
 ./scripts/install-blood.sh
 export PATH="$PWD/.blood/toolchain/0.0.25:$PATH"
 blood --version
-blood check
-blood test
+blood pkg fetch
+blood check --frozen
+blood test --frozen
 blood lint
+./scripts/run-dotnet-roundtrip.sh
 ```
 
 The installer also recognizes Linux ARM64, but this project has not yet tested
-that target. The compiler archive includes its standard library store. The
-package currently has no external Blood dependencies. `.blood/` is disposable
-build state and the local compiler installation. CI runs these commands on
+that target. The compiler archive includes its standard library store. `.blood/` is disposable
+build state and the local compiler installation. The pinned `verify` test
+dependency is fetched by `blood pkg fetch`. CI runs these commands on
 GitHub's Linux x64 runner with read-only repository permissions, a SHA-pinned
 checkout action and the checksum-verified compiler. The hosted runner image,
 Clang and lld are not version-pinned, so this is not a bit-reproducible
@@ -53,9 +55,7 @@ CLI verb. The first-party `verify` package, added as a test dependency with
 `verify.spec<M, S, A>(model).explore(.{})`, liveness, conformance,
 linearizability, simulation and property drivers. A temporary three-state
 model was exhaustively explored and a `verify.property(seed: 494, trials:
-200)` tape property passed. This package is **not** yet a dependency of this
-project; when adopted, commit its generated `package.lock` and review its
-dependency pinning.
+200)` tape property passed. The project pins this package as a test dependency.
 
 Exploration is only as complete as the supplied model and bounds. The guide
 distinguishes `.Proved`, `.Bounded`, `.Sampled`, `.Violated` and `.Unknown`:
@@ -84,4 +84,4 @@ sent bytes with `Net.send`, received into `std.bytes.Bytes` with `Net.recv`,
 and closed all descriptors with deferred `Net.close_quiet`. The payload
 round-tripped. The timeout tested was the connect timeout; read/write timeout
 behavior was not verified. Network I/O needs a native test lane, and no AMQP
-or Azure client interoperability has been tested.
+the official client round trip is covered separately by the runner.

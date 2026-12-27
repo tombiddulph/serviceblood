@@ -1,0 +1,179 @@
+namespace servicebus_blood.broker
+
+fn send_all(fd: std.os.Fd, bytes: [u8]) -> () needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(bytes.len())
+    buf.push_bytes(bytes)
+    let off: u64 = 0
+    while off < buf.len() {
+        match try std.sys.Net.send_from(fd, buf, off) {
+            .Ok(n) => { off = off + n },
+            .Err(err) => {
+                if err.kind != .WouldBlock { fail err }
+                if (try std.tasks.sleep(std.time.Duration { ns: 1_000_000 })).is_err() { fail err }
+            },
+        }
+    }
+}
+
+fn serve_connection(
+    move fd: std.os.Fd,
+    server: servicebus_blood.amqp_transport.ServerConfig,
+    link_config: servicebus_blood.amqp_links.LinkBrokerConfig,
+    queue: view std.sync.Mutex<servicebus_blood.Queue>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let links = servicebus_blood.amqp_links.LinkSession.new(link_config)
+    defer {
+        queue.with { mut q => let _ = links.release_all_unsettled(mut q) }
+        std.sys.Net.close_quiet(move fd)
+    }
+    let result: Option<()> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let state = servicebus_blood.amqp_auth.HandshakeState.new(servicebus_blood.amqp_auth.HandshakeConfig {
+            connection: servicebus_blood.amqp_transport.ConnectionConfig {
+                container_id: server.container_id.clone(),
+                max_frame_size: server.max_frame_size,
+                channel_max: server.channel_max,
+            },
+            queues: [link_config.queue_name.clone()],
+            queue_passthrough: true,
+        })?
+        let sasl_header = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
+        let amqp_header = servicebus_blood.amqp_transport.ProtocolHeaderReader.new()
+        let decoder = servicebus_blood.amqp_transport.FrameDecoder.new(server.max_frame_size)?
+        let buf = std.bytes.Bytes.with_capacity(server.recv_chunk_size)
+        let closing = false
+        while !closing {
+            buf.clear()
+            let n = match try std.sys.Net.recv_upto(fd, mut buf, server.recv_chunk_size) {
+                .Ok(n) => n,
+                .Err(err) => {
+                    if err.kind != .WouldBlock { fail err }
+                    let frames = queue.with { mut q => try links.pump_outgoing(mut q) }?
+                    for frame in move frames { send_all(fd, frame)? }
+                    if (try std.tasks.sleep(std.time.Duration { ns: 2_000_000 })).is_err() { break }
+                    continue
+                },
+            }
+            if n == 0 { break }
+            let chunk = buf.view_of()
+            let pos: u64 = 0
+            while pos < chunk.len() && !closing {
+                if state.phase == .AwaitSaslHeader || state.phase == .AwaitAmqpHeader {
+                    let parsed = if state.phase == .AwaitSaslHeader {
+                        sasl_header.feed(chunk[pos..])?
+                    } else {
+                        amqp_header.feed(chunk[pos..])?
+                    }
+                    match parsed {
+                        .None => { pos = chunk.len() },
+                        .Some((header, consumed)) => {
+                            pos = pos + consumed
+                            match state.handle_protocol_header(header)? {
+                                .Send(bytes) => send_all(fd, bytes)?,
+                                .CloseWith(bytes) => { send_all(fd, bytes)?; closing = true },
+                                _ => {},
+                            }
+                        },
+                    }
+                } else {
+                    let frames = decoder.feed(chunk[pos..])?
+                    pos = chunk.len()
+                    for frame in move frames {
+                        let channel = frame.channel
+                        let had_session = state.conn.sessions.contains(channel)
+                        let reply_channel = state.cbs_reply_channel ?? channel
+                        state.next_delivery_id = links.next_outgoing_id(reply_channel)
+                        let action = state.handle_frame(move frame)?
+                        let reply_channel_after = state.cbs_reply_channel ?? reply_channel
+                        links.set_next_outgoing_id(reply_channel_after, state.next_delivery_id)
+                        match action {
+                            .None => {},
+                            .Send(bytes) => {
+                                send_all(fd, bytes)?
+                                decoder.set_max_frame_size(state.conn.negotiated_max_frame_size)?
+                                links.set_max_frame_size(state.conn.negotiated_max_frame_size)
+                                if had_session && !state.conn.sessions.contains(channel) {
+                                    queue.with { mut q => let _ = links.release_channel(channel, mut q) }
+                                    state.release_channel(channel)
+                                }
+                            },
+                            .CloseWith(bytes) => { send_all(fd, bytes)?; closing = true; break },
+                            .UnhandledPerformative { channel, performative } => {
+                                match performative {
+                                    .Other { descriptor, value, payload } => {
+                                        let result = queue.with { mut q =>
+                                            try links.handle_other_performative(channel, descriptor, value, move payload, mut q)
+                                        }?
+                                        if result is .Some(step) {
+                                            for outgoing in move step.frames { send_all(fd, outgoing)? }
+                                            if step.close_after { closing = true; break }
+                                        }
+                                    },
+                                    _ => {},
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = result
+}
+
+fn run_server(
+    move listener: std.os.Fd,
+    server: servicebus_blood.amqp_transport.ServerConfig,
+    link_config: servicebus_blood.amqp_links.LinkBrokerConfig,
+    queue: view std.sync.Mutex<servicebus_blood.Queue>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move listener)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(server.max_connections)
+    defer std.sync.Channel.close_drain(move conn_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    scope {
+        let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..8 {
+            workers.push(fork {
+                while true {
+                    match try conn_ch.recv() {
+                        .Ok(fd) => serve_connection(move fd, server, link_config, queue),
+                        .Err(_) => break,
+                    }
+                }
+            })
+        }
+        while true {
+            match try std.sys.Net.accept(listener) {
+                .Ok(fd) => {
+                    match conn_ch.try_send(move fd) {
+                        .Ok(()) => {},
+                        .Err(.Full { item }) | .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        std.sync.Channel.close(conn_ch)
+        for task in move workers { std.tasks.Task.join_ok(move task) }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow, servicebus_blood.amqp_transport.FrameError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let host = std.sys.Env.var("SB_HOST") ?? "127.0.0.1"
+        if host != "127.0.0.1" && host != "localhost" { fail std.Malformed { at: 0 } }
+        let port = std.num.parse_u64(std.sys.Env.var("SB_PORT") ?? "0")?
+        let seconds = std.num.parse_u64(std.sys.Env.var("SB_LOCK_SECONDS") ?? "5")?
+        if port > 65535 || seconds == 0 || seconds > 86400 { fail std.Malformed { at: 0 } }
+        let queue_name = std.sys.Env.var("SB_QUEUE") ?? "orders"
+        if queue_name.is_empty() { fail std.Malformed { at: 0 } }
+        let config = servicebus_blood.amqp_transport.ServerConfig { host: host.clone(), port: port.to_u16() }
+        let (listener, actual_port) = servicebus_blood.amqp_transport.bind_loopback(config)?
+        errdefer std.sys.Net.close_quiet(move listener)
+        let line = "READY 127.0.0.1:$actual_port\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        let q = std.sync.Mutex.new(servicebus_blood.Queue.with_config(seconds * 1_000_000_000, 10))
+        defer { let _ = std.sync.Mutex.into_inner(move q) }
+        run_server(move listener, config, servicebus_blood.amqp_links.LinkBrokerConfig { queue_name }, q)
+    }
+}
