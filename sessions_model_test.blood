@@ -1,0 +1,872 @@
+namespace servicebus_blood.sessions
+
+// Bounded model checking for exclusive session lock ownership, stale session
+// lock token rejection (renew/release/set_state), and trace replay against
+// SessionQueue under std.sys.Clock.Test.
+
+const MODEL_LOCK_DURATION_TICKS: u8 = 2
+const MODEL_TICK_NS: u64 = 100
+const MODEL_LOCK_DURATION_NS: u64 = 200
+const MODEL_MAX_LEASES: u8 = 3
+
+const RECEIVER_ALICE: u8 = 0
+const RECEIVER_BOB: u8 = 1
+
+const SESSION_1: u8 = 1
+const SESSION_2: u8 = 2
+
+const OWNER_NONE: u8 = 0
+const OWNER_ALICE: u8 = 1
+const OWNER_BOB: u8 = 2
+
+@derive(Copy, Eq, Hash)
+struct ModelSession {
+    /// 0 when unlocked/reclaimed; strictly monotonic token >= 1 while locked or expired-unreclaimed.
+    raw_token: u8,
+    /// OWNER_NONE when not actively locked; OWNER_ALICE or OWNER_BOB while active.
+    owner: u8,
+    /// Remaining ticks until expiry (1..=MODEL_LOCK_DURATION_TICKS when active; 0 otherwise).
+    remaining: u8,
+    /// Encoded session state: 0 = None, otherwise token of writer.
+    state_val: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct ReceiverSlot {
+    /// Most recent lease token acquired by this receiver (0 if none or released).
+    held_token: u8,
+    /// Session ID (SESSION_1 or SESSION_2) for held_token; 0 if none.
+    held_session: u8,
+    /// Earlier superseded, released, or expired lease token used to probe stale-token rejection.
+    stale_token: u8,
+    /// Session ID (SESSION_1 or SESSION_2) for stale_token; 0 if none.
+    stale_session: u8,
+}
+
+@derive(Copy, Eq, Hash)
+struct SessionModelState {
+    s1: ModelSession,
+    s2: ModelSession,
+    alice: ReceiverSlot,
+    bob: ReceiverSlot,
+    next_token: u8,
+    /// Fault latches: always false in the valid model.
+    double_lock: bool,
+    stale_accepted: bool,
+    stale_mutated: bool,
+    non_exclusive_lock: bool,
+}
+
+@derive(Copy, Eq, Hash)
+enum SessionModelAction {
+    AcceptSession(u8, u8),
+    AcceptNext(u8),
+    Renew(u8),
+    RenewStale(u8),
+    Release(u8),
+    ReleaseStale(u8),
+    SetState(u8),
+    SetStateStale(u8),
+    Tick,
+}
+
+@derive(Copy)
+enum SessionStepOutcome {
+    Accepted { session: u8, token: u8 },
+    AcceptErr(SessionError),
+    AcceptNextNone,
+    RenewedOk(u64),
+    ReleasedOk,
+    StateSetOk,
+    OpErr(SessionError),
+    NoToken,
+    Ticked,
+}
+
+@derive(Copy)
+struct SessionModel {}
+
+fn receiver_owner(r: u8) -> u8 {
+    if r == RECEIVER_ALICE { OWNER_ALICE } else { OWNER_BOB }
+}
+
+fn receiver_slot(s: SessionModelState, r: u8) -> ReceiverSlot {
+    if r == RECEIVER_ALICE { s.alice } else { s.bob }
+}
+
+fn with_receiver_slot(s: SessionModelState, r: u8, slot: ReceiverSlot) -> SessionModelState {
+    if r == RECEIVER_ALICE {
+        SessionModelState { alice: slot, ..s }
+    } else {
+        SessionModelState { bob: slot, ..s }
+    }
+}
+
+fn get_session(s: SessionModelState, sid: u8) -> ModelSession {
+    if sid == SESSION_1 { s.s1 } else { s.s2 }
+}
+
+fn with_session(s: SessionModelState, sid: u8, sess: ModelSession) -> SessionModelState {
+    if sid == SESSION_1 {
+        SessionModelState { s1: sess, ..s }
+    } else {
+        SessionModelState { s2: sess, ..s }
+    }
+}
+
+fn session_name(sid: u8) -> str {
+    if sid == SESSION_1 { "s1" } else { "s2" }
+}
+
+fn receiver_label(r: u8) -> str {
+    if r == RECEIVER_ALICE { "Alice" } else { "Bob" }
+}
+
+fn initial_session() -> ModelSession {
+    ModelSession {
+        raw_token: 0,
+        owner: OWNER_NONE,
+        remaining: 0,
+        state_val: 0,
+    }
+}
+
+fn initial_receiver() -> ReceiverSlot {
+    ReceiverSlot {
+        held_token: 0,
+        held_session: 0,
+        stale_token: 0,
+        stale_session: 0,
+    }
+}
+
+fn initial_session_model_state() -> SessionModelState {
+    SessionModelState {
+        s1: initial_session(),
+        s2: initial_session(),
+        alice: initial_receiver(),
+        bob: initial_receiver(),
+        next_token: 1,
+        double_lock: false,
+        stale_accepted: false,
+        stale_mutated: false,
+        non_exclusive_lock: false,
+    }
+}
+
+fn is_session_active(sess: ModelSession) -> bool {
+    sess.raw_token != 0 && sess.remaining > 0
+}
+
+fn is_active_token_for(sess: ModelSession, token: u8) -> bool {
+    token != 0 && is_session_active(sess) && sess.raw_token == token
+}
+
+fn is_active_token(s: SessionModelState, sid: u8, token: u8) -> bool {
+    if sid == SESSION_1 {
+        is_active_token_for(s.s1, token)
+    } else if sid == SESSION_2 {
+        is_active_token_for(s.s2, token)
+    } else {
+        false
+    }
+}
+
+fn has_any_active_lock(s: SessionModelState) -> bool {
+    is_session_active(s.s1) || is_session_active(s.s2)
+}
+
+fn has_any_unlocked_session(s: SessionModelState) -> bool {
+    !is_session_active(s.s1) || !is_session_active(s.s2)
+}
+
+fn session_logical_eq(a: ModelSession, b: ModelSession) -> bool {
+    a.owner == b.owner
+        && a.remaining == b.remaining
+        && a.state_val == b.state_val
+        && (if is_session_active(a) { a.raw_token == b.raw_token } else { true })
+}
+
+fn expire_session(sess: ModelSession) -> ModelSession {
+    if sess.raw_token != 0 && sess.remaining > 0 {
+        let rem = sess.remaining - 1
+        if rem == 0 {
+            // Keep raw_token non-zero until reclaimed, matching SessionEntry.session_lock_token.
+            ModelSession {
+                raw_token: sess.raw_token,
+                owner: OWNER_NONE,
+                remaining: 0,
+                state_val: sess.state_val,
+            }
+        } else {
+            ModelSession { remaining: rem, ..sess }
+        }
+    } else {
+        sess
+    }
+}
+
+fn reclaim_session(sess: ModelSession) -> ModelSession {
+    if sess.remaining == 0 && sess.raw_token != 0 {
+        ModelSession {
+            raw_token: 0,
+            owner: OWNER_NONE,
+            remaining: 0,
+            state_val: sess.state_val,
+        }
+    } else {
+        sess
+    }
+}
+
+fn reclaim_all(s: SessionModelState) -> SessionModelState {
+    SessionModelState {
+        s1: reclaim_session(s.s1),
+        s2: reclaim_session(s.s2),
+        ..s
+    }
+}
+
+fn receiver_claims_active_session(slot: ReceiverSlot, sess: ModelSession, sid: u8) -> bool {
+    (slot.held_token != 0 && slot.held_session == sid && is_active_token_for(sess, slot.held_token))
+        || (slot.stale_token != 0 && slot.stale_session == sid && is_active_token_for(sess, slot.stale_token))
+}
+
+fn check_double_lock(s: SessionModelState) -> bool {
+    let s1_both = receiver_claims_active_session(s.alice, s.s1, SESSION_1)
+        && receiver_claims_active_session(s.bob, s.s1, SESSION_1)
+    let s2_both = receiver_claims_active_session(s.alice, s.s2, SESSION_2)
+        && receiver_claims_active_session(s.bob, s.s2, SESSION_2)
+    let same_active_token = is_session_active(s.s1)
+        && is_session_active(s.s2)
+        && s.s1.raw_token == s.s2.raw_token
+    s1_both || s2_both || same_active_token
+}
+
+fn session_state_valid(sess: ModelSession) -> bool {
+    if sess.remaining > 0 {
+        sess.raw_token != 0
+            && sess.remaining <= MODEL_LOCK_DURATION_TICKS
+            && (sess.owner == OWNER_ALICE || sess.owner == OWNER_BOB)
+    } else {
+        sess.owner == OWNER_NONE
+    }
+}
+
+fn validate_session_op(
+    s: SessionModelState,
+    sid: u8,
+    token: u8,
+) -> (SessionModelState, Option<SessionError>) {
+    let sess = get_session(s, sid)
+    if token == 0 || sess.raw_token == 0 || sess.raw_token != token {
+        (reclaim_all(s), .Some(.InvalidSessionLockToken))
+    } else if sess.remaining == 0 {
+        (with_session(s, sid, reclaim_session(sess)), .Some(.SessionLockExpired))
+    } else {
+        (s, .None)
+    }
+}
+
+fn model_accept_session(s: SessionModelState, r: u8, sid: u8) -> (SessionModelState, SessionStepOutcome) {
+    let reclaimed = with_session(s, sid, reclaim_session(get_session(s, sid)))
+    let sess = get_session(reclaimed, sid)
+    if is_session_active(sess) {
+        return (reclaimed, .AcceptErr(.SessionLocked))
+    }
+
+    let token = reclaimed.next_token
+    let locked = ModelSession {
+        raw_token: token,
+        owner: receiver_owner(r),
+        remaining: MODEL_LOCK_DURATION_TICKS,
+        state_val: sess.state_val,
+    }
+    let prev = receiver_slot(reclaimed, r)
+    let next_slot = ReceiverSlot {
+        held_token: token,
+        held_session: sid,
+        stale_token: if prev.held_token != 0 { prev.held_token } else { prev.stale_token },
+        stale_session: if prev.held_token != 0 { prev.held_session } else { prev.stale_session },
+    }
+    let updated = with_receiver_slot(with_session(reclaimed, sid, locked), r, next_slot)
+    let final_state = SessionModelState {
+        next_token: token + 1,
+        double_lock: updated.double_lock || check_double_lock(updated),
+        non_exclusive_lock: updated.non_exclusive_lock
+            || !session_state_valid(updated.s1)
+            || !session_state_valid(updated.s2),
+        ..updated
+    }
+    (final_state, .Accepted { session: sid, token })
+}
+
+fn model_accept_next(s: SessionModelState, r: u8) -> (SessionModelState, SessionStepOutcome) {
+    let reclaimed = reclaim_all(s)
+    // Both s1 (global seq 1) and s2 (global seq 2) contain an available message,
+    // so accept_next selects the lowest-sequence unlocked session.
+    let target: u8 = if !is_session_active(reclaimed.s1) {
+        SESSION_1
+    } else if !is_session_active(reclaimed.s2) {
+        SESSION_2
+    } else {
+        0
+    }
+    if target == 0 {
+        return (reclaimed, .AcceptNextNone)
+    }
+    model_accept_session(reclaimed, r, target)
+}
+
+fn model_renew(s: SessionModelState, r: u8, use_stale: bool) -> (SessionModelState, SessionStepOutcome) {
+    let slot = receiver_slot(s, r)
+    let token = if use_stale { slot.stale_token } else { slot.held_token }
+    let sid = if use_stale { slot.stale_session } else { slot.held_session }
+    if token == 0 || sid == 0 {
+        return (s, .NoToken)
+    }
+
+    let was_stale = !is_active_token(s, sid, token)
+    let before_s1 = s.s1
+    let before_s2 = s.s2
+
+    let (checked, err_opt) = validate_session_op(s, sid, token)
+    let (next_state, outcome) = match err_opt {
+        .Some(err) => (checked, SessionStepOutcome.OpErr(err)),
+        .None => {
+            let sess = get_session(checked, sid)
+            let renewed = ModelSession { remaining: MODEL_LOCK_DURATION_TICKS, ..sess }
+            (with_session(checked, sid, renewed), SessionStepOutcome.RenewedOk(MODEL_LOCK_DURATION_NS))
+        }
+    }
+
+    let accepted = outcome is .RenewedOk(_)
+    let mutated = !session_logical_eq(before_s1, next_state.s1)
+        || !session_logical_eq(before_s2, next_state.s2)
+    let final_state = SessionModelState {
+        stale_accepted: next_state.stale_accepted || (was_stale && accepted),
+        stale_mutated: next_state.stale_mutated || (was_stale && mutated),
+        double_lock: next_state.double_lock || check_double_lock(next_state),
+        non_exclusive_lock: next_state.non_exclusive_lock
+            || !session_state_valid(next_state.s1)
+            || !session_state_valid(next_state.s2),
+        ..next_state
+    }
+    (final_state, outcome)
+}
+
+fn model_release(s: SessionModelState, r: u8, use_stale: bool) -> (SessionModelState, SessionStepOutcome) {
+    let slot = receiver_slot(s, r)
+    let token = if use_stale { slot.stale_token } else { slot.held_token }
+    let sid = if use_stale { slot.stale_session } else { slot.held_session }
+    if token == 0 || sid == 0 {
+        return (s, .NoToken)
+    }
+
+    let was_stale = !is_active_token(s, sid, token)
+    let before_s1 = s.s1
+    let before_s2 = s.s2
+
+    let (checked, err_opt) = validate_session_op(s, sid, token)
+    let (next_state, outcome) = match err_opt {
+        .Some(err) => (checked, SessionStepOutcome.OpErr(err)),
+        .None => {
+            let sess = get_session(checked, sid)
+            let released = ModelSession {
+                raw_token: 0,
+                owner: OWNER_NONE,
+                remaining: 0,
+                state_val: sess.state_val,
+            }
+            let updated_sess = with_session(checked, sid, released)
+            let next_slot = if use_stale {
+                slot
+            } else {
+                ReceiverSlot {
+                    held_token: 0,
+                    held_session: 0,
+                    stale_token: token,
+                    stale_session: sid,
+                }
+            }
+            (with_receiver_slot(updated_sess, r, next_slot), SessionStepOutcome.ReleasedOk)
+        }
+    }
+
+    let accepted = outcome is .ReleasedOk
+    let mutated = !session_logical_eq(before_s1, next_state.s1)
+        || !session_logical_eq(before_s2, next_state.s2)
+    let final_state = SessionModelState {
+        stale_accepted: next_state.stale_accepted || (was_stale && accepted),
+        stale_mutated: next_state.stale_mutated || (was_stale && mutated),
+        double_lock: next_state.double_lock || check_double_lock(next_state),
+        non_exclusive_lock: next_state.non_exclusive_lock
+            || !session_state_valid(next_state.s1)
+            || !session_state_valid(next_state.s2),
+        ..next_state
+    }
+    (final_state, outcome)
+}
+
+fn model_set_state(s: SessionModelState, r: u8, use_stale: bool) -> (SessionModelState, SessionStepOutcome) {
+    let slot = receiver_slot(s, r)
+    let token = if use_stale { slot.stale_token } else { slot.held_token }
+    let sid = if use_stale { slot.stale_session } else { slot.held_session }
+    if token == 0 || sid == 0 {
+        return (s, .NoToken)
+    }
+
+    let was_stale = !is_active_token(s, sid, token)
+    let before_s1 = s.s1
+    let before_s2 = s.s2
+
+    let (checked, err_opt) = validate_session_op(s, sid, token)
+    let (next_state, outcome) = match err_opt {
+        .Some(err) => (checked, SessionStepOutcome.OpErr(err)),
+        .None => {
+            let sess = get_session(checked, sid)
+            let updated = ModelSession { state_val: token, ..sess }
+            (with_session(checked, sid, updated), SessionStepOutcome.StateSetOk)
+        }
+    }
+
+    let accepted = outcome is .StateSetOk
+    let mutated = !session_logical_eq(before_s1, next_state.s1)
+        || !session_logical_eq(before_s2, next_state.s2)
+    let final_state = SessionModelState {
+        stale_accepted: next_state.stale_accepted || (was_stale && accepted),
+        stale_mutated: next_state.stale_mutated || (was_stale && mutated),
+        double_lock: next_state.double_lock || check_double_lock(next_state),
+        non_exclusive_lock: next_state.non_exclusive_lock
+            || !session_state_valid(next_state.s1)
+            || !session_state_valid(next_state.s2),
+        ..next_state
+    }
+    (final_state, outcome)
+}
+
+fn model_tick(s: SessionModelState) -> (SessionModelState, SessionStepOutcome) {
+    let next = SessionModelState {
+        s1: expire_session(s.s1),
+        s2: expire_session(s.s2),
+        ..s
+    }
+    let checked = SessionModelState {
+        double_lock: next.double_lock || check_double_lock(next),
+        non_exclusive_lock: next.non_exclusive_lock
+            || !session_state_valid(next.s1)
+            || !session_state_valid(next.s2),
+        ..next
+    }
+    (checked, .Ticked)
+}
+
+fn model_step_outcome(s: SessionModelState, a: SessionModelAction) -> (SessionModelState, SessionStepOutcome) {
+    match a {
+        .AcceptSession(r, sid) => model_accept_session(s, r, sid),
+        .AcceptNext(r) => model_accept_next(s, r),
+        .Renew(r) => model_renew(s, r, false),
+        .RenewStale(r) => model_renew(s, r, true),
+        .Release(r) => model_release(s, r, false),
+        .ReleaseStale(r) => model_release(s, r, true),
+        .SetState(r) => model_set_state(s, r, false),
+        .SetStateStale(r) => model_set_state(s, r, true),
+        .Tick => model_tick(s),
+    }
+}
+
+impl verify.Model<SessionModelState, SessionModelAction> for SessionModel {
+    fn init(_m: SessionModel, mut out: Vec<SessionModelState>) {
+        out.push(initial_session_model_state())
+    }
+
+    fn actions(_m: SessionModel, s: SessionModelState, mut out: Vec<SessionModelAction>) {
+        if s.next_token <= MODEL_MAX_LEASES {
+            if s.alice.held_token == 0 {
+                if !is_session_active(s.s1) {
+                    out.push(.AcceptSession(RECEIVER_ALICE, SESSION_1))
+                }
+                if !is_session_active(s.s2) {
+                    out.push(.AcceptSession(RECEIVER_ALICE, SESSION_2))
+                }
+                if has_any_unlocked_session(s) {
+                    out.push(.AcceptNext(RECEIVER_ALICE))
+                }
+            }
+            if s.bob.held_token == 0 {
+                if !is_session_active(s.s1) {
+                    out.push(.AcceptSession(RECEIVER_BOB, SESSION_1))
+                }
+                if !is_session_active(s.s2) {
+                    out.push(.AcceptSession(RECEIVER_BOB, SESSION_2))
+                }
+                if has_any_unlocked_session(s) {
+                    out.push(.AcceptNext(RECEIVER_BOB))
+                }
+            }
+        }
+
+        if s.alice.held_token != 0 {
+            if is_active_token(s, s.alice.held_session, s.alice.held_token) {
+                let sess = get_session(s, s.alice.held_session)
+                if sess.remaining < MODEL_LOCK_DURATION_TICKS {
+                    out.push(.Renew(RECEIVER_ALICE))
+                }
+                if sess.state_val != s.alice.held_token {
+                    out.push(.SetState(RECEIVER_ALICE))
+                }
+                out.push(.Release(RECEIVER_ALICE))
+            } else {
+                // Probe expired held token rejection.
+                out.push(.Renew(RECEIVER_ALICE))
+                out.push(.SetState(RECEIVER_ALICE))
+                out.push(.Release(RECEIVER_ALICE))
+            }
+        }
+        if s.bob.held_token != 0 {
+            if is_active_token(s, s.bob.held_session, s.bob.held_token) {
+                let sess = get_session(s, s.bob.held_session)
+                if sess.remaining < MODEL_LOCK_DURATION_TICKS {
+                    out.push(.Renew(RECEIVER_BOB))
+                }
+                if sess.state_val != s.bob.held_token {
+                    out.push(.SetState(RECEIVER_BOB))
+                }
+                out.push(.Release(RECEIVER_BOB))
+            } else {
+                out.push(.Renew(RECEIVER_BOB))
+                out.push(.SetState(RECEIVER_BOB))
+                out.push(.Release(RECEIVER_BOB))
+            }
+        }
+
+        if s.alice.stale_token != 0 && !is_active_token(s, s.alice.stale_session, s.alice.stale_token) {
+            out.push(.RenewStale(RECEIVER_ALICE))
+            out.push(.ReleaseStale(RECEIVER_ALICE))
+            out.push(.SetStateStale(RECEIVER_ALICE))
+        }
+        if s.bob.stale_token != 0 && !is_active_token(s, s.bob.stale_session, s.bob.stale_token) {
+            out.push(.RenewStale(RECEIVER_BOB))
+            out.push(.ReleaseStale(RECEIVER_BOB))
+            out.push(.SetStateStale(RECEIVER_BOB))
+        }
+
+        if has_any_active_lock(s) {
+            out.push(.Tick)
+        }
+    }
+
+    fn step(_m: SessionModel, s: SessionModelState, a: SessionModelAction) -> Option<SessionModelState> {
+        let (next, _out) = model_step_outcome(s, a)
+        .Some(next)
+    }
+
+    fn check(_m: SessionModel, s: SessionModelState, mut broken: Vec<verify.FailureId>) {
+        if s.double_lock || check_double_lock(s) {
+            broken.push(verify.FailureId.invariant(
+                "exclusive_session_lock_ownership",
+                .Custom("both receivers held an active lock on the same session or duplicate lock token"),
+            ))
+        }
+        if s.stale_accepted {
+            broken.push(verify.FailureId.invariant(
+                "stale_session_token_rejected",
+                .Custom("stale, released, or expired session lock token unexpectedly succeeded"),
+            ))
+        }
+        if s.stale_mutated {
+            broken.push(verify.FailureId.invariant(
+                "stale_session_token_no_mutation",
+                .Custom("stale, released, or expired session lock token mutated session lock or state"),
+            ))
+        }
+        if s.non_exclusive_lock || !session_state_valid(s.s1) || !session_state_valid(s.s2) {
+            broken.push(verify.FailureId.invariant(
+                "valid_session_lock_state",
+                .Custom("session violated exclusive lock ownership state invariants"),
+            ))
+        }
+        if s.next_token > 1 + MODEL_MAX_LEASES {
+            broken.push(verify.FailureId.invariant(
+                "session_token_bound",
+                .Custom("next_token exceeded bounded lease limit"),
+            ))
+        }
+    }
+}
+
+impl verify.Named<SessionModelAction> for SessionModel {
+    fn action_name(_m: SessionModel, a: SessionModelAction) -> str {
+        match a {
+            .AcceptSession(r, sid) => "AcceptSession(${receiver_label(r)}, ${session_name(sid)})",
+            .AcceptNext(r) => "AcceptNext(${receiver_label(r)})",
+            .Renew(r) => "Renew(${receiver_label(r)})",
+            .RenewStale(r) => "RenewStale(${receiver_label(r)})",
+            .Release(r) => "Release(${receiver_label(r)})",
+            .ReleaseStale(r) => "ReleaseStale(${receiver_label(r)})",
+            .SetState(r) => "SetState(${receiver_label(r)})",
+            .SetStateStale(r) => "SetStateStale(${receiver_label(r)})",
+            .Tick => "Tick",
+        }
+    }
+}
+
+fn session_err_eq(a: SessionError, b: SessionError) -> bool {
+    match (a, b) {
+        (.MissingSessionId, .MissingSessionId) => true,
+        (.SessionNotFound, .SessionNotFound) => true,
+        (.SessionLocked, .SessionLocked) => true,
+        (.SessionLockExpired, .SessionLockExpired) => true,
+        (.InvalidSessionLockToken, .InvalidSessionLockToken) => true,
+        _ => false,
+    }
+}
+
+fn outcomes_match(want: SessionStepOutcome, got: SessionStepOutcome) -> bool {
+    match (want, got) {
+        (.Accepted { session: s1, token: t1 }, .Accepted { session: s2, token: t2 }) => {
+            s1 == s2 && t1 == t2
+        }
+        (.AcceptErr(e1), .AcceptErr(e2)) => session_err_eq(e1, e2),
+        (.AcceptNextNone, .AcceptNextNone) => true,
+        (.RenewedOk(_), .RenewedOk(_)) => true,
+        (.ReleasedOk, .ReleasedOk) => true,
+        (.StateSetOk, .StateSetOk) => true,
+        (.OpErr(e1), .OpErr(e2)) => session_err_eq(e1, e2),
+        (.NoToken, .NoToken) => true,
+        (.Ticked, .Ticked) => true,
+        _ => false,
+    }
+}
+
+fn sid_from_name(name: str) -> u8 {
+    if name == "s1" { SESSION_1 } else { SESSION_2 }
+}
+
+fn replay_session_sequence(actions: [SessionModelAction]) -> bool needs { std.sys.Clock, std.sys.Clock.TestControl } {
+    let sq = SessionQueue.with_options(servicebus_blood.QueueOptions {
+        lock_duration_ns: MODEL_LOCK_DURATION_NS,
+        max_delivery_count: 3,
+        default_message_ttl_ns: 0,
+        dead_lettering_on_message_expiration: false,
+        requires_duplicate_detection: false,
+        duplicate_detection_window_ns: 1000,
+    })
+    let m1 = servicebus_blood.MessageMetadata {
+        session_id: .Some("s1"),
+        ..servicebus_blood.MessageMetadata.empty()
+    }
+    let m2 = servicebus_blood.MessageMetadata {
+        session_id: .Some("s2"),
+        ..servicebus_blood.MessageMetadata.empty()
+    }
+    if !(sq.enqueue_message([1u8], .Some("m1"), m1) is .Ok(.Enqueued(1))) {
+        return false
+    }
+    if !(sq.enqueue_message([2u8], .Some("m2"), m2) is .Ok(.Enqueued(2))) {
+        return false
+    }
+
+    let state = initial_session_model_state()
+    for action in actions {
+        let (next_state, model_out) = model_step_outcome(state, action)
+        let queue_out = match action {
+            .AcceptSession(_, sid) => match sq.accept_session(session_name(sid)) {
+                .Ok(lease) => SessionStepOutcome.Accepted {
+                    session: sid_from_name(lease.session_id),
+                    token: lease.session_lock_token.to_u8(),
+                },
+                .Err(e) => SessionStepOutcome.AcceptErr(e),
+            },
+            .AcceptNext(_) => match sq.accept_next_session() {
+                .Some(lease) => SessionStepOutcome.Accepted {
+                    session: sid_from_name(lease.session_id),
+                    token: lease.session_lock_token.to_u8(),
+                },
+                .None => SessionStepOutcome.AcceptNextNone,
+            },
+            .Renew(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.held_token == 0 || slot.held_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    match sq.renew_session_lock(session_name(slot.held_session), slot.held_token.to_u64()) {
+                        .Ok(until) => SessionStepOutcome.RenewedOk(until),
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .RenewStale(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.stale_token == 0 || slot.stale_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    match sq.renew_session_lock(session_name(slot.stale_session), slot.stale_token.to_u64()) {
+                        .Ok(until) => SessionStepOutcome.RenewedOk(until),
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .Release(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.held_token == 0 || slot.held_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    match sq.release_session(session_name(slot.held_session), slot.held_token.to_u64()) {
+                        .Ok(()) => SessionStepOutcome.ReleasedOk,
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .ReleaseStale(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.stale_token == 0 || slot.stale_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    match sq.release_session(session_name(slot.stale_session), slot.stale_token.to_u64()) {
+                        .Ok(()) => SessionStepOutcome.ReleasedOk,
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .SetState(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.held_token == 0 || slot.held_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    let payload: Vec<u8> = [slot.held_token]
+                    match sq.set_session_state(session_name(slot.held_session), slot.held_token.to_u64(), .Some(payload)) {
+                        .Ok(()) => SessionStepOutcome.StateSetOk,
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .SetStateStale(r) => {
+                let slot = receiver_slot(state, r)
+                if slot.stale_token == 0 || slot.stale_session == 0 {
+                    SessionStepOutcome.NoToken
+                } else {
+                    let payload: Vec<u8> = [slot.stale_token]
+                    match sq.set_session_state(session_name(slot.stale_session), slot.stale_token.to_u64(), .Some(payload)) {
+                        .Ok(()) => SessionStepOutcome.StateSetOk,
+                        .Err(e) => SessionStepOutcome.OpErr(e),
+                    }
+                }
+            },
+            .Tick => {
+                std.sys.Clock.Test.advance(std.time.Duration { ns: MODEL_TICK_NS.to_i64() })
+                SessionStepOutcome.Ticked
+            },
+        }
+
+        if !outcomes_match(model_out, queue_out) {
+            return false
+        }
+        if !sq.check_invariants() {
+            return false
+        }
+        if sq.is_session_locked("s1") != is_session_active(next_state.s1) {
+            return false
+        }
+        if sq.is_session_locked("s2") != is_session_active(next_state.s2) {
+            return false
+        }
+        if next_state.double_lock
+            || next_state.stale_accepted
+            || next_state.stale_mutated
+            || next_state.non_exclusive_lock
+        {
+            return false
+        }
+        state = next_state
+    }
+    true
+}
+
+fn action_from_index(s: SessionModelState, idx: u64) -> Option<SessionModelAction> {
+    let legal: Vec<SessionModelAction> = []
+    let model = SessionModel {}
+    verify.Model.actions(model, s, mut legal)
+    if legal.is_empty() {
+        .None
+    } else {
+        .Some(legal[idx % legal.len()])
+    }
+}
+
+test "bounded session model exhaustively proves exclusive ownership and stale-token safety" {
+    let sp = verify.spec<SessionModel, SessionModelState, SessionModelAction>(SessionModel {})
+    let explored = sp.try_explore(.{ name: "servicebus_session_model" })
+    explored.verdict.assert_proved()
+    assert explored.space.is_exhausted()
+    match explored.verdict {
+        .Proved { stats: .Graph { states, edges, depth, .. } } => {
+            assert states == 5053
+            assert edges == 41266
+            assert depth == 12
+        }
+        _ => assert false,
+    }
+}
+
+test "replay expiry, renewal, release, and stale-token rejection against SessionQueue" {
+    provide { std.sys.Clock.Test } {
+        // Alice locks s1, sets state, expires after 2 ticks, Bob takes s1 via AcceptNext,
+        // Alice probes Renew/Release/SetState with stale token 1 — all rejected.
+        let expiry_takeover: [SessionModelAction; 8] = [
+            .AcceptSession(RECEIVER_ALICE, SESSION_1),
+            .SetState(RECEIVER_ALICE),
+            .Tick,
+            .Tick,
+            .AcceptNext(RECEIVER_BOB),
+            .Renew(RECEIVER_ALICE),
+            .Release(RECEIVER_ALICE),
+            .SetState(RECEIVER_ALICE),
+        ]
+        assert replay_session_sequence(expiry_takeover)
+
+        // Release -> Bob acquires -> Alice stale probes -> Bob renews & updates state.
+        let release_and_stale: [SessionModelAction; 10] = [
+            .AcceptNext(RECEIVER_ALICE),
+            .SetState(RECEIVER_ALICE),
+            .Release(RECEIVER_ALICE),
+            .AcceptSession(RECEIVER_BOB, SESSION_1),
+            .RenewStale(RECEIVER_ALICE),
+            .ReleaseStale(RECEIVER_ALICE),
+            .SetStateStale(RECEIVER_ALICE),
+            .Tick,
+            .Renew(RECEIVER_BOB),
+            .SetState(RECEIVER_BOB),
+        ]
+        assert replay_session_sequence(release_and_stale)
+
+        // Concurrent ownership of distinct sessions s1 and s2.
+        let dual_sessions: [SessionModelAction; 6] = [
+            .AcceptNext(RECEIVER_ALICE),
+            .AcceptNext(RECEIVER_BOB),
+            .SetState(RECEIVER_ALICE),
+            .SetState(RECEIVER_BOB),
+            .Release(RECEIVER_ALICE),
+            .Release(RECEIVER_BOB),
+        ]
+        assert replay_session_sequence(dual_sessions)
+    }
+}
+
+test "property-generated session traces conform between model and SessionQueue" {
+    verify.property(seed: 3434, trials: 100, name: "session_model_replay") { mut t =>
+        let steps = t.uint_span(1, 16)
+        let actions: Vec<SessionModelAction> = []
+        let state = initial_session_model_state()
+        for _ in 0..steps {
+            let pick = t.pick(16)
+            let .Some(action) = action_from_index(state, pick) else { break () }
+            actions.push(action)
+            let (next_state, _out) = model_step_outcome(state, action)
+            state = next_state
+        }
+        provide { std.sys.Clock.Test } {
+            replay_session_sequence(actions)
+        }
+    }
+}
