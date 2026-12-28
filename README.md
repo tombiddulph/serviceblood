@@ -14,15 +14,17 @@
 
 </div>
 
-ServiceBlood is a standalone, native-binary Azure Service Bus emulator written in [Blood](https://blood-lang.org/) (`v0.0.25`) with full Tier 1 + Tier 2 AMQP 1.0 parity verified on every commit against the unmodified official `Azure.Messaging.ServiceBus` (`7.21.0`) `.NET` SDK. It sustains **13,594 msg/s** (c=4), idles at **~2–3 MiB RAM**, and cold-starts in **0.82 ms on Linux** — no SQL Server, JVM, or multi-hundred-MB runtime stack required.
+ServiceBlood is a standalone, native-binary Azure Service Bus emulator written in [Blood](https://blood-lang.org/) (`v0.0.25`) with full Tier 1 + Tier 2 AMQP 1.0 parity verified on every commit against the unmodified official `Azure.Messaging.ServiceBus` (`7.21.0`) `.NET` SDK. It averaged **[51,798 completed messages/s](#batched-throughput-on-apple-m1-max)** in a million-message loopback test, idles at **~2–3 MiB RAM**, and cold-starts in **0.82 ms on Linux** — no SQL Server, JVM, or multi-hundred-MB runtime stack required.
 
 > Independent side project, separate from [ServiceBus Lite](https://github.com/tombiddulph/servicebus-lite) and unaffiliated with Microsoft.
 
+See the [v0.2.0 release notes](docs/releases/v0.2.0.md) for the smaller Docker image, local Aspire sample and new benchmark options.
+
 ## 30-Second Quickstart
 
-### Prebuilt native binary (`v0.1.0`)
+### Prebuilt native binary
 
-Download the archive for your platform from the [`v0.1.0` release](https://github.com/tombiddulph/serviceblood/releases/tag/v0.1.0), verify its checksum against `SHA256SUMS.txt`, and run:
+Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). The example below uses the `v0.1.0` archives. Verify the checksum before running the binary:
 
 ```sh
 version=0.1.0
@@ -45,16 +47,59 @@ SB_HOST=127.0.0.1 SB_PORT=5672 ./serviceblood
 
 Checksums for all three archives are published in `SHA256SUMS.txt`. On macOS, run `xattr -d com.apple.quarantine ./serviceblood` if Gatekeeper blocks the unsigned binary after verification. See [Native binaries](docs/native-binaries.md) for `SB_QUEUE`, `SB_CONFIG_PATH`, and ephemeral port options.
 
-### Docker (`40.5 MB` non-root distroless image)
+### Local Aspire demo
+
+With the .NET 11 SDK and native build tools installed, run this from the repository root:
+
+```sh
+bash samples/aspire/run.sh
+```
+
+The script installs the pinned Blood compiler if needed, builds `.blood/serviceblood`
+from this checkout, then starts the [Aspire AppHost](samples/aspire/AppHost/AppHost.cs).
+Aspire assigns local ports and waits for `/health` before starting both .NET apps.
+No Docker or Azure account is required.
+
+Open the dashboard login link printed in the terminal. In **Console logs**, compare
+`sender` and `receiver` message IDs. The sender posts to `orders` every five seconds;
+the receiver logs each message after completing it. Press Ctrl+C to stop the demo.
+To reuse the binary, run `dotnet run --project samples/aspire/AppHost`.
+
+### Docker (non-root `scratch` image)
 
 With an official emulator `Config.json` in the current directory:
 
 ```sh
-docker compose up --build
-curl -f http://127.0.0.1:5300/health
+docker compose up --build -d
+curl --retry 5 --retry-connrefused -f http://127.0.0.1:5300/health
 ```
 
-Both AMQP (`5672`) and health (`5300`) ports bind to loopback by default (`127.0.0.1`). The runtime image is `gcr.io/distroless/base-debian13:nonroot` with no shell or extra runtime dependencies.
+Run `docker compose down` when finished. Compose publishes AMQP (`5672`)
+and health (`5300`) on loopback (`127.0.0.1`).
+The `scratch` image runs as `65532:65532` and contains the broker, Linux loader,
+glibc and license files. On Linux ARM64, Docker Desktop reported **5.11 MB**
+for this image versus **51.4 MB** for the previous distroless build on the
+same machine (`docker image ls`). The new filesystem layer was **3.40 MB**
+(`docker history`). Sizes vary by architecture and Docker storage backend.
+
+#### Docker verification
+
+Both images passed all 10 .NET SDK parity suites with a read-only root
+filesystem, a read-only configuration mount, all Linux capabilities dropped
+and `no-new-privileges` enabled. After a restart, each container completed
+100,000 messages with zero errors and returned healthy from `/health`.
+
+| Linux image | SDK suites | Completed msg/s | p99 latency |
+|---|---:|---:|---:|
+| ARM64 | 10/10 | 13,760 | 7.20 ms |
+| AMD64 (emulated) | 10/10 | 13,230 | 9.88 ms |
+
+These single runs used Docker Desktop on an Apple M1 Max and include host
+port forwarding. The .NET 11 client sent 256-byte messages in batches of 16
+after 1,000 warmups. Four receiver connections shared 32 consumers, with
+prefetch 16 per receiver, 64 messages in flight and individual PeekLock
+completion. The AMD64 run verifies compatibility under emulation; native
+x86-64 performance may differ.
 
 ### Connect with the official `.NET` SDK
 
@@ -106,6 +151,42 @@ See [Bounded model checking](docs/queue-model-checking.md) for bounds, counterex
 
 ## Performance & Footprint
 
+### Batched throughput on Apple M1 Max
+
+ServiceBlood completed **1,000,000 messages in 19.31 seconds with zero errors**
+using one sender connection and four dedicated receiver connections. That was
+**16.3% faster** than sharing a single connection in the same workload.
+
+| AMQP connections | Completed msg/s | Median latency | p99 latency | Peak broker RSS |
+|---|---:|---:|---:|---:|
+| 1 shared | 44,523 | 0.741 ms | 4.307 ms | 3.50 MiB |
+| 1 sender + 4 receivers | **51,798** | **0.602 ms** | 4.436 ms | 4.66 MiB |
+
+Both runs used the native broker (`48e5ed9`, `--opt=2`) directly over macOS
+ARM64 loopback, outside Aspire. The .NET 11 driver used `Azure.Messaging.ServiceBus`
+7.21.0, 5,000 warmups, 256-byte messages, batches of 16, 32 concurrent consumers
+and at most 64 messages in flight. Each message counted only after PeekLock
+receive and individual completion. Latency runs from batch send to completion.
+
+In a separate sweep of 500,000 messages per configuration, four receiver
+connections gave the highest throughput. Each configuration shared a total
+prefetch budget of 64 across its receivers.
+
+| Dedicated receiver connections | Prefetch per receiver | Completed msg/s |
+|---:|---:|---:|
+| 0 (shared with sender) | 64 | 39,810 |
+| 1 | 64 | 39,534 |
+| 2 | 32 | 45,617 |
+| **4** | **16** | **50,652** |
+| 8 | 8 | 42,840 |
+| 16 | 4 | 31,484 |
+
+With four receivers, raising prefetch to 64 **per receiver** reduced throughput
+to 40,800 msg/s. Adding a second or fourth sender at prefetch 16 yielded
+49,984 and 49,177 msg/s respectively. These are single runs on one machine;
+see [benchmark settings](docs/benchmarks.md#independent-amqp-connections)
+to test your workload.
+
 ### Apple M1 Max (macOS ARM64, official `.NET` SDK)
 
 Side-by-side comparison against **ServiceBus Lite (Native AOT)** using `Azure.Messaging.ServiceBus` **7.21.0** (`50` warmups, `500` measured send/PeekLock receive/complete ops, `256`-byte payloads, queue `orders`, `0` errors on both):
@@ -125,7 +206,7 @@ Side-by-side comparison against **ServiceBus Lite (Native AOT)** using `Azure.Me
 ### Additional Platform Highlights
 
 - **Linux x86-64 (native Proxmox LXC):** `1.48 MB` (`1,550,744` B) binary linked only to `libc.so.6`, **`0.820 ms` cold startup median** (`0.660–1.158 ms`), **`2.94 MiB` idle `VmRSS`**, and **`29,487.8 msg/s`** (`PeekLock + Complete`) / **`35,906.4 msg/s`** (`ReceiveAndDelete`) against a raw single-connection Python AMQP 1.0 peer over loopback (excludes `.NET` SDK overhead, so not directly comparable to the M1 Max table).
-- **Windows 11 x86-64 (distroless container over Docker Desktop WSL2):** `40.5 MB` image (`gcr.io/distroless/base-debian13:nonroot`), **`3.379 MiB` idle / `3.371 MiB` loaded RAM**, `999.936 msg/s` (`c=1`) and `3,385.735 msg/s` (`c=4`) with the official `.NET` SDK (`0` errors; includes host-to-WSL2 TCP proxy overhead).
+- **Windows 11 x86-64 (previous distroless image over Docker Desktop WSL2):** `40.5 MB` image (`gcr.io/distroless/base-debian13:nonroot`), **`3.379 MiB` idle / `3.371 MiB` loaded RAM**, `999.936 msg/s` (`c=1`) and `3,385.735 msg/s` (`c=4`) with the official `.NET` SDK (`0` errors; includes host-to-WSL2 TCP proxy overhead).
 
 Full methodology, percentiles, commit SHAs, and hardware details are in [docs/benchmarks.md](docs/benchmarks.md).
 

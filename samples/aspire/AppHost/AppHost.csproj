@@ -1,0 +1,14 @@
+<Project Sdk="Aspire.AppHost.Sdk/17.0.2">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Override Aspire's transitive dependency for GHSA-r5w3-c3gf-w53h. -->
+    <PackageReference Include="YamlDotNet" Version="18.1.2" />
+    <ProjectReference Include="../Sender/Sender.csproj" />
+    <ProjectReference Include="../Receiver/Receiver.csproj" />
+  </ItemGroup>
+</Project>

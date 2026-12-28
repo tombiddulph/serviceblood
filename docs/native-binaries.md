@@ -4,8 +4,7 @@ This project is experimental and for local use only, not production. Release
 archives target Linux x86-64, Linux ARM64 and macOS ARM64. Optimized
 (`--opt=3 --lto=full`) full-emulator native binaries observed at parity were
 **1.48 MB** (`1,550,744` bytes on Linux x86-64, `libc.so.6` only) and
-**1.28 MB** (`1,345,099` bytes on macOS ARM64, `libSystem.B.dylib` only); the
-non-root distroless container image is **40.5 MB**. Sizes can vary.
+**1.28 MB** (`1,345,099` bytes on macOS ARM64, `libSystem.B.dylib` only). Sizes can vary.
 
 ## Download and verify
 
@@ -35,8 +34,11 @@ listening port. Without `SB_PORT`, the broker selects an ephemeral port.
 
 ## Container and configuration integration
 
-The provided `Dockerfile` uses a non-root distroless runtime; it has no shell or
-in-image healthcheck utility. `docker compose up --build` expects an official
+The `Dockerfile` copies the broker and its dynamically linked dependencies from
+the Debian builder into a `scratch` image. Rebuild with `--pull --no-cache` to
+pick up Debian library security updates. The runtime has no shell or in-image
+healthcheck utility. Ensure UID 65532 can read the mounted configuration.
+`docker compose up --build` expects an official
 emulator `Config.json` in the working directory and mounts it read-only at
 `/config/Config.json`. Both host ports bind to loopback by default.
 `SB_CONFIG_PATH=/config/Config.json` selects the configuration file, and

@@ -6,6 +6,48 @@ Each startup sample launches a fresh process, times process start to the configu
 
 Each concurrency level warms up with 50 send/PeekLock receive/complete operations, then measures 500 such operations with 256-byte bodies. Concurrent operations share a sender and receiver; message IDs correlate each completed message to its send start. Latency ends after completion and nearest-rank percentiles use successful completions. Throughput is successful completions divided by measured wall time. Errors include warm-up and measured operation failures; failures can leave messages in the queue, so discard failed runs. Comparisons require zero errors and identical workload, host and machine conditions. Reports include revision and build flags supplied by the operator; verify those match the binaries. Process startup is cold at the process level, not necessarily at the OS cache level. Idle memory is sampled immediately at readiness, without an additional settling period.
 
+## Batched sends and prefetch
+
+The default `--batch-size 0` keeps each worker's send, receive and completion
+together. Set `--batch-size 1` for one independent producer sending single
+messages, or a larger value to send groups with `SendMessagesAsync`. In either
+case `--concurrency` controls the number of consumers sharing one PeekLock
+receiver by default. `--prefetch` sets the SDK buffer size **per receiver**
+(default 0).
+
+```sh
+PREFETCH=64 BATCH_SIZE=16 MAX_IN_FLIGHT=64 CONCURRENCY=32 \
+  WARMUP=5000 MESSAGES=500000 bash bench/run-compare.sh
+```
+
+The producer reserves space for each batch before sending. `--max-in-flight`
+(default 256) bounds outstanding messages and must fit a whole batch. Keep
+batches within the broker's encoded size limit. Latency starts just before the
+send, excludes waiting for space and ends after individual completion.
+Throughput includes draining all outstanding messages. A failed operation,
+unknown ID or duplicate delivery aborts the pipeline run. Use a fresh queue
+before retrying.
+
+### Independent AMQP connections
+
+In pipeline mode `--sender-connections` (default 1) creates one producer per
+client. `--receiver-connections 0` shares the first producer's client. A positive
+value creates that many dedicated clients, each with one receiver. Consumers
+are assigned round-robin; the total concurrency must be at least the receiver
+count. The in-flight limit applies across all senders. Use enough batches to
+exercise every producer, since connections open on first use.
+
+```sh
+SENDER_CONNECTIONS=1 RECEIVER_CONNECTIONS=4 CONCURRENCY=32 \
+  PREFETCH=16 BATCH_SIZE=16 MAX_IN_FLIGHT=64 \
+  WARMUP=5000 MESSAGES=500000 bash bench/run-compare.sh
+```
+
+This example uses five connections, eight consumers per receiver and 64
+prefetch slots in total. To compare against one shared connection, set
+`RECEIVER_CONNECTIONS=0 PREFETCH=64`. Check `completed_by_receiver` in the
+JSON report for the distribution of measured deliveries.
+
 ## Linux/macOS comparison
 
 Install the pinned Blood toolchain from [blood-toolchain.md](blood-toolchain.md), .NET SDK 8 or later, Python 3 and Native AOT prerequisites. Publish ServiceBus Lite Native AOT from its own checkout and set its absolute executable path and actual source revision/flags. For example, using a suitable runtime identifier:
@@ -69,7 +111,7 @@ Native Linux x86-64 benchmark on Proxmox LXC (no `.NET` SDK installed on this ho
 - **Machine**: Windows 11 Pro (`Build 26300`, x86-64), 13th Gen Intel Core i7-13700KF (16 cores / 24 threads), 64 GiB RAM, `.NET SDK 11.0.101`, Docker Desktop `29.10.2` (WSL2 backend)
 - **Workload**: Official `Azure.Messaging.ServiceBus` **7.21.0** driver (`bench/BrokerBench.csproj`), 50 warmups, 500 measured send/PeekLock receive/complete operations, 256-byte payloads, queue `orders`, 0 errors
 
-### ServiceBlood (`Dockerfile` distroless Linux x86-64 container over Docker Desktop WSL2)
+### ServiceBlood (previous distroless Linux x86-64 container over Docker Desktop WSL2)
 
 Blood `v0.0.25` Windows native builds are experimental, so ServiceBlood was measured on Windows using the repo's `gcr.io/distroless/base-debian13:nonroot` container (`40.5 MB` image) with host-to-WSL2 TCP port forwarding (`127.0.0.1:25673 -> container:5672`), which adds ~0.6–0.8 ms per-roundtrip proxy latency compared to native localhost:
 
