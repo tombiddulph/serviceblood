@@ -10,7 +10,9 @@ trap 'rm -rf "$work"' EXIT
 blood build --frozen --opt=3 --lto=full serviceblood.broker.main -o "$work/serviceblood"
 dotnet build bench/BrokerBench.csproj -c Release
 runner=(dotnet "$root/bench/bin/Release/net8.0/BrokerBench.dll")
-common=(--warmup "${WARMUP:-50}" --messages "${MESSAGES:-500}" --payload-bytes "${PAYLOAD_BYTES:-256}" --concurrency "${CONCURRENCY:-1,4}" --startup-runs "${STARTUP_RUNS:-5}")
+common=(--warmup "${WARMUP:-50}" --messages "${MESSAGES:-500}" --payload-bytes "${PAYLOAD_BYTES:-256}" --concurrency "${CONCURRENCY:-1,4}" --prefetch "${PREFETCH:-0}" --startup-runs "${STARTUP_RUNS:-5}")
+common+=(--batch-size "${BATCH_SIZE:-0}" --max-in-flight "${MAX_IN_FLIGHT:-256}")
+common+=(--sender-connections "${SENDER_CONNECTIONS:-1}" --receiver-connections "${RECEIVER_CONNECTIONS:-0}")
 "${runner[@]}" --name serviceblood --command "$work/serviceblood" --port "${BLOOD_PORT:-25673}" --env SB_HOST=127.0.0.1 --env "SB_PORT=${BLOOD_PORT:-25673}" --env SB_QUEUE=orders --readiness-mode stdout --revision "$(git rev-parse HEAD)" --build-flags '--opt=3 --lto=full --frozen' --output "$out/serviceblood" "${common[@]}"
 if [[ -n "${SERVICEBUS_LITE_BIN:-}" ]]; then
   : "${SERVICEBUS_LITE_REVISION:?Set SERVICEBUS_LITE_REVISION to the Lite source revision}"
@@ -21,7 +23,12 @@ python3 - "$out" <<'PY'
 import json, pathlib, statistics, sys
 p = pathlib.Path(sys.argv[1])
 names = ['serviceblood'] + (['lite'] if __import__('os').environ.get('SERVICEBUS_LITE_BIN') else [])
-lines = ['# Broker comparison', '', '| Broker | Concurrency | Startup median ms | Idle median KiB | Peak loaded KiB | msg/s | p50 ms | p95 ms | p99 ms | Errors |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
+lines = ['# Broker comparison', '']
+workload = json.loads((p / 'serviceblood.json').read_text())
+topology = workload['results'][0]
+lines += [f"Sender connections: {topology['sender_connections']}; dedicated receiver connections: {topology['receiver_connections']}."]
+lines += [f"Prefetch: {workload['prefetch']}; batch size: {workload['batch_size'] or 'coupled'}; max in flight: {workload['max_in_flight'] or 'per worker'}.", '',
+          '| Broker | Concurrency | Startup median ms | Idle median KiB | Peak loaded KiB | msg/s | p50 ms | p95 ms | p99 ms | Errors |', '|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|']
 for name in names:
     d = json.loads((p / (name + '.json')).read_text())
     for r in d['results']:

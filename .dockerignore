@@ -1,0 +1,8 @@
+# Only send the broker sources and pinned toolchain installer to the builder.
+**
+!/*.blood
+/.blood
+!/package.lock
+!/scripts/
+!/scripts/install-blood.sh
+!/LICENSE
