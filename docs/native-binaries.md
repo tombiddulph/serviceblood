@@ -1,7 +1,14 @@
 # Native binaries
 
 This project is experimental and for local use only, not production. Release
-archives target Linux x86-64, Linux ARM64 and macOS ARM64. Optimized
+archives target Linux x86-64 and Linux ARM64. The historical v0.2.0
+release also includes macOS ARM64. For newer macOS builds, maintainers can
+run **Actions → Native releases → Run workflow** with `include_macos` enabled.
+Download `release-macos-arm64` from that run; this does not publish a release.
+For new Linux releases, verify provenance with
+`gh attestation verify "$archive" --repo tombiddulph/serviceblood`.
+
+Optimized
 (`--opt=3 --lto=full`) full-emulator native binaries observed at parity were
 **1.48 MB** (`1,550,744` bytes on Linux x86-64, `libc.so.6` only) and
 **1.28 MB** (`1,345,099` bytes on macOS ARM64, `libSystem.B.dylib` only). Sizes can vary.
@@ -14,7 +21,7 @@ Choose a published tag and target, for example:
 (
 set -e
 version=0.2.0
-target=macos-arm64 # or linux-x86_64, linux-arm64
+target=linux-arm64 # or linux-x86_64
 base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
 archive="serviceblood-${version}-${target}.tar.gz"
 curl -fLO "$base/$archive"

@@ -16,7 +16,7 @@ class PublishTests(unittest.TestCase):
         self.assets = []
         for name in ["serviceblood-1.0.0-linux-arm64.tar.gz",
                      "serviceblood-1.0.0-linux-x86_64.tar.gz",
-                     "serviceblood-1.0.0-macos-arm64.tar.gz", "SHA256SUMS.txt"]:
+                     "SHA256SUMS.txt"]:
             (self.dist / name).write_text(name)
             self.assets.append({"name": name, "state": "uploaded",
                                 "digest": "sha256:" + hashlib.sha256(name.encode()).hexdigest()})
@@ -29,6 +29,18 @@ class PublishTests(unittest.TestCase):
 
     def publish(self):
         publisher.publish("v1.0.0", "123", self.dist)
+
+    def test_mac_artifact_cannot_enter_linux_release(self):
+        (self.dist / "serviceblood-1.0.0-macos-arm64.tar.gz").touch()
+        with self.assertRaisesRegex(SystemExit, "both Linux"):
+            self.publish()
+        self.gh.assert_not_called()
+
+    def test_missing_architecture_stops_before_publication(self):
+        (self.dist / self.assets[0]["name"]).unlink()
+        with self.assertRaisesRegex(SystemExit, "both Linux"):
+            self.publish()
+        self.gh.assert_not_called()
 
     def test_identical_release_unchanged(self):
         self.gh.return_value = json.dumps([[self.release]])
