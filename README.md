@@ -19,21 +19,22 @@ ServiceBlood is a standalone, native-binary Azure Service Bus emulator written i
 
 > Independent side project, separate from [ServiceBus Lite](https://github.com/tombiddulph/servicebus-lite) and unaffiliated with Microsoft.
 
-See the [v0.2.0 release notes](docs/releases/v0.2.0.md) for the smaller Docker image, local Aspire sample and new benchmark options.
+See the [v0.3.0 release notes](docs/releases/v0.3.0.md) for Linux downloads,
+container distribution and changes to macOS builds.
 
 ## 30-Second Quickstart
 
 ### Prebuilt native binary
 
 Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). Run this in an empty directory and set `target` for your machine.
-The v0.2.0 examples include macOS ARM64. Subsequent releases target Linux;
+The example targets v0.3.0. Until it is published, use `version=0.2.0`.
 macOS builds are available [on demand](docs/native-binaries.md).
 
 ```sh
 (
 set -e
-version=0.2.0
-target=linux-x86_64 # or linux-arm64, macos-arm64
+version=0.3.0
+target=linux-x86_64 # or linux-arm64
 base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
 archive="serviceblood-${version}-${target}.tar.gz"
 
@@ -49,13 +50,8 @@ SB_HOST=127.0.0.1 SB_PORT=5672 ./serviceblood
 )
 ```
 
-| Target | Archive | Size |
-| --- | --- | ---: |
-| macOS ARM64 | `serviceblood-0.2.0-macos-arm64.tar.gz` | 641 KiB |
-| Linux ARM64 | `serviceblood-0.2.0-linux-arm64.tar.gz` | 716 KiB |
-| Linux x86-64 | `serviceblood-0.2.0-linux-x86_64.tar.gz` | 717 KiB |
-
-Checksums for all three archives are published in `SHA256SUMS.txt`. On macOS, run `xattr -d com.apple.quarantine ./serviceblood` if Gatekeeper blocks the unsigned binary after verification. See [Native binaries](docs/native-binaries.md) for `SB_QUEUE`, `SB_CONFIG_PATH`, and ephemeral port options.
+See [Native binaries](docs/native-binaries.md) for provenance verification,
+`SB_QUEUE`, `SB_CONFIG_PATH`, and ephemeral port options.
 
 ### Local Aspire demo
 
@@ -77,8 +73,13 @@ To reuse the binary, run `dotnet run --project samples/aspire/AppHost`.
 
 ### Docker (non-root `scratch` image)
 
-See [container builds and verification](docs/containers.md) for the Linux
-AMD64 and ARM64 image workflow. The v0.2.0 release uses the source build below.
+Once the [v0.3.0 image](docs/containers.md) is published, run it on Linux
+AMD64 or ARM64, including Docker Desktop:
+
+```sh
+docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges \
+  -p 127.0.0.1:5672:5672 -p 127.0.0.1:5300:5300 ghcr.io/tombiddulph/serviceblood:0.3.0
+```
 
 From a fresh checkout, start the broker with the bundled `orders` queue:
 

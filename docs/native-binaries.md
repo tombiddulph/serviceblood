@@ -20,7 +20,7 @@ Choose a published tag and target, for example:
 ```sh
 (
 set -e
-version=0.2.0
+version=0.3.0
 target=linux-arm64 # or linux-x86_64
 base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
 archive="serviceblood-${version}-${target}.tar.gz"
