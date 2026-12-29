@@ -278,7 +278,7 @@ flowchart TD
 
 ## Build & Test from Source
 
-Install .NET 8 or later and the native build prerequisites in [Blood toolchain](docs/blood-toolchain.md), then from a clean checkout:
+Install the stable .NET 11 SDK and the native build prerequisites in [Blood toolchain](docs/blood-toolchain.md), then from a clean checkout:
 
 ```sh
 ./scripts/install-blood.sh

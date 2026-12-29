@@ -1,6 +1,6 @@
 # .NET black-box scenario
 
-Requires .NET 8 SDK or later and a pre-created, empty queue. Run `dotnet run --project tests/dotnet-client/Scenario.csproj`. The program uses a fixed dummy SAS key, plaintext AMQP TCP and an overall deadline. It accepts only `127.0.0.1` and `localhost` as hosts. Do not point it at a shared or populated queue.
+Requires the .NET 11 SDK and a pre-created, empty queue. Run `dotnet run --project tests/dotnet-client/Scenario.csproj`. The program uses a fixed dummy SAS key, plaintext AMQP TCP and an overall deadline. It accepts only `127.0.0.1` and `localhost` as hosts. Do not point it at a shared or populated queue.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
