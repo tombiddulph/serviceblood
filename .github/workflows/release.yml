@@ -42,6 +42,10 @@ jobs:
         run: |
           blood pkg fetch
           if [ "$IS_TAG" = true ]; then version="${REF_NAME#v}"; else version="dry-run-${GITHUB_RUN_ID}"; fi
+          if [ "$IS_TAG" = true ] && ! grep -Fxq "    version: \"$version\"" package.blood; then
+            echo "Tag does not match package.blood" >&2
+            exit 1
+          fi
           ./scripts/package-release.sh "$version" "$TARGET"
           cd dist
           if command -v sha256sum >/dev/null 2>&1; then sha256sum -c SHA256SUMS.txt; else shasum -a 256 -c SHA256SUMS.txt; fi
@@ -51,6 +55,7 @@ jobs:
           path: dist/
           if-no-files-found: error
   publish:
+    concurrency: publish-${{ github.ref }}
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
@@ -58,6 +63,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
@@ -76,4 +84,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS.txt --title "ServiceBlood $TAG" --verify-tag --generate-notes
+        run: python3 scripts/publish_release.py
