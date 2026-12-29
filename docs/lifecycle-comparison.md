@@ -16,20 +16,36 @@ For example, with its AMQP listener on port 25672:
 dotnet run --project tests/lifecycle-compare/LifecycleCompare.csproj -- --host 127.0.0.1 --port 25672 --queue orders --lock-seconds 5 --max-delivery-count 3 --name lite --output-json lite.json
 ```
 
-Stop Lite after the run. On a machine with the pinned Blood toolchain (see [toolchain setup](blood-toolchain.md)), start a fresh Blood broker separately:
+Stop Lite after the run. Save the same JSON above as `lifecycle.json` in the
+repository root. The default queue has a different delivery limit, so use
+this file for both brokers. With the [pinned Blood toolchain](blood-toolchain.md),
+start a fresh broker:
 
 ```sh
-blood build --frozen serviceblood.broker.main -o /tmp/blood-broker
-SB_HOST=127.0.0.1 SB_PORT=25673 SB_QUEUE=orders SB_LOCK_SECONDS=5 /tmp/blood-broker
+blood build --frozen serviceblood.broker.main -o .blood/lifecycle-broker
+SB_HOST=127.0.0.1 SB_PORT=25673 SB_CONFIG_PATH="$PWD/lifecycle.json" .blood/lifecycle-broker
 ```
 
-Wait for its `READY` line, then in another terminal run the same command with `--port 25673 --name blood --output-json blood.json`. Stop the broker afterwards. The current Blood MVP does not expose configuration of maximum delivery count or `/$deadletterqueue` addressing, so its dead-letter results may differ or be unobservable; record this as a limitation rather than assuming a matching configuration. The suite uses separate receiver links for each case. It has bounded receives, operation timeouts and an overall deadline. A failed run or residual queue contents should be investigated using a fresh broker before comparing.
+Wait for `READY`, then in another terminal run the same client command with
+`--port 25673 --name blood --output-json blood.json`. Stop the broker
+afterwards. ServiceBlood supports `MaxDeliveryCount` and `/$deadletterqueue`
+addressing. Use a fresh broker if a case fails or leaves messages behind.
 
 ```sh
 dotnet run --project tests/lifecycle-compare/LifecycleCompare.csproj -- --compare lite.json blood.json
 ```
 
 Comparison ignores the broker label and compares each case independently in step order. It chooses the shortest prefix ending in a difference, breaking equal-length ties by case name, and prints both prefixes and the differing fields. Exit codes: 0 for matching traces or a completed capture, 1 for a difference, 2 for invalid input or execution failure. A capture exit code of 0 means observations were written, not that all expected semantics passed. Compare traces from the same harness version and configuration. IDs and lock tokens become per-case symbolic values; timestamps become an in-range flag. Bodies, counts, settlement outcomes and error reasons remain visible. Timeout and unsupported DLQ access are recorded as observations and must not be mistaken for proof of an empty DLQ.
+
+## Observed dead-letter lock difference
+
+With the configuration above, a .NET 11 run on macOS ARM64 against ServiceBlood
+at `5a47513` matched the saved Lite trace except for the broker name and two
+`locked_until_in_range` flags. Both dead-letter receives (`ValidationFailed`
+and `MaxDeliveryCountExceeded`) reported `true` on ServiceBlood and `false`
+in the Lite trace. Both brokers completed those messages. The comparison
+returns 1 for this difference. The normalized flags alone cannot establish
+why the timestamps differed or which behavior matches Azure.
 
 ## Verified Lite baseline
 
