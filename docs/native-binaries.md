@@ -41,9 +41,11 @@ The `Dockerfile` copies the broker and its dynamically linked dependencies from
 the Debian builder into a `scratch` image. Rebuild with `--pull --no-cache` to
 pick up Debian library security updates. The runtime has no shell or in-image
 healthcheck utility. Ensure UID 65532 can read the mounted configuration.
-`docker compose up --build` expects an official
-emulator `Config.json` in the working directory and mounts it read-only at
-`/config/Config.json`. Both host ports bind to loopback by default.
+`docker compose up --build` mounts the bundled [Config.json](../Config.json)
+read-only at `/config/Config.json`, creating the `orders` queue. Set
+`SERVICEBLOOD_CONFIG` to an existing file on the host to override it.
+Both host ports bind to loopback by default. Compose drops all Linux
+capabilities, disables privilege escalation and uses a read-only root filesystem.
 `SB_CONFIG_PATH=/config/Config.json` selects the configuration file, and
 `curl -f http://127.0.0.1:5300/health` checks readiness. Standalone users can
 also set `SB_CONFIG_PATH=/path/to/Config.json`. Non-loopback broker binding
