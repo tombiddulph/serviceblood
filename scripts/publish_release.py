@@ -36,11 +36,11 @@ def missing_assets(release, files):
 
 
 def publish(tag, run_id, dist):
-    targets = ("linux-arm64", "linux-x86_64", "macos-arm64")
+    targets = ("linux-arm64", "linux-x86_64")
     files = [dist / f"serviceblood-{tag[1:]}-{target}.tar.gz" for target in targets]
     files.append(dist / "SHA256SUMS.txt")
     if set(dist.iterdir()) != set(files) or not all(p.is_file() for p in files):
-        raise SystemExit("Expected all three native archives and SHA256SUMS.txt")
+        raise SystemExit("Expected both Linux archives and SHA256SUMS.txt")
 
     marker = f"<!-- serviceblood-run:{run_id} -->"
     release = find_release(tag)
@@ -68,7 +68,7 @@ def publish(tag, run_id, dist):
             raise SystemExit("Draft changed during upload")
         gh("api", "--method", "PATCH", f"repos/{{owner}}/{{repo}}/releases/{release['id']}",
            "-F", "draft=false")
-    print(f"{tag}: all four assets verified")
+    print(f"{tag}: all {len(files)} assets verified")
 
 
 if __name__ == "__main__":

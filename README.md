@@ -25,7 +25,9 @@ See the [v0.2.0 release notes](docs/releases/v0.2.0.md) for the smaller Docker i
 
 ### Prebuilt native binary
 
-Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). Run this in an empty directory and set `target` for your machine:
+Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). Run this in an empty directory and set `target` for your machine.
+The v0.2.0 examples include macOS ARM64. Subsequent releases target Linux;
+macOS builds are available [on demand](docs/native-binaries.md).
 
 ```sh
 (
