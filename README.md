@@ -11,6 +11,7 @@
 ![1.28 MB Native Binary](https://img.shields.io/badge/Native_Binary-1.28_MB-blue)
 ![2 MiB Idle RAM](https://img.shields.io/badge/Idle_RAM-2_MiB-blue)
 ![0 External Runtime Deps](https://img.shields.io/badge/Runtime_Deps-0-informational)
+[![BloodPkg](https://bloodpkg.org/badge/tombiddulph/serviceblood.svg)](https://bloodpkg.org/pkg/tombiddulph/serviceblood/)
 
 </div>
 
