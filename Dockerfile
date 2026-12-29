@@ -1,4 +1,4 @@
-FROM debian:trixie-slim AS builder
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates clang curl git lld && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -15,6 +15,10 @@ RUN set -eu; \
     ldd /serviceblood > /deps; \
     if grep -q 'not found' /deps; then cat /deps; exit 1; fi; \
     cp -L --parents $(awk '$2 == "=>" {print $3} $1 ~ /^\// {print $1}' /deps) /rootfs; \
+    mkdir -p /rootfs/var/lib/dpkg /rootfs/etc; \
+    cp -L /etc/os-release /rootfs/etc/os-release; \
+    dpkg-query -s libc6 > /rootfs/var/lib/dpkg/status; \
+    awk '$2 == "=>" && $1 != "libc.so.6" { exit 1 }' /deps; \
     cp --parents /usr/share/doc/libc6/copyright /usr/share/common-licenses/LGPL-2.1 /rootfs; \
     cp /serviceblood /src/LICENSE /rootfs/
 

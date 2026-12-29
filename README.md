@@ -77,6 +77,9 @@ To reuse the binary, run `dotnet run --project samples/aspire/AppHost`.
 
 ### Docker (non-root `scratch` image)
 
+See [container builds and verification](docs/containers.md) for the Linux
+AMD64 and ARM64 image workflow. The v0.2.0 release uses the source build below.
+
 From a fresh checkout, start the broker with the bundled `orders` queue:
 
 ```sh
