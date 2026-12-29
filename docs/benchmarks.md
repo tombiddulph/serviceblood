@@ -48,6 +48,56 @@ prefetch slots in total. To compare against one shared connection, set
 `RECEIVER_CONNECTIONS=0 PREFETCH=64`. Check `completed_by_receiver` in the
 JSON report for the distribution of measured deliveries.
 
+### Batched throughput on Apple M1 Max
+
+The native broker (`48e5ed9`, `--opt=2`) completed one million messages in
+19.31 seconds with zero errors over macOS ARM64 loopback. The .NET 11 driver
+used `Azure.Messaging.ServiceBus` 7.21.0, 5,000 warmups, 256-byte messages,
+batches of 16, 32 consumers and at most 64 messages in flight. Latency runs
+from batch send through individual PeekLock completion.
+
+| AMQP connections | Completed msg/s | Median latency | p99 latency | Peak broker RSS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 shared | 44,523 | 0.741 ms | 4.307 ms | 3.50 MiB |
+| 1 sender + 4 receivers | 51,798 | 0.602 ms | 4.436 ms | 4.66 MiB |
+
+In a separate sweep of 500,000 messages per configuration, four receiver
+connections gave the highest throughput with a total prefetch budget of 64.
+
+| Dedicated receiver connections | Prefetch per receiver | Completed msg/s |
+| ---: | ---: | ---: |
+| 0 (shared with sender) | 64 | 39,810 |
+| 1 | 64 | 39,534 |
+| 2 | 32 | 45,617 |
+| 4 | 16 | 50,652 |
+| 8 | 8 | 42,840 |
+| 16 | 4 | 31,484 |
+
+With four receivers, raising prefetch to 64 per receiver reduced throughput
+to 40,800 msg/s. Using two or four senders at prefetch 16 yielded 49,984 and
+49,177 msg/s respectively. These are single runs on one machine.
+
+### Docker Desktop on Apple M1 Max
+
+For the v0.2.0 `scratch` build, Docker Desktop reported 5.11 MB on Linux
+ARM64 versus 51.4 MB for the previous distroless image. The new filesystem
+layer was 3.40 MB. Sizes vary by architecture and Docker storage backend.
+
+Both images below passed all ten SDK suites with a read-only root filesystem
+and configuration, all Linux capabilities dropped and `no-new-privileges`.
+After a restart, each completed 100,000 messages with zero errors and
+returned healthy from `/health`.
+
+| Linux image | Completed msg/s | p99 latency |
+| --- | ---: | ---: |
+| ARM64 | 13,760 | 7.20 ms |
+| AMD64 (emulated) | 13,230 | 9.88 ms |
+
+These runs include host port forwarding. The .NET 11 client sent 256-byte
+messages in batches of 16 after 1,000 warmups. Four receiver connections
+shared 32 consumers with prefetch 16 per receiver, 64 messages in flight
+and individual PeekLock completion. Native x86-64 performance may differ.
+
 ## Linux/macOS comparison
 
 Install the pinned Blood toolchain from [blood-toolchain.md](blood-toolchain.md), the .NET 11 SDK, Python 3 and Native AOT prerequisites. Publish ServiceBus Lite Native AOT from its own checkout and set its absolute executable path and actual source revision/flags. For example, using a suitable runtime identifier:
