@@ -9,7 +9,7 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/broker-bench.XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 blood build --frozen --opt=3 --lto=full serviceblood.broker.main -o "$work/serviceblood"
 dotnet build bench/BrokerBench.csproj -c Release
-runner=(dotnet "$root/bench/bin/Release/net8.0/BrokerBench.dll")
+runner=(dotnet "$root/bench/bin/Release/net11.0/BrokerBench.dll")
 common=(--warmup "${WARMUP:-50}" --messages "${MESSAGES:-500}" --payload-bytes "${PAYLOAD_BYTES:-256}" --concurrency "${CONCURRENCY:-1,4}" --prefetch "${PREFETCH:-0}" --startup-runs "${STARTUP_RUNS:-5}")
 common+=(--batch-size "${BATCH_SIZE:-0}" --max-in-flight "${MAX_IN_FLIGHT:-256}")
 common+=(--sender-connections "${SENDER_CONNECTIONS:-1}" --receiver-connections "${RECEIVER_CONNECTIONS:-0}")

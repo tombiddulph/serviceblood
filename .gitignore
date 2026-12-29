@@ -1,5 +1,7 @@
 .blood/
 /dist/
+/tests/dotnet-parity/bin/
+/tests/dotnet-parity/obj/
 *.exe
 *.dll
 *.pdb

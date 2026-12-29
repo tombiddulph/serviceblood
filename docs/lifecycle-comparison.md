@@ -4,7 +4,7 @@ This black-box suite uses `Azure.Messaging.ServiceBus` 7.21.0 against a fresh, e
 
 ## Capture and compare
 
-Requires .NET 8 SDK or later. Build with `dotnet build tests/lifecycle-compare/LifecycleCompare.csproj`. Start a fresh ServiceBus Lite instance with the following config (set `SERVICEBUSLITE_CONFIG_PATH` to its absolute path, and optionally `SERVICEBUSLITE_AMQP_PORT` and `SERVICEBUSLITE_ADMIN_PORT` to unused ports):
+Requires the .NET 11 SDK. Build with `dotnet build tests/lifecycle-compare/LifecycleCompare.csproj`. Start a fresh ServiceBus Lite instance with the following config (set `SERVICEBUSLITE_CONFIG_PATH` to its absolute path, and optionally `SERVICEBUSLITE_AMQP_PORT` and `SERVICEBUSLITE_ADMIN_PORT` to unused ports):
 
 ```json
 {"UserConfig":{"Namespaces":[{"Name":"sbemulatorns","Queues":[{"Name":"orders","Properties":{"LockDuration":"PT5S","MaxDeliveryCount":3}}]}]}}

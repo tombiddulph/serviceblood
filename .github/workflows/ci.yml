@@ -40,7 +40,20 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 11.0.x
+      - name: Check .NET 11 targets
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import xml.etree.ElementTree as ET
+
+          projects = subprocess.check_output(["git", "ls-files", "*.csproj"], text=True)
+          for path in projects.splitlines():
+              project = ET.parse(path)
+              targets = project.findall(".//TargetFramework") + project.findall(".//TargetFrameworks")
+              if [target.text for target in targets] != ["net11.0"]:
+                  raise SystemExit(f"{path}: expected a single net11.0 target")
+          PY
       - name: Install native linker
         run: |
           if ! command -v ld.lld >/dev/null 2>&1; then
@@ -64,7 +77,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
-          dotnet-version: 8.0.x
+          dotnet-version: 11.0.x
       - name: Install native linker
         run: |
           if ! command -v ld.lld >/dev/null 2>&1; then

@@ -50,7 +50,7 @@ JSON report for the distribution of measured deliveries.
 
 ## Linux/macOS comparison
 
-Install the pinned Blood toolchain from [blood-toolchain.md](blood-toolchain.md), .NET SDK 8 or later, Python 3 and Native AOT prerequisites. Publish ServiceBus Lite Native AOT from its own checkout and set its absolute executable path and actual source revision/flags. For example, using a suitable runtime identifier:
+Install the pinned Blood toolchain from [blood-toolchain.md](blood-toolchain.md), the .NET 11 SDK, Python 3 and Native AOT prerequisites. Publish ServiceBus Lite Native AOT from its own checkout and set its absolute executable path and actual source revision/flags. For example, using a suitable runtime identifier:
 
 ```sh
 # In the ServiceBus Lite checkout (choose linux-x64, linux-arm64, osx-x64 or osx-arm64):
