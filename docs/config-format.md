@@ -72,6 +72,38 @@ Queue and topic names share a namespace entity space and must be unique (ASCII c
 
 Short lock durations such as `"PT5S"` are accepted for local development and tests.
 
+### Example `orders` queue
+
+Place the queue in the namespace's `Queues` array. Put `Name` on the queue
+object and put `LockDuration` and `MaxDeliveryCount` inside its `Properties`
+object. This configuration gives `orders` a five-second lock and a maximum
+delivery count of three.
+
+```json
+{
+  "UserConfig": {
+    "Namespaces": [
+      {
+        "Name": "sbemulatorns",
+        "Queues": [
+          {
+            "Name": "orders",
+            "Properties": {
+              "LockDuration": "PT5S",
+              "MaxDeliveryCount": 3
+            }
+          }
+        ],
+        "Topics": []
+      }
+    ],
+    "Logging": {
+      "Type": "File"
+    }
+  }
+}
+```
+
 ## Topic fields
 
 | Field (`Properties.*`) | Required | Default | Parsed type |
