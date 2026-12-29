@@ -75,14 +75,20 @@ To reuse the binary, run `dotnet run --project samples/aspire/AppHost`.
 
 ### Docker (non-root `scratch` image)
 
-With an official emulator `Config.json` in the current directory:
+From a fresh checkout, start the broker with the bundled `orders` queue:
 
 ```sh
 docker compose up --build -d
 curl --retry 5 --retry-connrefused -f http://127.0.0.1:5300/health
 ```
 
-Run `docker compose down` when finished. Compose publishes AMQP (`5672`)
+Try the [SDK example](#connect-with-the-official-net-sdk) below or run
+`dotnet run --project tests/dotnet-client/Scenario.csproj` with the .NET 11
+SDK against the fresh queue. Run `docker compose down` when finished.
+To use a custom [configuration](docs/config-format.md), start with
+`SERVICEBLOOD_CONFIG=/absolute/path/to/Config.json docker compose up --build -d`.
+
+Compose publishes AMQP (`5672`)
 and health (`5300`) on loopback (`127.0.0.1`).
 The `scratch` image runs as `65532:65532` and contains the broker, Linux loader,
 glibc and license files. On Linux ARM64, Docker Desktop reported **5.11 MB**
