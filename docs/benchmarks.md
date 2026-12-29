@@ -127,7 +127,7 @@ Side-by-side benchmark run using the official `Azure.Messaging.ServiceBus` **7.2
 
 | Metric | ServiceBlood (`--opt=3 --lto=full`) | ServiceBus Lite (Native AOT) |
 | --- | ---: | ---: |
-| Executable size | `1,345,099` B (1.28 MB) | `24,240,992` B (23.1 MB)* |
+| Executable size | `1,345,099` B (1.28 MiB) | `24,240,992` B (23.1 MiB)* |
 | Startup median | `45.956 ms` | `72.974 ms` |
 | Startup range | `44.095–200.813 ms` | `69.720–663.470 ms` |
 | Idle RSS | `2,112 KiB` (`2.06 MiB`) | `38,688 KiB` (`37.78 MiB`) |
@@ -145,7 +145,7 @@ Side-by-side benchmark run using the official `Azure.Messaging.ServiceBus` **7.2
 Native Linux x86-64 benchmark on Proxmox LXC (no `.NET` SDK installed on this host, so throughput uses a raw Python AMQP 1.0 peer over loopback with `TCP_NODELAY`, excluding `.NET` SDK overhead):
 
 - **Machine**: Proxmox LXC (`Debian GNU/Linux 13 trixie`, kernel `7.0.14-30-pve x86_64`), AMD Ryzen 7 H 255 w/ Radeon 780M Graphics (6 online vCPUs of 16 host threads), 32 GiB RAM (`memory.max=max`), `blood 0.0.25`
-- **Binary**: ServiceBlood `--opt=3 --lto=full` (commit `01911f9`), `1,550,744` B (`1.48 MB`), linked only against `libc.so.6`
+- **Binary**: ServiceBlood `--opt=3 --lto=full` (commit `01911f9`), `1,550,744` B (`1.48 MiB`), linked only against `libc.so.6`
 - **Cold startup to `READY`** (5 runs, `/proc/<pid>/status` `VmRSS`):
   - Startup median: **`0.820 ms`** (range `0.660–1.158 ms`)
   - Idle `VmRSS` median: **`3,008 KiB` (`2.94 MiB`)** (range `2,880–3,052 KiB`)

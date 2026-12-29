@@ -9,6 +9,8 @@ and integration tests. It speaks AMQP 1.0 and runs as a single native process
 written in [Blood](https://blood-lang.org/). You can use the official .NET SDK
 without an Azure account or a database.
 
+**1.28–1.48 MiB native binary · 2.06–2.94 MiB idle RAM** in [macOS ARM64 and Linux x86-64 benchmarks](docs/benchmarks.md).
+
 ## Run with Docker
 
 Start the broker with an empty `orders` queue on AMD64 or ARM64:
