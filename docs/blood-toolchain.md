@@ -42,6 +42,13 @@ native build.
 
 ## Capability findings for v0.0.25
 
+`package.blood` declares six host capabilities. The broker reads configuration
+from files (`.Fs`) and environment variables (`.Env`), listens for AMQP and
+health connections (`.Net`), writes startup and diagnostic messages (`.Stdio`),
+tracks deadlines (`.Clock`) and schedules connection work (`.Scheduler`).
+It requests no `.Process`, `.Tty`, `.Random` or `.Db` access. These are
+Blood compiler checks; keep the same loopback and container restrictions.
+
 These probes were run on macOS ARM64. Linux CI covers the checked-in sanity
 tests, not the exploratory networking or verification probes.
 
