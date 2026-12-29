@@ -31,6 +31,8 @@ jobs:
           blood check --frozen
           blood test --frozen
           blood lint
+      - name: Test publishing offline
+        run: python3 -B scripts/test_publish_release.py
 
   dotnet-roundtrip:
     runs-on: ubuntu-latest
