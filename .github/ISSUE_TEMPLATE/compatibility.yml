@@ -1,0 +1,26 @@
+name: SDK compatibility
+description: Describe a difference in Service Bus client behavior.
+body:
+  - type: markdown
+    attributes:
+      value: Use dummy credentials and synthetic messages. Omit connection strings, raw captures and identifying details.
+  - type: input
+    id: versions
+    attributes:
+      label: ServiceBlood version, client SDK and version, OS and architecture
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal configuration and client operations
+      description: Include queue or topic settings, receive mode and settlement steps.
+    validations:
+      required: true
+  - type: textarea
+    id: difference
+    attributes:
+      label: Expected Azure behavior and observed ServiceBlood behavior
+      description: A link to the SDK documentation is helpful. No Azure account is required.
+    validations:
+      required: true

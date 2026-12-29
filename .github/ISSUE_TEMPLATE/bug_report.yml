@@ -1,0 +1,25 @@
+name: Bug report
+description: Report a reproducible problem with ServiceBlood.
+body:
+  - type: markdown
+    attributes:
+      value: Use synthetic data only. Remove credentials, connection strings and private logs. [Report security concerns privately](https://github.com/tombiddulph/serviceblood/security/advisories/new).
+  - type: input
+    id: environment
+    attributes:
+      label: Release or commit, OS, architecture and launch method
+      placeholder: v0.2.0, macOS ARM64, native archive
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce from a fresh broker
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true

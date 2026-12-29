@@ -11,7 +11,9 @@ archives target Linux x86-64, Linux ARM64 and macOS ARM64. Optimized
 Choose a published tag and target, for example:
 
 ```sh
-version=0.1.0
+(
+set -e
+version=0.2.0
 target=macos-arm64 # or linux-x86_64, linux-arm64
 base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
 archive="serviceblood-${version}-${target}.tar.gz"
@@ -22,6 +24,7 @@ grep "  ${archive}$" SHA256SUMS.txt > selected.SHA256SUMS
 test -s selected.SHA256SUMS
 shasum -a 256 -c selected.SHA256SUMS # on Linux: sha256sum -c selected.SHA256SUMS
 tar -xzf "$archive"
+)
 ```
 
 On macOS, Gatekeeper may block an unsigned binary downloaded from the internet.

@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement for local development or testing.
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: What are you trying to do?
+      description: Use synthetic examples and omit private data.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: How should it work?
+      description: Include an example of how you would test the change.
+    validations:
+      required: true

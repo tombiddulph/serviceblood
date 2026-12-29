@@ -25,26 +25,33 @@ See the [v0.2.0 release notes](docs/releases/v0.2.0.md) for the smaller Docker i
 
 ### Prebuilt native binary
 
-Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). The example below uses the `v0.1.0` archives. Verify the checksum before running the binary:
+Choose a version from the [published releases](https://github.com/tombiddulph/serviceblood/releases/latest). Run this in an empty directory and set `target` for your machine:
 
 ```sh
-version=0.1.0
+(
+set -e
+version=0.2.0
 target=linux-x86_64 # or linux-arm64, macos-arm64
 base="https://github.com/tombiddulph/serviceblood/releases/download/v${version}"
 archive="serviceblood-${version}-${target}.tar.gz"
 
 curl -fLO "$base/$archive"
 curl -fLO "$base/SHA256SUMS.txt"
-grep "  ${archive}$" SHA256SUMS.txt | sha256sum -c - # macOS: shasum -a 256 -c -
+if command -v sha256sum >/dev/null; then
+  grep -F "  $archive" SHA256SUMS.txt | sha256sum -c -
+else
+  grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
+fi
 tar -xzf "$archive"
 SB_HOST=127.0.0.1 SB_PORT=5672 ./serviceblood
+)
 ```
 
 | Target | Archive | Size |
 | --- | --- | ---: |
-| macOS ARM64 | `serviceblood-0.1.0-macos-arm64.tar.gz` | 637 KiB |
-| Linux ARM64 | `serviceblood-0.1.0-linux-arm64.tar.gz` | 711 KiB |
-| Linux x86-64 | `serviceblood-0.1.0-linux-x86_64.tar.gz` | 712 KiB |
+| macOS ARM64 | `serviceblood-0.2.0-macos-arm64.tar.gz` | 641 KiB |
+| Linux ARM64 | `serviceblood-0.2.0-linux-arm64.tar.gz` | 716 KiB |
+| Linux x86-64 | `serviceblood-0.2.0-linux-x86_64.tar.gz` | 717 KiB |
 
 Checksums for all three archives are published in `SHA256SUMS.txt`. On macOS, run `xattr -d com.apple.quarantine ./serviceblood` if Gatekeeper blocks the unsigned binary after verification. See [Native binaries](docs/native-binaries.md) for `SB_QUEUE`, `SB_CONFIG_PATH`, and ephemeral port options.
 
@@ -294,6 +301,8 @@ blood lint
 Both `.NET` runners build a fresh broker, bind ephemeral loopback ports, wait up to 15 seconds for readiness, execute the official `Azure.Messaging.ServiceBus` **7.21.0** client, and stop the broker on exit.
 
 ## Documentation
+
+- [Contributing](CONTRIBUTING.md) · [Security and private reporting](SECURITY.md) · [Roadmap](ROADMAP.md)
 
 - [Blood toolchain](docs/blood-toolchain.md) — pinned `v0.0.25` compiler setup, checksums, and capability notes
 - [Native binaries](docs/native-binaries.md) — release archives, SHA-256 verification, container & config usage
